@@ -203,8 +203,25 @@ function showFrame(frame: BrowserWindow, bounds: unknown): void {
     return
   }
   const dip = toDip(region)
-  const work = workAreaOf({ x: dip.x + dip.width / 2, y: dip.y + dip.height / 2 })
-  const placement = observationFramePlacement(dip, work)
+  // The ribbon marks the screen the work happens on, not the window being operated: a window
+  // that moves, resizes, or opens a menu changes the observed rect at every step, which read
+  // as the frame drifting around the desktop. The screen edge is the stable frame of reference,
+  // and the strip is thin enough to still say "this is the display you are watching".
+  const display = screen.getDisplayNearestPoint({
+    x: Math.round(dip.x + dip.width / 2),
+    y: Math.round(dip.y + dip.height / 2),
+  })
+  // Inset the ring a little so its outer glow has room inside the display instead of being
+  // clipped by the window edge; the window itself still covers the whole screen.
+  const edge = display.bounds
+  const inset = Math.min(16, Math.floor(Math.min(edge.width, edge.height) / 4))
+  const inner = {
+    x: edge.x + inset,
+    y: edge.y + inset,
+    width: Math.max(1, edge.width - inset * 2),
+    height: Math.max(1, edge.height - inset * 2),
+  }
+  const placement = observationFramePlacement(inner, edge)
   frame.setBounds(placement.bounds)
   void frame.webContents.executeJavaScript(
     observationFrameCssScript(placement.glow, placement.stroke),
