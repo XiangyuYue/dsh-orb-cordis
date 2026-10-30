@@ -14,6 +14,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { parseVoiceSettings, type VoiceSettings } from '@dsh-orb/voice/settings'
 import { isAvatarPresetId } from './avatar-presets.ts'
+import { CHAT_STYLE_FILE, DEFAULT_CHAT_STYLE_TEXT, parseChatStyle, type ChatStyle } from './chat-style.ts'
 
 const PERMISSION_FILE = 'orb-permission.json'
 const MODELS_FILE = 'orb-agent-models.json'
@@ -192,6 +193,7 @@ export class ProfileStore {
   private historyValue: HistoryRecord
   private whatsNewValue: Set<string>
   private voiceValue: VoiceSettings
+  private chatStyleValue: ChatStyle
 
   constructor(readonly dir: string) {
     const permission = readPermission(dir)
@@ -200,6 +202,7 @@ export class ProfileStore {
     this.modelValue = readModels(dir)
     this.millifractionValue = readMillifraction(dir)
     this.observationFrameValue = readObservationFrame(dir)
+    this.chatStyleValue = readChatStyle(dir)
     const selection = readSelection(dir)
     this.selectionValue = selection.enabled
     this.selectionLanguage = selection.language
@@ -279,6 +282,16 @@ export class ProfileStore {
   setObservationFrameEnabled(enabled: boolean): void {
     this.observationFrameValue = enabled
     writeJson(join(this.dir, OBSERVATION_FRAME_FILE), { enabled })
+  }
+
+  /** The ball's conversation style. Disabled means the preset injects no section at all. */
+  chatStyle(): ChatStyle {
+    return this.chatStyleValue
+  }
+
+  setChatStyle(next: ChatStyle): void {
+    this.chatStyleValue = next
+    writeJson(join(this.dir, CHAT_STYLE_FILE), next)
   }
 
   /** Pixel on macOS, millifraction on Windows, unless the profile file says otherwise. */
@@ -530,6 +543,17 @@ function readBall(dir: string): boolean {
 function readObservationFrame(dir: string): boolean {
   const enabled = record(readJson(join(dir, OBSERVATION_FRAME_FILE)))?.enabled
   return typeof enabled === 'boolean' ? enabled : true
+}
+
+/**
+ * Off until the user turns it on; the shipped text is the 朋友模式 draft they can edit,
+ * so the textarea is never empty on a fresh profile.
+ */
+function readChatStyle(dir: string): ChatStyle {
+  return parseChatStyle(readJson(join(dir, CHAT_STYLE_FILE)), {
+    enabled: false,
+    text: DEFAULT_CHAT_STYLE_TEXT,
+  })
 }
 
 function readAvatarMime(dir: string): AvatarMime | undefined {

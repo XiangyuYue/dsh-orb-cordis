@@ -352,4 +352,20 @@ describe('profile preferences', () => {
     }))
     assert.equal(new ProfileStore(quiet).voice().voiceEnabled, false, 'all three columns were off, so the master starts off')
   })
+
+  it('keeps the conversation style across a new store and falls back on a bad file', () => {
+    const path = dir('chat-style')
+    const store = new ProfileStore(path)
+    assert.equal(store.chatStyle().enabled, false, 'a fresh profile does not rewrite how the ball talks')
+    assert.ok(store.chatStyle().text.includes('朋友'), 'the textarea starts with the shipped 朋友模式 draft')
+
+    store.setChatStyle({ enabled: true, text: '你是朋友，别写小作文。' })
+    const again = new ProfileStore(path)
+    assert.deepEqual(again.chatStyle(), { enabled: true, text: '你是朋友，别写小作文。' })
+
+    writeFileSync(join(path, 'chat-style.json'), JSON.stringify({ enabled: 'yes', text: 42 }))
+    const broken = new ProfileStore(path)
+    assert.equal(broken.chatStyle().enabled, false, 'a non-boolean switch reads as off')
+    assert.ok(broken.chatStyle().text.includes('朋友'), 'a non-string text falls back to the draft')
+  })
 })

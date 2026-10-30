@@ -10,6 +10,7 @@ import { readFile } from 'node:fs/promises'
 import { AVATAR_PRESETS, avatarPresetPath, isAvatarPresetId } from './avatar-presets.ts'
 import { normalizeCatalog, type ModelCatalog } from './catalog.ts'
 import { EMPTY_HISTORY_STATE, type HistoryPreview, type HistoryState } from './history.ts'
+import { type ChatStyle } from './chat-style.ts'
 import {
   isAgentModelSelection,
   isHistoryRetentionDays,
@@ -57,6 +58,8 @@ export interface OrbControl {
   setSelectionEnabled(enabled: boolean): Promise<void>
   setMillifractionEnabled(enabled: boolean): Promise<void>
   setObservationFrameEnabled(enabled: boolean): Promise<void>
+  /** The ball's conversation style. Applies on the next assembly; no session is rebuilt. */
+  setChatStyle(next: ChatStyle): Promise<void>
   setBallEnabled(enabled: boolean): Promise<void>
   /**
    * Fetch the helper runtime again from zero: drop the attempt in flight, delete what an
@@ -388,6 +391,22 @@ async function handle(deps: RouteDeps, req: IncomingMessage, res: ServerResponse
     sendJson(res, 200, await snapshot(deps))
     return
   }
+  if (method === 'POST' && path === `${PREFIX}/chat-style`) {
+    const body = asRecord(await readJson(req))
+    const enabled = body?.enabled
+    const text = body?.text
+    if ((enabled !== undefined && typeof enabled !== 'boolean') || (text !== undefined && typeof text !== 'string')) {
+      sendJson(res, 400, { error: 'invalid-chat-style' })
+      return
+    }
+    await deps.control.setChatStyle({
+      ...deps.store.chatStyle(),
+      ...(enabled === undefined ? {} : { enabled }),
+      ...(text === undefined ? {} : { text }),
+    })
+    sendJson(res, 200, await snapshot(deps))
+    return
+  }
   if (method === 'POST' && path === `${PREFIX}/observation-frame`) {
     const enabled = booleanField(await readJson(req))
     if (enabled === undefined) {
@@ -511,6 +530,7 @@ async function snapshot(deps: RouteDeps, voice: VoiceSettings = deps.store.voice
   selectionEnabled: boolean
   millifractionEnabled: boolean
   observationFrameEnabled: boolean
+  chatStyle: ChatStyle
   tcc: TccStatus
   helperError: string
   helperPhase: string
@@ -543,6 +563,7 @@ async function snapshot(deps: RouteDeps, voice: VoiceSettings = deps.store.voice
     selectionEnabled: deps.store.selectionEnabled(),
     millifractionEnabled: deps.store.millifractionEnabled(),
     observationFrameEnabled: deps.store.observationFrameEnabled(),
+    chatStyle: deps.store.chatStyle(),
     tcc: deps.tcc.status(),
     helperError: deps.control.helperStatus?.() ?? '',
     helperPhase: deps.control.helperPhase?.() ?? '',

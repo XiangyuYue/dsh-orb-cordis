@@ -55,6 +55,11 @@ window.__ModuleLoader__.load({
       frameTitle: '观察框彩带',
       frameDescription: 'Computer Use 操作某个窗口时，窗口周围显示这条彩带。关闭后不再显示。',
       frameToggle: '显示观察框彩带',
+      chatTitle: '对话风格',
+      chatDescription: '悬浮球里的对话按这段提示词说话。只影响悬浮球的会话，主窗口和后台任务不受影响。',
+      chatToggle: '启用自定义对话风格',
+      chatTextLabel: '对话风格提示词',
+      chatHint: '改完下一句话就生效，不用重启、也不会新建对话。默认文案是「朋友模式」：短句、口语、不写总结，但仍然会操作电脑。关掉开关就回到默认助手语气。',
       runtimePreparingTitle: '正在下载悬浮球运行时',
       runtimePreparing: '首次使用需要下载约 124–150 MB 的运行时，完成后悬浮球会自动出现。下载被中断或长时间不动时，点「重新下载」立即接着下。',
       whatsNew: {
@@ -284,6 +289,11 @@ window.__ModuleLoader__.load({
       frameTitle: 'Observation ribbon',
       frameDescription: 'Draws the coloured ribbon around the window Computer Use is working on. Turn it off to hide it.',
       frameToggle: 'Show the observation ribbon',
+      chatTitle: 'Conversation style',
+      chatDescription: 'The ball talks in this voice. Only ball conversations use it; the main window and background agents do not.',
+      chatToggle: 'Use a custom conversation style',
+      chatTextLabel: 'Conversation style prompt',
+      chatHint: 'The next message already follows it — no restart, no new conversation. The shipped text is 朋友模式: short, spoken, no recaps, and still able to drive the computer. Turn the switch off to go back to the default assistant voice.',
       runtimePreparingTitle: 'Downloading the floating-ball runtime',
       runtimePreparing: 'The first launch downloads a ~124–150 MB runtime, then the ball appears on its own. If the download was interrupted or looks stuck, Download again picks it up from where it stopped.',
       whatsNew: {
@@ -886,6 +896,9 @@ window.__ModuleLoader__.load({
               }),
           }),
           h(IdleCard, { text, snap, mutate }),
+          // After the behaviour rows: the switch changes how the ball talks, and the textarea
+          // needs the width of a full card, so it closes this column rather than splitting it.
+          chatStyleCard(text, snap, disabled, mutate),
           snap.tcc && snap.tcc.applicable ? tccCard(text, snap, disabled, mutate) : null),
         h(WorkspaceCard, { text, snap, refreshSettings }),
         h(HistoryCard, { text, snap, mutate, refreshHistory }))
@@ -916,6 +929,47 @@ window.__ModuleLoader__.load({
       return h('section', { className: `dsh-orb-set-card${options.className ? ` ${options.className}` : ''}` },
         cardHead(options.icon, options.title, options.description, options.control),
         options.body ? h('div', { className: 'dsh-orb-set-card-body' }, options.body) : null)
+    }
+
+    /**
+     * The ball's conversation style: a switch plus the prompt it injects.
+     *
+     * The textarea is uncontrolled on purpose. Every save returns a fresh snapshot and re-renders
+     * this page; binding `value` would fight the caret while the user types, and the only writer
+     * of this text is the box itself. It commits on blur instead of on every keystroke, so one
+     * edit is one POST rather than one per character.
+     */
+    function chatStyleCard(text, snap, disabled, mutate) {
+      const saved = snap.chatStyle && typeof snap.chatStyle === 'object'
+        ? snap.chatStyle
+        : { enabled: false, text: '' }
+      const on = saved.enabled === true
+      return card({
+        icon: 'command',
+        title: text.chatTitle,
+        description: text.chatDescription,
+        control: toggleHead(text, on, text.chatToggle, disabled,
+          (enabled) => {
+            if (enabled === saved.enabled) return
+            void mutate('/.dsh-orb/chat-style', { enabled })
+          }),
+        body: h('label', { className: 'dsh-orb-set-voice-field is-wide' },
+          h('span', { className: 'dsh-orb-set-voice-field-label' }, text.chatTextLabel),
+          h('textarea', {
+            className: 'dsh-orb-set-voice-input dsh-orb-set-voice-textarea',
+            'aria-label': text.chatTextLabel,
+            rows: 9,
+            defaultValue: String(saved.text ?? ''),
+            disabled,
+            spellCheck: false,
+            onBlur: (event) => {
+              const next = event.target.value
+              if (next === saved.text) return
+              void mutate('/.dsh-orb/chat-style', { text: next })
+            },
+          }),
+          h('span', { className: 'dsh-orb-set-voice-field-hint' }, text.chatHint)),
+      })
     }
 
     /** The avatar picker: the current picture and its two actions, then the shipped GIFs. */

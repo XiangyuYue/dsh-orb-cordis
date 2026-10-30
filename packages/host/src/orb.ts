@@ -39,6 +39,7 @@ import {
   type ProfileStore,
   type WorkspaceState,
 } from './preferences.ts'
+import { type ChatStyle } from './chat-style.ts'
 import { tokensMatch } from './routes.ts'
 import { OVERLAY_GUARD_ACK_TIMEOUT_MS, createOverlayGuard } from './overlay-guard.ts'
 import {
@@ -1769,6 +1770,17 @@ export class OrbRuntime {
     if (this.store.observationFrameEnabled() === enabled) return
     this.store.setObservationFrameEnabled(enabled)
     if (!enabled) await this.overlay.setObservationFrame(null)
+  }
+
+  /**
+   * The ball's conversation style. Nothing is rebuilt: the preset reads the stored text at
+   * every prompt assembly, so the next message already speaks in the new register.
+   */
+  async setChatStyle(next: ChatStyle): Promise<void> {
+    const current = this.store.chatStyle()
+    if (current.enabled === next.enabled && current.text === next.text) return
+    this.store.setChatStyle(next)
+    await this.publishChrome()
   }
 
   async setBallEnabled(enabled: boolean): Promise<void> {

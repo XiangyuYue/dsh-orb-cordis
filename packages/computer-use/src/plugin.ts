@@ -75,6 +75,12 @@ export const PLUGIN_NAME = 'tool-computer-use'
 /** Prompt section sort order: after PTY guidance, before web search. */
 export const POLICY_SECTION_ORDER = 1750
 
+/**
+ * The ball's conversation style sits after the Computer Use policy: it may change the
+ * register, but it must not outrank the tool guidance it is layered on.
+ */
+export const CHAT_STYLE_SECTION_ORDER = 1760
+
 const SCREEN_IMAGE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -276,6 +282,20 @@ export function applyComputerUse(
         return backgroundPolicyFor()
       }
       return policyFor(coordinateModeOf(agent?.session))
+    },
+  })
+  // The ball's conversation style, appended after the policy so it reads as the last word on
+  // register without removing any capability. An empty string is dropped at render, which is
+  // exactly what the switch being off has to mean.
+  ctx.systemPrompt.section({
+    name: 'orb:chat-style',
+    order: CHAT_STYLE_SECTION_ORDER,
+    text: () => {
+      try {
+        return ctx.get('orbChatStyle')?.prompt() ?? ''
+      } catch {
+        return ''
+      }
     },
   })
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {

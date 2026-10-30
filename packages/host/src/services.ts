@@ -30,6 +30,14 @@ export function installOrbServices(ctx: ServiceContext, store: ProfileStore): vo
   ctx.provide('orbCoordinateMode', {
     currentMode: () => store.coordinateMode(),
   })
+  // Read at every prompt assembly by the Computer Use preset, so editing the text or
+  // flipping the switch lands on the next message instead of the next session.
+  ctx.provide('orbChatStyle', {
+    prompt: () => {
+      const style = store.chatStyle()
+      return style.enabled ? style.text.trim() : ''
+    },
+  })
 }
 
 /**
