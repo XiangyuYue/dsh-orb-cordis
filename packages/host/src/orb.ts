@@ -571,6 +571,19 @@ export class OrbRuntime {
     this.voice.applySettings()
   }
 
+  /**
+   * Mute or unmute the whole voice stack from the ball menu. Writes the same file the settings
+   * page does, so the two never disagree; `applyVoiceSettings` releases or reopens the
+   * microphone on the spot rather than at the next turn.
+   */
+  async setVoiceEnabled(enabled: boolean): Promise<void> {
+    const current = this.store.voice()
+    if (current.voiceEnabled === enabled) return
+    this.store.setVoice({ ...current, voiceEnabled: enabled })
+    this.applyVoiceSettings()
+    await this.publishChrome()
+  }
+
   /** What the settings page shows under each download button. */
   voiceModels() {
     return this.voiceDownloads.view()
@@ -1706,6 +1719,7 @@ export class OrbRuntime {
       overlay: models.overlay,
       background: models.background,
       millifractionEnabled: this.store.millifractionEnabled(),
+      voiceEnabled: this.store.voice().voiceEnabled,
       openMain: isDesktopHost(),
       update: this.updateAvailable,
       catalog,
@@ -2042,6 +2056,10 @@ export class OrbRuntime {
     }
     if (record.type === 'set-millifraction' && typeof record.enabled === 'boolean') {
       this.run('millifraction', () => this.setMillifractionEnabled(record.enabled === true))
+      return
+    }
+    if (record.type === 'set-voice' && typeof record.enabled === 'boolean') {
+      this.run('voice', () => this.setVoiceEnabled(record.enabled === true))
       return
     }
     if (record.type === 'disable') {

@@ -29,6 +29,8 @@ interface ChromeState {
   overlay: MenuSelection
   background: MenuSelection
   millifractionEnabled: boolean
+  /** Voice master switch, mirrored from the host so the menu tick survives a restart. */
+  voiceEnabled: boolean
   openMain: boolean
   catalog: MenuCatalog
   /** Newer published version the host found, or null when there is nothing to install. */
@@ -45,6 +47,7 @@ let chrome: ChromeState = {
   overlay: noSelection,
   background: noSelection,
   millifractionEnabled: false,
+  voiceEnabled: false,
   openMain: false,
   catalog: { groups: [] },
   update: null,
@@ -639,6 +642,7 @@ function readChrome(value: unknown): ChromeState {
     overlay?: MenuSelection
     background?: MenuSelection
     millifractionEnabled?: unknown
+    voiceEnabled?: unknown
     openMain?: unknown
     update?: unknown
     catalog?: MenuCatalog
@@ -647,6 +651,7 @@ function readChrome(value: unknown): ChromeState {
     overlay: selectionOr(record.overlay, chrome.overlay),
     background: selectionOr(record.background, chrome.background),
     millifractionEnabled: record.millifractionEnabled === true,
+    voiceEnabled: record.voiceEnabled === true,
     openMain: record.openMain === true,
     update: typeof record.update === 'string' && record.update !== '' ? record.update : null,
     catalog: record.catalog ?? { groups: [] },
@@ -665,6 +670,7 @@ async function showMenu(window: BrowserWindow): Promise<void> {
     setOverlay: (selection) => { write({ type: 'set-overlay', selection }) },
     setBackground: (selection) => { write({ type: 'set-background', selection }) },
     setMillifraction: (enabled) => { void confirmMillifraction(window, enabled) },
+    setVoice: (enabled) => { write({ type: 'set-voice', enabled }) },
     update: () => { write({ type: 'update' }) },
     disable: () => { write({ type: 'disable' }) },
   })

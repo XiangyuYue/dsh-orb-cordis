@@ -118,6 +118,7 @@ describe('ball menu', () => {
       overlay: { provider: 'deepseek-official', model: 'plain' },
       background: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' },
       millifractionEnabled: false,
+      voiceEnabled: true,
       openMain: true,
       update: '0.2.0',
     }, true, {
@@ -126,6 +127,7 @@ describe('ball menu', () => {
       setOverlay: () => { actions.push('overlay') },
       setBackground: () => { actions.push('background') },
       setMillifraction: (enabled) => { actions.push(`fraction:${enabled}`) },
+      setVoice: (enabled) => { actions.push(`voice:${enabled}`) },
       update: () => { actions.push('update') },
       disable: () => { actions.push('disable') },
     })
@@ -135,6 +137,7 @@ describe('ball menu', () => {
       '悬浮球 Agent 模型',
       '后台 Agent 模型',
       '千分比坐标',
+      '语音（唤醒 / 输入 / 播报）',
       '更新到 0.2.0',
       'separator',
       '停用悬浮球',
@@ -144,16 +147,18 @@ describe('ball menu', () => {
     template[1]?.click?.({ checked: false })
     template[4]?.click?.({ checked: true })
     template[5]?.click?.({ checked: false })
-    template[7]?.click?.({ checked: false })
+    template[6]?.click?.({ checked: false })
+    template[8]?.click?.({ checked: false })
     const background = template[3]?.submenu?.find((item) => item.label === '✓ Flash')
     assert.equal(background?.submenu?.find((item) => item.label === 'Max')?.checked, true)
     background?.submenu?.[0]?.click?.({ checked: true })
-    assert.deepEqual(actions, ['open', 'settings', 'fraction:true', 'update', 'disable', 'background'])
+    assert.deepEqual(actions, ['open', 'settings', 'fraction:true', 'voice:false', 'update', 'disable', 'background'])
     const english = contextMenuTemplate({
       catalog: { groups: [] },
       overlay: { provider: 'deepseek-official', model: 'plain' },
       background: { provider: 'deepseek-official', model: 'plain' },
       millifractionEnabled: false,
+      voiceEnabled: false,
       openMain: false,
       update: null,
     }, false, {
@@ -162,6 +167,7 @@ describe('ball menu', () => {
       setOverlay() {},
       setBackground() {},
       setMillifraction() {},
+      setVoice() {},
       update() {},
       disable() {},
     })

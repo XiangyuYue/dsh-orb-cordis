@@ -7,6 +7,8 @@ export interface ContextMenuState {
   readonly overlay: MenuSelection
   readonly background: MenuSelection
   readonly millifractionEnabled: boolean
+  /** The voice master switch. Off releases the microphone and silences the ball. */
+  readonly voiceEnabled: boolean
   readonly openMain: boolean
   /** Newer published version, or null when the ball has nothing to offer. */
   readonly update: string | null
@@ -18,6 +20,7 @@ export interface ContextMenuActions {
   setOverlay(selection: MenuSelection): void
   setBackground(selection: MenuSelection): void
   setMillifraction(enabled: boolean): void
+  setVoice(enabled: boolean): void
   update(): void
   disable(): void
 }
@@ -54,6 +57,14 @@ export function contextMenuTemplate(state: ContextMenuState, zh: boolean, action
       type: 'checkbox',
       checked: state.millifractionEnabled,
       click: (item) => { actions.setMillifraction(item.checked) },
+    },
+    {
+      // The quickest way to get out of the way: another app is on a call, the ball goes quiet
+      // and gives the microphone back. Same file the settings page writes, so it stays in step.
+      label: zh ? '语音（唤醒 / 输入 / 播报）' : 'Voice (wake / input / speech)',
+      type: 'checkbox',
+      checked: state.voiceEnabled,
+      click: (item) => { actions.setVoice(item.checked) },
     },
     ...typeof state.update === 'string' && state.update !== '' ? [{
       label: zh ? `更新到 ${state.update}` : `Update to ${state.update}`,
