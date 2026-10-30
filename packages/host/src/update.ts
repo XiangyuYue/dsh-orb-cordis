@@ -288,6 +288,9 @@ export class UpdateChecker {
    * The automatic call is throttled by {@link AUTO_CHECK_INTERVAL_MS}; `/update/check` is not.
    */
   async check(manual = false): Promise<void> {
+    // Self-hosted fork: the published release is upstream's build, and installing it would
+    // silently replace the local changes. `fetch` answers "cannot tell" without touching the
+    // network, so the card and the menu row have nothing to offer.
     if (this.checking || this.updating || this.own === undefined) return
     const record = this.store.updateRecord()
     if (!manual && !record.autoCheck) return
@@ -600,6 +603,9 @@ export class UpdateChecker {
   }
 
   private async fetch(): Promise<string | null | undefined> {
+    // Self-hosted fork: never ask a registry or GitHub for a newer build unless the operator
+    // opts in for one run. `DSH_ORB_ALLOW_UPDATE=1` is the escape hatch for a deliberate check.
+    if (process.env.DSH_ORB_ALLOW_UPDATE !== '1') return undefined
     const own = this.own
     if (own === undefined) return undefined
     if (this.deps.fetchLatest !== undefined) return this.deps.fetchLatest(own.name)

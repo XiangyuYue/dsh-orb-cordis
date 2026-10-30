@@ -12,7 +12,7 @@ import {
 } from './qwen.ts'
 import { clampTtsVolume, DEFAULT_TTS_VOLUME } from './volume.ts'
 
-export type TtsBackend = 'local' | 'qwen'
+export type TtsBackend = 'local' | 'qwen' | 'custom'
 
 export interface VoiceSettings {
   /**
@@ -50,6 +50,17 @@ export interface VoiceSettings {
   qwenVoice: string
   /** 千问语速 0.5–2.0，步进 0.1。出厂 1.4，1.0 是原速。 */
   qwenSpeed: number
+  /**
+   * 自建 HTTP TTS（肥鱼等）。地址不带末尾斜杠；空地址等于没配置。
+   * 协议按 `POST /v1/speech` → 轮询 `/v1/jobs/{id}` → `GET /v1/jobs/{id}/audio` 走。
+   */
+  customBaseUrl: string
+  /** 自建服务的 Bearer Key；空字符串表示对方不鉴权。 */
+  customApiKey: string
+  /** 服务端的音色名，出厂 `feiyu`。 */
+  customVoice: string
+  /** 服务端的声线名，出厂 `cute`；肥鱼另有 `gentle`。 */
+  customStyle: string
   /** Spoken when a question card opens. Empty means silence. */
   questionPrompt: string
   /** 1–3, step 0.1. Factory 1.5. */
@@ -79,6 +90,10 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   qwenApiKey: '',
   qwenVoice: DEFAULT_QWEN_VOICE,
   qwenSpeed: DEFAULT_QWEN_SPEED,
+  customBaseUrl: 'http://127.0.0.1:9880',
+  customApiKey: '',
+  customVoice: 'feiyu',
+  customStyle: 'cute',
   questionPrompt: '我有几个问题，你来选一下',
   ttsSpeed: 1.5,
   ttsVolume: DEFAULT_TTS_VOLUME,
@@ -100,11 +115,13 @@ export function hasWakeWord(words: readonly string[]): boolean {
  * The TTS switch is user intent; readiness is the selected backend's own requirement.
  */
 export function ttsReady(
-  settings: Pick<VoiceSettings, 'ttsEnabled' | 'ttsBackend' | 'qwenApiKey'>,
+  settings: Pick<VoiceSettings, 'ttsEnabled' | 'ttsBackend' | 'qwenApiKey' | 'customBaseUrl'>,
   localTtsPresent: boolean,
 ): boolean {
   if (!settings.ttsEnabled) return false
-  return settings.ttsBackend === 'qwen' ? settings.qwenApiKey.trim() !== '' : localTtsPresent
+  if (settings.ttsBackend === 'qwen') return settings.qwenApiKey.trim() !== ''
+  if (settings.ttsBackend === 'custom') return settings.customBaseUrl.trim() !== ''
+  return localTtsPresent
 }
 
 /** A voice file written before the master switch existed belongs to someone who configured voice. */
@@ -130,10 +147,14 @@ export function parseVoiceSettings(value: unknown, options: ParseVoiceOptions = 
     dismissPhrases: phrases(item.dismissPhrases, DEFAULT_VOICE_SETTINGS.dismissPhrases),
     dismissReply: text(item.dismissReply, DEFAULT_VOICE_SETTINGS.dismissReply, REPLY_CHARS),
     ttsEnabled: flag(item.ttsEnabled, DEFAULT_VOICE_SETTINGS.ttsEnabled),
-    ttsBackend: item.ttsBackend === 'qwen' ? 'qwen' : 'local',
+    ttsBackend: item.ttsBackend === 'qwen' ? 'qwen' : item.ttsBackend === 'custom' ? 'custom' : 'local',
     qwenApiKey: secret(item.qwenApiKey),
     qwenVoice: voiceName(item.qwenVoice),
     qwenSpeed: typeof item.qwenSpeed === 'number' ? clampQwenSpeed(item.qwenSpeed) : DEFAULT_QWEN_SPEED,
+    customBaseUrl: text(item.customBaseUrl, DEFAULT_VOICE_SETTINGS.customBaseUrl, 300),
+    customApiKey: secret(item.customApiKey),
+    customVoice: text(item.customVoice, DEFAULT_VOICE_SETTINGS.customVoice, 80) || DEFAULT_VOICE_SETTINGS.customVoice,
+    customStyle: text(item.customStyle, DEFAULT_VOICE_SETTINGS.customStyle, 40) || DEFAULT_VOICE_SETTINGS.customStyle,
     questionPrompt: text(item.questionPrompt, DEFAULT_VOICE_SETTINGS.questionPrompt, REPLY_CHARS),
     ttsSpeed: numberIn(item.ttsSpeed, 1, 3, DEFAULT_VOICE_SETTINGS.ttsSpeed, 1),
     ttsVolume: typeof item.ttsVolume === 'number' ? clampTtsVolume(item.ttsVolume) : DEFAULT_TTS_VOLUME,

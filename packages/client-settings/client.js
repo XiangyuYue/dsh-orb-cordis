@@ -201,6 +201,15 @@ window.__ModuleLoader__.load({
       ttsBackend: '播报方式',
       ttsBackendLocal: '本地模型',
       ttsBackendQwen: '千问',
+      ttsBackendCustom: '自建（肥鱼）',
+      customBaseUrl: '服务地址',
+      customBaseUrlHint: '例如 http://127.0.0.1:9880，不要带末尾斜杠。',
+      customApiKey: 'API Key',
+      customApiKeyHint: '自建服务不鉴权就留空。',
+      customVoice: '音色',
+      customVoiceHint: '肥鱼固定填 feiyu。',
+      customStyle: '声线',
+      customStyleHint: 'cute 偏可爱，gentle 偏温柔。',
       qwenApiKey: '阿里云百炼 API Key',
       qwenApiKeyNote: '云端 TTS 使用阿里云百炼的千问语音合成，不是 DeepSeek API。',
       qwenApiKeyLink: '去百炼控制台获取 API Key',
@@ -435,6 +444,15 @@ window.__ModuleLoader__.load({
       ttsBackend: 'Speech backend',
       ttsBackendLocal: 'Local model',
       ttsBackendQwen: 'Qwen',
+      ttsBackendCustom: 'Self-hosted (Feiyu)',
+      customBaseUrl: 'Service URL',
+      customBaseUrlHint: 'For example http://127.0.0.1:9880 — no trailing slash.',
+      customApiKey: 'API key',
+      customApiKeyHint: 'Leave empty when the service does not require auth.',
+      customVoice: 'Voice',
+      customVoiceHint: 'feiyu for the Feiyu service.',
+      customStyle: 'Style',
+      customStyleHint: 'cute or gentle.',
       qwenApiKey: 'Alibaba Cloud Bailian API Key',
       qwenApiKeyNote: 'Cloud TTS uses Qwen on Alibaba Cloud Bailian, not the DeepSeek API.',
       qwenApiKeyLink: 'Get an API key in Bailian',
@@ -1617,6 +1635,10 @@ window.__ModuleLoader__.load({
       qwenApiKey: '',
       qwenVoice: 'Cherry',
       qwenSpeed: 1.4,
+      customBaseUrl: 'http://127.0.0.1:9880',
+      customApiKey: '',
+      customVoice: 'feiyu',
+      customStyle: 'cute',
       questionPrompt: '我有几个问题，你来选一下',
       ttsSpeed: 1.5,
       ttsVolume: 1,
@@ -1642,10 +1664,14 @@ window.__ModuleLoader__.load({
         dismissPhrases: Array.isArray(item.dismissPhrases) ? item.dismissPhrases : VOICE_DEFAULTS.dismissPhrases,
         dismissReply: typeof item.dismissReply === 'string' ? item.dismissReply : VOICE_DEFAULTS.dismissReply,
         ttsEnabled: typeof item.ttsEnabled === 'boolean' ? item.ttsEnabled : VOICE_DEFAULTS.ttsEnabled,
-        ttsBackend: item.ttsBackend === 'qwen' ? 'qwen' : 'local',
+        ttsBackend: item.ttsBackend === 'qwen' ? 'qwen' : item.ttsBackend === 'custom' ? 'custom' : 'local',
         qwenApiKey: typeof item.qwenApiKey === 'string' ? item.qwenApiKey : VOICE_DEFAULTS.qwenApiKey,
         qwenVoice: typeof item.qwenVoice === 'string' ? item.qwenVoice : VOICE_DEFAULTS.qwenVoice,
         qwenSpeed: typeof item.qwenSpeed === 'number' ? item.qwenSpeed : VOICE_DEFAULTS.qwenSpeed,
+        customBaseUrl: typeof item.customBaseUrl === 'string' ? item.customBaseUrl : VOICE_DEFAULTS.customBaseUrl,
+        customApiKey: typeof item.customApiKey === 'string' ? item.customApiKey : VOICE_DEFAULTS.customApiKey,
+        customVoice: typeof item.customVoice === 'string' ? item.customVoice : VOICE_DEFAULTS.customVoice,
+        customStyle: typeof item.customStyle === 'string' ? item.customStyle : VOICE_DEFAULTS.customStyle,
         questionPrompt: typeof item.questionPrompt === 'string' ? item.questionPrompt : VOICE_DEFAULTS.questionPrompt,
         ttsSpeed: typeof item.ttsSpeed === 'number' ? item.ttsSpeed : VOICE_DEFAULTS.ttsSpeed,
         ttsVolume: typeof item.ttsVolume === 'number' ? item.ttsVolume : VOICE_DEFAULTS.ttsVolume,
@@ -2187,7 +2213,9 @@ window.__ModuleLoader__.load({
           }))
       }
 
-      const backend = shown('ttsBackend') === 'qwen' ? 'qwen' : 'local'
+      const backend = shown('ttsBackend') === 'qwen'
+        ? 'qwen'
+        : shown('ttsBackend') === 'custom' ? 'custom' : 'local'
       const wakeLocks = voiceLocks('wake', models, backend)
       const wakeReplyLocks = voiceLocks('wake-reply', models, backend)
       const commandLocks = voiceLocks('command', models, backend)
@@ -2279,6 +2307,7 @@ window.__ModuleLoader__.load({
           segmentedField(text.ttsBackend, [
             { value: 'local', label: text.ttsBackendLocal },
             { value: 'qwen', label: text.ttsBackendQwen },
+            { value: 'custom', label: text.ttsBackendCustom },
           ], backend, [], (next) => {
             remember('ttsBackend', next)
             save({ ttsBackend: next })
@@ -2302,14 +2331,16 @@ window.__ModuleLoader__.load({
               format: (value) => `${value.toFixed(1)}×`,
               hint: text.qwenSpeedHint,
             })
-            : rangeField(text.ttsSpeed, 'ttsSpeed', ttsLocks, {
-              min: 1,
-              max: 3,
-              step: 0.1,
-              fallback: 1.5,
-              format: (value) => `${value.toFixed(1)}×`,
-              hint: text.ttsSpeedHint,
-            }),
+            : backend === 'local'
+              ? rangeField(text.ttsSpeed, 'ttsSpeed', ttsLocks, {
+                min: 1,
+                max: 3,
+                step: 0.1,
+                fallback: 1.5,
+                format: (value) => `${value.toFixed(1)}×`,
+                hint: text.ttsSpeedHint,
+              })
+              : null,
           textInput(text.questionPrompt, 'questionPrompt', ttsLocks, text.questionPromptHint),
           backend === 'qwen'
             ? textInput(text.qwenApiKey, 'qwenApiKey', [], String(shown('qwenApiKey') ?? '').trim() === '' ? text.qwenApiKeyHint : null, {
@@ -2325,7 +2356,15 @@ window.__ModuleLoader__.load({
                 }, text.qwenApiKeyLink)),
             })
             : null,
-          backend === 'qwen' ? qwenVoiceField() : null),
+          backend === 'qwen' ? qwenVoiceField() : null,
+          backend === 'custom'
+            ? [
+              textInput(text.customBaseUrl, 'customBaseUrl', [], text.customBaseUrlHint),
+              textInput(text.customApiKey, 'customApiKey', [], text.customApiKeyHint, { secret: true }),
+              textInput(text.customVoice, 'customVoice', [], text.customVoiceHint),
+              textInput(text.customStyle, 'customStyle', [], text.customStyleHint),
+            ]
+            : null),
         // Qwen has no local files; its footer (status + download) belongs to the local backend only.
         backend === 'local' ? modelFooter('tts', text.downloadTts) : null)
 

@@ -17,6 +17,7 @@ import { LevelMeter } from './level.ts'
 import { needsMicrophone, transcribing, wantsNativeCapture, type ListenMode } from './listen.ts'
 import { isEcho, type SpokenLine } from './echo.ts'
 import { speakQwen as startQwenSpeech, type QwenSpeech } from './qwen-tts.ts'
+import { synthesizeCustom } from './custom-tts.ts'
 import { DEFAULT_QWEN_SPEED, DEFAULT_QWEN_VOICE } from './qwen.ts'
 import { isRecoverableSpeakerError } from './speaker.ts'
 import { DEFAULT_TTS_VOLUME, scaledSample } from './volume.ts'
@@ -341,6 +342,10 @@ class Engine {
       this.speakWithQwen(id, text, token)
       return
     }
+    if (this.settings?.ttsBackend === 'custom') {
+      this.speakWithCustom(id, text, token)
+      return
+    }
     const speed = this.settings?.ttsSpeed ?? 1.5
     const volume = this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME
     const worker = this.ensureTts()
@@ -383,6 +388,66 @@ class Engine {
         this.ring.clear()
         emit({ type: 'playback', id, phase: 'end' })
       }
+    })
+  }
+
+  /**
+   * One queued sentence on the user's own HTTP TTS (Feiyu and anything with the same shape).
+   *
+   * The service is job-based, so this waits for the whole WAV before it starts speaking — a
+   * sentence therefore begins a little later than on the streaming backends, but it never
+   * half-plays a clip the service is still generating. A newer sentence bumps `speakToken` and
+   * this one drops its audio instead of talking over it.
+   */
+  private speakWithCustom(id: string, text: string, token: number): void {
+    const settings = this.settings
+    const baseUrl = settings?.customBaseUrl ?? ''
+    debug(`custom id=${id} url=${baseUrl} chars=${text.length}`)
+    if (!baseUrl.trim() || !text.trim()) {
+      debug(`custom id=${id} skipped empty`)
+      emit({ type: 'playback', id, phase: 'end' })
+      return
+    }
+    const volume = settings?.ttsVolume ?? DEFAULT_TTS_VOLUME
+    this.armed = { id, token }
+    void synthesizeCustom({
+      baseUrl,
+      apiKey: settings?.customApiKey ?? '',
+      voice: settings?.customVoice ?? 'feiyu',
+      style: settings?.customStyle ?? 'cute',
+    }, text).then((audio) => {
+      if (token !== this.speakToken) return
+      this.armed = undefined
+      if (audio.samples.length === 0) {
+        debug(`custom id=${id} empty audio`)
+        emit({ type: 'playback', id, phase: 'start' })
+        emit({ type: 'playback', id, phase: 'end' })
+        return
+      }
+      const line = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
+      this.noteSpoken(line)
+      debug(`custom id=${id} play samples=${audio.samples.length} rate=${audio.sampleRate}`)
+      try {
+        emit({ type: 'playback', id, phase: 'start' })
+        this.player = playPcm(this.native.cpal, this.ensureHost(), audio.samples, audio.sampleRate, volume, (stopped) => {
+          this.player = undefined
+          line.endedAt = Date.now()
+          // The next command must not seed the recognizer with the speaker's own tail.
+          this.ring.clear()
+          if (token !== this.speakToken && !stopped) return
+          emit({ type: 'playback', id, phase: 'end', ...(stopped ? { stopped: true } : {}) })
+        })
+      } catch (error) {
+        fail(error)
+        this.ring.clear()
+        emit({ type: 'playback', id, phase: 'end' })
+      }
+    }).catch((error: unknown) => {
+      debug(`custom id=${id} error ${error instanceof Error ? error.message : String(error)}`)
+      if (token !== this.speakToken) return
+      this.armed = undefined
+      fail(error instanceof Error ? error : new Error(String(error)))
+      emit({ type: 'playback', id, phase: 'end' })
     })
   }
 
