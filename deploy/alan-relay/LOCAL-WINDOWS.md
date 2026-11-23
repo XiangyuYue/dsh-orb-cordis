@@ -46,8 +46,12 @@ Stop-ScheduledTask -TaskName 'AlanMobileLocal'
 
 - 计划任务只在登录时触发，没有周期触发器。DSH 或机器重启后如果任务显示 `Ready`、`tunnelProcessCount` 为 0，手动 `Start-ScheduledTask -TaskName 'AlanMobileLocal'` 即可恢复；恢复后实测 `{"taskState":"Running","dshRunning":true,"gatewayHealthy":true,"tunnelProcessCount":1}`，服务器侧能看到 `127.0.0.1:17381` 在监听。
 - 私钥口令问题已修好：`alan-relay-ed25519` 现在是真正的空口令（`ProcessStartInfo.ArgumentList` 传空串，避免 `""` 被当成两个字面量字符），公钥没变（`SHA256:Y8IfYnNdchhGHyA2jkjyU/9ZdY2lMEmlA8Crz7V24+Y`）。`alan-relay-ed25519.pre-empty-passphrase.bak` 是带口令的旧私钥，继续保密。
-- **公网仍不可用，且不是本机隧道的问题。** 服务器只读排查结果：
-  - `ss -ltn`：`*:80` 和 `*:443` 都有监听，但 `127.0.0.1:17381` 的反向转发同时存在且正常。
-  - `systemctl is-active caddy` → `inactive`，`Unit caddy.service could not be found`，`caddy version` → `command not found`，`/etc/caddy` 不存在。
-  - 本机 `curl -vk https://alan.evanyuepersonalagent.site/health` → `Recv failure: Connection was reset`；服务器上 `curl -k https://127.0.0.1/health` → `tlsv1 alert internal error`；`openssl s_client` 能拿到签给 `alan.evanyuepersonalagent.site` 的 Let's Encrypt 证书（CN=YE2）。
-  - 结论：443 已被**另一个进程**接管（证书还是这个域名的，说明 Caddy 曾经部署过），它对握手直接回内部错误。需要服务器部署方确认谁占用 80/443、Caddy 去哪了；本仓库不改服务器用户、防火墙、Caddy、systemd，也不动 `22/25565/25575`、`mc.service` 和 `new-api`。
+- **断线自动重连实测**：直接 `Stop-Process` 杀掉隧道 ssh（pid 44384）后，监督进程记下 `SSH tunnel exited after 382 seconds`，退避 5 秒重连，**21 秒后新隧道（pid 3328）建立**；服务器侧重新出现 `127.0.0.1:17381` 监听，`curl http://127.0.0.1:17381/health` 返回 `{"ok":true,"protocol":1}`，`/audio/1.wav` 无令牌仍是 401。手机端 force-stop 后重新启动也能自动连回「阿岚 · 已连接」。
+- **公网仍不可用，但服务器侧是好的；原因是入站 TLS 被 RST。**（2026-11-24 深夜由服务器部署方复核查证，纠正了本轮早先的错误判断）
+  - 80/443 由 **`alan-caddy`**（caddy v2.11.9 改名后的二进制，PID 3708617）占用，以 `alan-relay` 用户的 **systemd --user** 单元 `alan-caddy.service` 运行（`Restart=always`），配置 `/var/www/alan/config/Caddyfile`，数据与证书在 `/var/www/alan/data`。系统级 `caddy.service`、`/etc/caddy`、`/usr/bin/caddy` **本来就没有**，所以 `systemctl is-active caddy` 返回 inactive 属正常，不代表服务丢失。
+  - 服务器上 `127.0.0.1:17381` 的监听是 sshd 的远程转发端口，反向隧道本身正常。
+  - 早先"服务器本地 `curl -k` 报 `tlsv1 alert internal error`"是**假警报**：没带 SNI 时 Caddy 就回这个 alert。带 SNI 访问自己的公网 IP 返回 200，证书 `alan.evanyuepersonalagent.site` 有效期到 2027-02-19。
+  - 真实现象：ClientHello 发出约 16 ms 后就收到源 IP 为服务器 `:443` 的 TCP RST，握手根本没开始。`qq.com / tencent.com / aliyun.com / taobao.com / 163.com / bing.com` 能过（拿到 Caddy 的 alert），`google.com / cloudflare.com / github.com / foo.bar / example.com` 和本域名全部 RST；境外节点（`r.jina.ai`、`hackertarget`）测同一 URL 也是 `ERR_CONNECTION_RESET`。
+  - 结论：**入站侧按 SNI 触发的重置**，与"未备案域名"高度吻合（服务器在腾讯云上海境内，`*.site` 没有 ICP 备案）。证书 11-21 能签下来是因为 tls-alpn-01 走 443 且当时还没被拦。这一点尚未证实为定论。
+  - 附带一个真配置缺口：`ufw` 只放行了 443，没放行 `80/tcp`，所以外部 http 不通；之前看到的 308 是回环测试的结果。
+  - 可选出路（都要用户拍板，本仓库不擅自动服务器）：A 给域名做 ICP 备案；B 换香港/海外机器；C Cloudflare Tunnel 出口反连；D 临时用非标准端口（如 8443）绕 SNI 过滤。本仓库不改服务器用户、防火墙、Caddy、systemd，也不动 `22/25565/25575`、`mc.service` 和 `new-api`。

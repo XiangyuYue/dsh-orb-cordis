@@ -142,6 +142,8 @@ API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHa
 
 2026-11-24 补验（1.0.1 / versionCode 1000101）：同一 Wi-Fi 下改成 `http://192.168.1.2:17381` 后连上；发一句话后宿主写出 `mobile-audio\<seq>.wav`，手机标题栏出现「播报中」并真的出声；退到桌面后由电脑触发一轮，通知栏出现「阿岚回复了」且不含正文，回到应用后通知消失。
 
+宿主升到 `0.2.0-dsh.112` 后复验：网关 `hello.name` 返回「阿岚」，手机标题变成「阿岚 · 已连接」；再发两句，`mobile-audio` 写出 `1.wav`（153 KB）和 `2.wav`（134 KB），轮询到「播报中」；后台触发一轮的通知标题也是「阿岚回复了」，回应用后清除。语音和通知都在宿主重启后的新出箱上重新走通了。
+
 ## 8. 三个踩过的坑
 
 - **流式回复只显示第一帧（截断）**：`ForEach` 用 `item.key` 作键，键不变时 ArkUI 复用旧组件、不再执行 item builder，所以后到的完整文本永远上不了屏。修法是把文本长度和 running 拼进键：`${item.key}:${item.text.length}:${item.running ? 1 : 0}`。要更省可以改 `@Observed` + `@ObjectLink`，但键方案改动最小。
