@@ -18,6 +18,14 @@
       "types": "./lib/code-agent-registry.d.ts",
       "default": "./lib/code-agent-registry.js"
     },
+    "./tavily-search": {
+      "types": "./lib/tavily-search.d.ts",
+      "default": "./lib/tavily-search.js"
+    },
+    "./screen-watch": {
+      "types": "./lib/screen-watch.d.ts",
+      "default": "./lib/screen-watch.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

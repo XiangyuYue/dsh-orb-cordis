@@ -64,6 +64,10 @@ export interface VoiceControllerOptions {
   interject?(text: string): void
   /** 和点「停止」相同的执行停止。没有在执行时不做事。 */
   stopTurn?(): void
+  /** A second consumer for the exact PCM the child is already playing; no extra synthesis. */
+  audio?(frame: { id: string, rate: number, frames: number, pcm: string, key?: string, text?: string }): void
+  /** Desktop stop/interject also stops any phone playing the mirrored clip. */
+  audioStop?(): void
 }
 
 const RESTART_LIMIT = 3
@@ -141,6 +145,8 @@ export class VoiceController {
   private assistantKey: string | undefined
   /** Keys that belonged to a previous turn; late updates must not reach the new queue. */
   private staleKeys = new Set<string>()
+  /** Queue ids restart at v1, so audio metadata is replaced on every play and cleared on stop. */
+  private readonly audioItems = new Map<string, { key?: string, text: string }>()
 
   constructor(private readonly options: VoiceControllerOptions) {
     this.queue = createQueue(this.ttsOn())
@@ -479,6 +485,14 @@ export class VoiceController {
       this.poll()
       return
     }
+    if (type === 'barge-in') {
+      // The child heard the user over the speaker and already stopped its own clip.
+      // Dropping the queue here is what keeps the ball from starting the next sentence
+      // on top of the person who just interrupted it.
+      debug('barge-in: dropping the speaking queue')
+      this.apply({ type: 'stop' })
+      return
+    }
     if (type === 'level' && typeof record?.value === 'number') {
       // The child measures the same microphone the page is waiting on. Forward it only
       // while transcription is open; never during wake or playback.
@@ -492,8 +506,22 @@ export class VoiceController {
       this.onUtterance(record.text, record.mode, record.keyword === true)
       return
     }
+    if (type === 'audio' && typeof record?.id === 'string' && typeof record.pcm === 'string') {
+      const id = record.id
+      const meta = this.audioItems.get(id)
+      this.options.audio?.({
+        id,
+        rate: Number(record.rate) || 24000,
+        frames: Number(record.frames) || 0,
+        pcm: record.pcm,
+        ...(meta?.key === undefined ? {} : { key: meta.key }),
+        ...(meta === undefined ? {} : { text: meta.text }),
+      })
+      return
+    }
     if (type === 'playback' && typeof record?.id === 'string' && record.phase === 'end') {
       debug(`playback-end id=${record.id}`)
+      this.audioItems.delete(record.id)
       this.apply({ type: 'playback-ended', id: record.id })
       this.poll()
     }
@@ -744,8 +772,14 @@ export class VoiceController {
   private dispatch(effects: readonly QueueEffect[]): void {
     for (const effect of effects) {
       debug(`dispatch ${effect.type} id=${effect.id}${effect.type === 'play' ? ` text=${effect.text.length}` : ''} link=${this.link !== undefined} live=${this.live}`)
-      if (effect.type === 'play') this.link?.send({ type: 'speak', id: effect.id, text: effect.text })
-      else this.link?.send({ type: 'stop-speak', id: effect.id })
+      if (effect.type === 'play') {
+        this.audioItems.set(effect.id, { key: this.assistantKey, text: effect.text })
+        this.link?.send({ type: 'speak', id: effect.id, text: effect.text })
+      } else {
+        this.audioItems.clear()
+        this.options.audioStop?.()
+        this.link?.send({ type: 'stop-speak', id: effect.id })
+      }
     }
   }
 

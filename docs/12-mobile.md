@@ -1,0 +1,149 @@
+# 阿岚手机端（HarmonyOS NEXT）
+
+> 第一版目标：同一 Wi-Fi 下，手机与电脑里的同一个阿岚聊天。电脑仍是本体，手机不创建另一个 Agent，也不复制记忆文件。
+
+## 1. 结构
+
+```text
+HarmonyOS 手机                         Windows
+┌────────────────┐  WebSocket + token  ┌─────────────────────────┐
+│ apps/alan-mobile │ ────────────────→ │ dsh-orb MobileGateway   │
+│ 设置 / 聊天 UI   │ ←──────────────── │ 127.0.0.1 或 LAN :17381 │
+└────────────────┘   整消息流式更新     └──────────┬──────────────┘
+                                                  │
+                                           OrbRuntime（唯一本体）
+                                                  │
+                              会话 / 人设 / 记忆 / 模型 / 工具 / 归档
+```
+
+- 网关代码：`packages/host/src/mobile.ts`。
+- `OrbRuntime.broadcast()` 把同一份运行事件同时发给桌面悬浮球和手机。
+- 手机只收到 `user / assistant / notice` 三种消息块；推理、工具参数和桌面状态不会进入手机协议。语音不进消息块，另走 `voice-audio` 元数据事件，见第 6 节。
+- 每条更新携带消息块当前的**完整文本**，不是需要客户端拼接的 token。新连接及手动 `sync` 都收到完整快照。
+- 手机只持久化电脑地址与令牌，不持久化聊天正文。历史由电脑下发。
+
+## 2. 启用电脑网关
+
+profile 文件：`D:\dsh-home\profiles\desktop\orb-mobile.json`。
+
+```json
+{
+  "enabled": true,
+  "host": "0.0.0.0",
+  "port": 17381,
+  "token": "替换为至少 32 字节的随机令牌"
+}
+```
+
+- 文件不存在或 `enabled` 不是 `true`：不监听。
+- 启用但令牌为空：插件生成 32 字节随机令牌并写回文件。
+- JSON 损坏：按关闭处理，不会退化成无鉴权端口。
+- `0.0.0.0` 用于当前的家庭局域网。不要把 `17381` 直接映射到公网；公网阶段应改回本机监听，再走 SSH/WSS。
+- 改文件后重启 DSH。插件日志只打印监听地址，不打印令牌或聊天内容。
+- Windows 首次监听可能弹出防火墙提示，只允许**专用网络**。手机仍连不上时，检查路由器是否开启了 AP/客户端隔离。
+
+健康检查（只返回协议版本，不含名字或会话）：
+
+```powershell
+curl.exe http://127.0.0.1:17381/health
+```
+
+## 3. 构建 HarmonyOS 应用
+
+工程：`apps/alan-mobile`。无三方依赖，Stage 模型，API 26 / HarmonyOS NEXT。
+
+**2026-11-22 已完成真机验收**：DevEco Studio 26.0.1、HarmonyOS SDK 26.0.1、hvigor 6.26.20，签名 `assembleHap` 为 BUILD SUCCESSFUL；通过 `hdc` 安装到 Mate 60（BRA-AL00，API 26），随后完成真实问答：手机发送「手机通道测试，只回复收到。」，电脑里的同一会话回复「收到。」并推回手机。
+
+1. 使用支持 API 26 的 DevEco Studio，并安装 API 26 SDK。本机最终采用 `compatibleSdkVersion: 26.0.0`、`targetSdkVersion: 26.0.1`。只写 26.0.1 的兼容下限会被这台手机以 `9568297 older sdk version` 拒绝。
+2. 用 DevEco Studio **打开 `apps/alan-mobile` 目录本身**，不要打开整个 dsh-orb 仓库。
+3. 等 ohpm / hvigor 同步完成。`hvigor/hvigor-config.json5` 的 `modelVersion: 5.0.0` 是本机当前模板仍在使用的**配置模型版本**，不是 SDK 或 hvigor 程序版本，不要删除。DevEco 26 把自动签名写入 `.sign/sign-config.json5`；其中含密钥口令，已加入 `.gitignore`，源码压缩包也必须排除 `.sign/`。
+4. 手机开启开发者模式和 USB 调试并连接电脑。
+5. 在 `File → Project Structure → Project → Signing Configs` 使用自动签名；按 IDE 提示登录华为账号并绑定这台调试设备。
+6. 选择 `entry` 与真机，点击 Run。调试 HAP 由 DevEco 安装；发布证书与 AGC 上架不属于第一版。
+
+本机命令行复现（路径按实际安装位置调整）：
+
+```powershell
+$env:DEVECO_SDK_HOME = 'D:\DevEco Studio\sdk'
+$env:JAVA_HOME = 'D:\DevEco Studio\jbr'
+$env:PATH = 'D:\DevEco Studio\jbr\bin;' + $env:PATH
+& 'D:\DevEco Studio\tools\ohpm\bin\ohpm.bat' install
+& 'D:\DevEco Studio\tools\hvigor\bin\hvigorw.bat' assembleHap --no-daemon
+```
+
+未配置签名时仍能完成编译和打包，但产物带 `unsigned` 后缀，不能直接当作已签名安装包交付。
+
+官方参考：
+
+- [Stage 模型应用程序包结构](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/application-package-structure-stage)
+- [WebSocket API](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-websocket)
+- [应用签名](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/ide-signing)
+
+## 4. 手机首次连接
+
+1. 电脑运行 DSH 和已启用手机网关的 dsh-orb。
+2. 手机与电脑连接同一个 Wi-Fi。
+3. 手机打开「阿岚」，填写：
+   - 电脑地址：`192.168.x.x:17381`（也可完整写 `ws://192.168.x.x:17381/ws`）
+   - 配对令牌：上述 `orb-mobile.json` 里的 `token`
+4. 点「连接」。应用用 `Authorization: Bearer …` 请求头鉴权，地址栏和聊天里不显示令牌。
+5. 顶部显示「已连接」后即可发送。电脑上原有的对话会出现在手机里；在手机发送也会回到同一个悬浮球会话。
+
+## 5. 协议（version 1）
+
+WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支持 `?token=` 供其他客户端调试。
+
+客户端 → 电脑：
+
+| 消息 | 用途 |
+| --- | --- |
+| `{type:"prompt", text, clientId?}` | 发送一句话；空文本和超过 8000 字会被拒绝 |
+| `{type:"stop"}` | 停止当前回合 |
+| `{type:"sync"}` | 重新请求完整快照 |
+| `{type:"ping"}` | 应用层探活，返回 `pong` |
+
+电脑 → 客户端：`hello`（名字、会话、回合状态、完整消息数组）、`block`、`block-drop`、`turn`、`session`、`reset`、`status`、`accepted`、`error`、`pong`，以及语音用的 `voice-audio`、`voice-audio-stop`。
+
+音频字节不走 WebSocket：`voice-audio` 只带 `{seq,id,url,mime,sampleRate,durationMs,bytes,createdAt}`，手机凭同一枚 Bearer 令牌去 `GET /audio/<seq>.wav` 取 WAV。没有令牌返回 401，序号不存在返回 404；`?token=` 同样可用。
+
+限制：最多 4 台设备、单条客户端帧 16 KiB、慢消费者缓冲超过 1 MiB 会断开、30 秒心跳。重连只重新拉快照，不自动重发提示词，避免一句话执行两遍。
+
+## 6. 语音播报与后台通知
+
+宿主把**正在播放的同一份 PCM**镜像给手机，不重复调用 TTS：本地/自建后端整段镜像，通义按句累积、`onDone` 后才镜像，被停止或出错的句子不发。手机端 `VoicePlayer` 依次下载 → 写沙箱 → `AVPlayer.fdSrc` 顺序播放，播完删文件；`voice-audio-stop` 或新一轮开始时代次加一，旧下载和旧播放一起取消。
+
+- 出箱目录：`D:\dsh-home\dsh-orb\mobile-audio`，最多 24 段 / 12 MiB，单段上限 6 MiB、120 秒，宿主重启序号归零；手机重连时用快照里的 `audio` 把 `knownSeq` 对齐，避免重播历史。
+- 开关沿用同一个 `voiceEnabled`，不在手机上另开合成路径，API Key 不上手机。
+- 后台通知是**本地通知**：应用退到后台后，助手块结束会发一条 ID 1001 的通知，标题是她的名字，正文只有「点回来看看看。」，不带聊天内容；回到应用 `onPageShow` 立即清除。
+- 后台保活用 `DATA_TRANSFER` 短时连续任务 + `audioPlayback` 后台模式 + `ohos.permission.KEEP_BACKGROUND_RUNNING`。这只是"进程还活着"级别的保活，系统对短时任务有时限。
+
+**没有实现 AGC Push Kit**，所以不能声称杀进程后仍能可靠推送；真要长期后台收消息得接 Push Kit 或常驻服务，属于下一阶段。
+
+## 7. 第一版边界
+
+- DSH 必须运行；电脑关机或睡眠后，手机不能继续聊。
+- 只保证当前前台使用。退后台后靠短时 `DATA_TRANSFER` 任务续命，系统可能随时挂起连接；回到前台自动重连并拉快照。后台回复只发本地通知，**没有 Push Kit**，杀进程后收不到。
+- 文字 + 语音播报 + 后台回复通知。没有图片、附件、工具卡片、提问卡片和会话管理页面。
+- 手机和桌面共用当前会话。这是有意设计，不是多账号/多会话服务。
+- 当前只验证家庭局域网。出门使用需要第二阶段：电脑仅监听本机，SSH 反向隧道到用户服务器，手机经可信 HTTPS/WSS 域名连接。
+
+## 7. 验证
+
+```powershell
+# 宿主类型检查
+npx tsc --noEmit -p packages/host/tsconfig.json
+
+# 真实 WebSocket 客户端：错误令牌、快照、流式块、发送、停止、长度限制
+node --experimental-transform-types --disable-warning=ExperimentalWarning `
+  --test --test-isolation=none packages/host/tests/mobile.test.ts
+```
+
+API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHap` 均已通过；剩余编译警告只有 preferences 同步 API 的异常处理提示。2026-11-22 已在 Mate 60 真机验证首屏、连接设置、`阿岚 · 已连接`、用户/助手气泡，以及一次完整的手机提问和电脑回复。前台/后台切换、弱网、停止按钮和长期运行仍需要继续观察，不能用一次成功问答替代这些长期验收。
+
+2026-11-24 补验（1.0.1 / versionCode 1000101）：同一 Wi-Fi 下改成 `http://192.168.1.2:17381` 后连上；发一句话后宿主写出 `mobile-audio\<seq>.wav`，手机标题栏出现「播报中」并真的出声；退到桌面后由电脑触发一轮，通知栏出现「阿岚回复了」且不含正文，回到应用后通知消失。
+
+## 8. 三个踩过的坑
+
+- **流式回复只显示第一帧（截断）**：`ForEach` 用 `item.key` 作键，键不变时 ArkUI 复用旧组件、不再执行 item builder，所以后到的完整文本永远上不了屏。修法是把文本长度和 running 拼进键：`${item.key}:${item.text.length}:${item.running ? 1 : 0}`。要更省可以改 `@Observed` + `@ObjectLink`，但键方案改动最小。
+- **打开键盘把整页顶飞**：HarmonyOS 默认键盘避让是 `KeyboardAvoidMode.OFFSET`（整页上移），`height('100%')` 的页面会连标题一起被顶出屏幕，看起来像"聊天窗口消失"。修法是在 `aboutToAppear` 里 `getUIContext().setKeyboardAvoidMode(UiKeyboardAvoidMode.RESIZE)`，并让输入框 `onFocus` 后延时再滚一次底。
+- **名字显示成「大肥鱼」**：手机标题、头像首字和通知都读宿主的 `personaName`，它和人设正文里"你叫「阿岚」"是两个独立字段。改人设文案不会改这个名字；两边必须一起改成「阿岚」，否则通知会写成「大肥鱼回复了」。出厂默认已在 `chat-mode.ts` 改为「阿岚」。

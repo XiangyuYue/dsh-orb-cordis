@@ -345,6 +345,40 @@ function assertTargetInput(ops: WindowsDesktopOps, hwnd: number | undefined): vo
 }
 
 /**
+ * 点击/打字前，把这一屏所属的窗口推到前台。
+ *
+ * 键盘（`postKey`）是直接把消息投递到目标窗口队列的，窗口被挡住也能打字；
+ * 而点击走全局 `SendInput`，Windows 是**按光标位置做命中测试**的——目标窗口如果被别的窗口
+ * 压着，这一下就落到遮挡者身上，目标程序什么都没收到，工具却照样报 `Clicked ...`。
+ * 2026-11-16 用户的原话就是「用鼠标点这个窗口没有反应，键盘倒是通的」。
+ *
+ * 所以这里宁可抛错，也不要在目标不在前面的时候假装点到了。
+ * @throws 当窗口无法成为前台时；抛错之后不会再发任何输入。
+ */
+function restoreClickFocus(
+  host: WindowsDesktopOps,
+  screen: { readonly windowId?: number, readonly transientWindowIds?: readonly number[], readonly appName?: string },
+): void {
+  if (screen.windowId === undefined) return
+  const foreground = host.foregroundWindowId()
+  if (foreground === screen.windowId || screen.transientWindowIds?.includes(foreground) === true) return
+  // 同一个程序弹出的窗口不要抢焦点——**下拉菜单、右键菜单、气泡提示都是独立的 HWND**，
+  // 它们一旦成为前台，下面的 focusWindow(target) 会把菜单直接关掉。
+  // 2026-11-16 加守卫之后就出过这个症状，她原话是「菜单老是被自动关掉」「菜单每次都被吞」。
+  // 只要前台窗口和目标是同一个 app，就说明用户正站在自己的菜单里，别动它。
+  if (screen.appName !== undefined && screen.appName !== '') {
+    const owner = host.windowAppName(foreground)
+    if (owner !== undefined && owner.toLowerCase() === screen.appName.toLowerCase()) return
+  }
+  if (host.focusWindow(screen.windowId)) return
+  const label = screen.appName === undefined || screen.appName === '' ? `window ${String(screen.windowId)}` : screen.appName
+  throw new Error(
+    `computer-use: ${label} 不在最前面，这一下会被压在它上面的窗口吃掉。`
+    + '先把那个窗口点到最前（或自己点一下窗口内部），再重试',
+  )
+}
+
+/**
  * Move keyboard focus to the window the session last observed when it is not already foreground.
  * A session without a window id posts keys as-is: it must not guess a foreground window.
  * @param host - Win32 operations.
@@ -531,6 +565,8 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
       const host = await use()
       const point = pointOf(input.position, input.screen)
       const abort = liveSignal(signal)
+      // 目标不在最前时点击会被遮挡者吃掉，先把它推到前台；推不动就明确报错。
+      restoreClickFocus(host, input.screen)
       const modifiers = (input.modifiers ?? []).map(postedKey)
       if (modifiers.length === 0) {
         await clickAt(host, input.button, input.count, point, abort)
@@ -544,6 +580,8 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
     async typeText(input: TypeInput, signal) {
       const host = await use()
       const abort = liveSignal(signal)
+      // 打字是「先点一下定位、再粘贴」，那一下同样会被遮挡者吃掉。
+      restoreClickFocus(host, input.screen)
       await clickAt(host, 'left', 1, pointOf(input.position, input.screen), abort)
       if (input.replace) await chord(host, [postedVk(0x11), postedVk(0x41)], abort)
       const previous = host.saveClipboard()

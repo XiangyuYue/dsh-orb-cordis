@@ -401,6 +401,23 @@ function placement(displays: { bounds: Rect; workArea: Rect }[], x: number, y: n
   return placed
 }
 
+describe('expand preview', () => {
+  it('predicts the direction of the expand it precedes, without touching the window', () => {
+    // 渲染端先用 previewExpand 把球贴到「窗口将要生长的那条边」，再改尺寸。
+    // 预告和真正的展开必须给出同一个方向，否则球会锚在错的一侧。
+    const displays = [pair(0, 0, 1920, 1080)]
+    for (const [x, y] of [[1500, 400], [200, 400], [200, 60], [1500, 60]] as const) {
+      const placed = placement(displays, x, y)
+      const preview = placed.previewExpand()
+      // 预告只读：一次 setBounds 都没发生。
+      assert.equal(lastBounds.get(placed), undefined)
+      const expanded = placed.setExpanded(true)
+      assert.equal(preview.horizontal, expanded.horizontal)
+      assert.equal(preview.vertical, expanded.vertical)
+    }
+  })
+})
+
 function nearest(displays: { bounds: Rect; workArea: Rect }[], point: { x: number; y: number }) {
   let best = displays[0]
   let bestDistance = Number.POSITIVE_INFINITY

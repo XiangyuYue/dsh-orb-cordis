@@ -15,6 +15,7 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { parseVoiceSettings, type VoiceSettings } from '@dsh-orb/voice/settings'
 import { isAvatarPresetId } from './avatar-presets.ts'
 import { CHAT_STYLE_FILE, DEFAULT_CHAT_STYLE_TEXT, parseChatStyle, type ChatStyle } from './chat-style.ts'
+import { CHAT_MODE_FILE, readChatMode, type ChatMode } from './chat-mode.ts'
 
 const PERMISSION_FILE = 'orb-permission.json'
 const MODELS_FILE = 'orb-agent-models.json'
@@ -194,6 +195,7 @@ export class ProfileStore {
   private whatsNewValue: Set<string>
   private voiceValue: VoiceSettings
   private chatStyleValue: ChatStyle
+  private chatModeValue: ChatMode
 
   constructor(readonly dir: string) {
     const permission = readPermission(dir)
@@ -203,6 +205,7 @@ export class ProfileStore {
     this.millifractionValue = readMillifraction(dir)
     this.observationFrameValue = readObservationFrame(dir)
     this.chatStyleValue = readChatStyle(dir)
+    this.chatModeValue = readChatMode(dir, legacyChatModeDir())
     const selection = readSelection(dir)
     this.selectionValue = selection.enabled
     this.selectionLanguage = selection.language
@@ -292,6 +295,16 @@ export class ProfileStore {
   setChatStyle(next: ChatStyle): void {
     this.chatStyleValue = next
     writeJson(join(this.dir, CHAT_STYLE_FILE), next)
+  }
+
+  /** 闲聊模式：写进目标工作区 AGENTS.md 的人设，独立于悬浮球的提示词段落。 */
+  chatMode(): ChatMode {
+    return this.chatModeValue
+  }
+
+  setChatMode(next: ChatMode): void {
+    this.chatModeValue = next
+    writeJson(join(this.dir, CHAT_MODE_FILE), next)
   }
 
   /** Pixel on macOS, millifraction on Windows, unless the profile file says otherwise. */
@@ -661,4 +674,11 @@ function removeIfPresent(file: string): void {
 
 function isEnoent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+/** 旧独立插件 dsh-orb-chat 把配置放在 %DSH_HOME%/dsh-orb-chat.json，只用于一次性迁移。 */
+function legacyChatModeDir(): string {
+  if (process.env.DSH_HOME) return process.env.DSH_HOME
+  const home = process.env.USERPROFILE || process.env.HOME || '.'
+  return join(home, '.dsh')
 }

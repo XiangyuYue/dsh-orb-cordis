@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 const TARGET_RATE = 16000
 const READY_MS = 5000
 
-export type CaptureFailure = 'mic-denied' | 'no-device' | 'unavailable' | 'failed' | 'crashed'
+export type CaptureFailure = 'mic-denied' | 'no-device' | 'unavailable' | 'failed' | 'crashed' | 'silent'
 
 export interface CaptureHandlers {
   onPcm(samples: Float32Array): void
@@ -50,6 +50,8 @@ export class NativeCapture implements CaptureSource {
   private timer: ReturnType<typeof setTimeout> | undefined
   private settled = false
   private reportedError = false
+  /** 主动关闭（换源/停止听）时 helper 也会退出，那不是崩溃。 */
+  private closing = false
 
   constructor(private readonly binary: string) {}
 
@@ -103,12 +105,19 @@ export class NativeCapture implements CaptureSource {
       this.fail(handlers, 'failed', error.message)
     })
     child.on('exit', () => {
-      if (this.settled || this.reportedError) return
-      this.fail(handlers, 'crashed', 'capture exited before ready')
+      if (this.reportedError || this.closing) return
+      if (!this.settled) {
+        this.fail(handlers, 'crashed', 'capture exited before ready')
+        return
+      }
+      // ready 之后再退出：麦克风已经没了，可 child 那边还以为在听——唤醒词从此再不会命中。
+      // 这条必须报，否则一次崩溃就是永久失聪。
+      handlers.onFailure('crashed', 'capture exited after ready')
     })
   }
 
   close(): void {
+    this.closing = true
     this.settled = true
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
@@ -144,11 +153,30 @@ export class CpalCapture implements CaptureSource {
       }
       const capture = pickCapture(cpal, device)
       const resampler = capture.needsResample ? new sherpa.LinearResampler(capture.rate, TARGET_RATE) : undefined
+      // node-cpal can hand back a running stream that never leaves zero (an Intel Smart Sound
+      // device does exactly this here). One second of pure silence is not an ambient room, and
+      // the caller needs to hear about it so it can fall back to the capture helper.
+      let silentSamples = 0
+      let heardAnything = false
+      let silenceReported = false
       const stream = device.buildInputStream(
         capture.config,
         cpal.SampleFormat.F32,
         (data: Float32Array) => {
-          if (this.closed) return
+          if (this.closed || silenceReported) return
+          if (!heardAnything) {
+            for (let i = 0; i < data.length; i += 1) {
+              if (data[i] !== 0) { heardAnything = true; break }
+            }
+            if (!heardAnything) {
+              silentSamples += data.length
+              if (silentSamples >= TARGET_RATE) {
+                silenceReported = true
+                handlers.onFailure('silent', 'node-cpal delivered one second of exact silence')
+                return
+              }
+            }
+          }
           let mono = toMono(data, capture.channels)
           if (resampler) mono = resampler.resample(mono)
           handlers.onPcm(mono)

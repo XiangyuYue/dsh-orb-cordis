@@ -4,7 +4,7 @@
  */
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
@@ -13,6 +13,7 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { Appearance, ThemePreference } from './appearance.ts'
 import { avatarPresetSrc } from './avatar-presets.ts'
 import type { ModelCatalog } from './catalog.ts'
+import { chatModeWorkspace, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
 import { cancelRuntimeDownload, isRuntimeDownloadCancelled, purgeRuntimeArtifacts, resolveElectronBinary } from './electron-runtime.ts'
 import { helperMain } from './helper-path.ts'
 import {
@@ -54,6 +55,8 @@ import { publishScreenOwner } from './screen-owner.ts'
 import { selectModelKeepDefault } from './select-model.ts'
 import { createForegroundMemory } from './windows-foreground.ts'
 import { EMPTY_UPDATE_STATE, type UpdateChecker, type UpdateState } from './update.ts'
+import { MobileGateway, readMobileSettings, type MobileMessage } from './mobile.ts'
+import { MobileAudioOutbox, type MobileAudioClip } from './mobile-audio.ts'
 
 /** Host services the plugin injects. Shapes match the official 0.1.7-rc.2 controllers. */
 export interface OrbContext {
@@ -206,6 +209,53 @@ const RUNTIME_RETRY_DELAYS_MS = [5_000, 30_000, 2 * 60_000]
 const HELPER_RETRY_DELAYS_MS = [500, 2_000, 10_000, 5 * 60_000]
 /** Strip poll cadence; the helper ticks elapsed clocks itself. */
 const AGENT_POLL_MS = 1_000
+/**
+ * 上下文到这个量就换会话。实测：一万 token 时首字 4–5 秒，九万时 25–35 秒。
+ * 四万是「还很快」和「开始变慢」之间的折中。
+ */
+const ROTATE_TOKENS = 128_000
+
+/** 会话节选的字数预算：一次轮换最多丢掉 128k 上下文，只留 1.8k 接不住前情。 */
+const DIGEST_BUDGET = 4000
+/** 头部保留比例：留一点「开头在聊什么」，剩下的给最近的对话。 */
+const DIGEST_HEAD_SHARE = 0.3
+
+/**
+ * 从一场对话的逐行节选里挑出预算内的部分。
+ * 装得下就全留；装不下就头部保留 30%、其余留给最新，中间那截舍掉。
+ */
+function selectDigest(lines: readonly string[], budget: number): string[] {
+  const total = lines.reduce((sum, line) => sum + line.length + 1, 0)
+  if (total <= budget) return [...lines]
+  const headBudget = Math.floor(budget * DIGEST_HEAD_SHARE)
+  const head: string[] = []
+  let used = 0
+  for (const line of lines) {
+    if (used + line.length + 1 > headBudget) break
+    head.push(line)
+    used += line.length + 1
+  }
+  const tail: string[] = []
+  let tailUsed = 0
+  const tailBudget = budget - used
+  for (let i = lines.length - 1; i >= head.length; i -= 1) {
+    const line = lines[i]
+    if (tailUsed + line.length + 1 > tailBudget) break
+    tail.push(line)
+    tailUsed += line.length + 1
+  }
+  return [...head, ...tail.reverse()]
+}
+/** 回合完全没事件多久算卡死；以及多久检查一次。 */
+const STALL_MS = 90_000
+/** 进展看门狗插进重发文本的前缀：靠它区分「用户自己说的话」和「我们补的提醒」。 */
+const SPIN_MARK = '（提醒：'
+const STALL_CHECK_MS = 15_000
+/**
+ * 判断「这一句是活儿还是闲聊」。命中就把闲聊会话升格成全能力会话。
+ * 只是粗筛：漏判的代价是她在闲聊会话里说「我做不了」，误判的代价是一次多余的会话切换。
+ */
+const TASK_WORDS = /(帮我|帮个忙|你来|你直接|动手|打开|关掉|关一下|整理|复制|粘贴|发送|发到|发给|截图|屏幕上|桌面上|设置|安装|下载|运行|执行|改一下|修一下)/
 /** How long a ball-initiated main-window target (session jump, settings) stays valid: long enough for a cold app launch. */
 const MAIN_WINDOW_TARGET_TTL_MS = 30_000
 /** Caller conversations cycle through this many attribution colors. */
@@ -303,6 +353,28 @@ export class OrbRuntime {
   private questionBody: readonly ShownQuestion[] | undefined
   private turnRunning = false
   private turnInterrupted = false
+  /** 最近一次 provider 回报的上下文 token 数；换会话时清零。 */
+  private contextTokens = 0
+  /** 回合看门狗：模型一路不回话时，不能让球假装还在忙。 */
+  private stallTimer: ReturnType<typeof setInterval> | undefined
+  private lastEventAt = 0
+  private stallRetried = false
+  private lastPromptText = ''
+  /** 进展看门狗：一轮里的工具画像，用来认出「有动作但没进展」。 */
+  private spinReads = new Set<string>()
+  private spinWrites = 0
+  private spinErrors = 0
+  private spinCalls = 0
+  /** 同一条用户请求最多提醒一次；来了新消息才归零，否则重发会无限循环。 */
+  private spinNudges = 0
+  /** 原始用户请求：重发永远基于它，提醒不会层层叠加。 */
+  private spinBasePrompt = ''
+  /** 这一轮要前置给模型的记忆快照（只进模型，不改用户看到的那句）。 */
+  private pendingMemoryPrefix = ''
+  /** 上一次投进会话的记忆快照；内容没变就不重复投。 */
+  private lastMemoryInjected = ''
+  /** 本段对话里投过几次记忆快照；用来周期性续投，防止上下文被压缩后记忆凭空消失。 */
+  private memoryTurns = 0
   /** Bumped every time a turn starts; stopTurn uses it to spot a turn that replaced its own. */
   private turnEpoch = 0
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
@@ -370,6 +442,11 @@ export class OrbRuntime {
   private appearance: Appearance = {}
   /** Set by the plugin entry; the settings routes and the ball menu both drive it. */
   private updater: UpdateChecker | undefined
+  /** Optional LAN/WSS phone view. It shares this runtime instead of creating a second agent. */
+  private mobile: MobileGateway | undefined
+  private mobileAudio: MobileAudioOutbox | undefined
+  private mobileStarting: Promise<void> | undefined
+  private mobileStopped = false
   /** Retention for the floating-ball workspace history; routes and scheduling delegate here. */
   private readonly history: HistoryCleaner
   private readonly overlayWaiters = new Map<string, () => void>()
@@ -461,6 +538,11 @@ export class OrbRuntime {
         const epoch = this.turnEpoch
         this.run('stop', () => this.stopTurn(epoch))
       },
+      audio: (frame) => {
+        const clip = this.mobileAudio?.write(frame)
+        if (clip) this.mobile?.publishAudio(clip)
+      },
+      audioStop: () => { this.mobile?.publishVoiceStop() },
     })
     this.voiceDownloads = new VoiceDownloads(() => ({
       kws: dshHomePath('dsh-orb', 'voice', 'kws'),
@@ -862,11 +944,207 @@ export class OrbRuntime {
     await this.preempt(trimmed, key)
   }
 
+  /**
+   * 前台瘦身：闲聊会话不背工具（`{"preset":"chat"}`），省下固定开销、也省掉截图/剪贴板那条崩溃面。
+   *
+   * 但能力不能丢。这一句只要带动作词，就把会话换成 `computer-use` 的全能力会话再来一遍——
+   * 也就是「升格直连」：她说「我来」之后，是真的能点开窗口、粘贴、发送的。
+   * 换会话用 `sessionController.create`，和新建对话同一条路，adopt 之后这一轮直接发到新会话。
+   */
+  private async maybeEscalate(text: string): Promise<void> {
+    if (this.agentPreset() !== 'chat') return
+    if (!TASK_WORDS.test(text)) return
+    try {
+      const session = await this.ctx.sessionController.create({
+        workspaceId: await this.workspaceId(),
+        agentPreset: 'computer-use',
+      })
+      await this.adopt(session.sessionId)
+      this.status('这活儿我亲自来（已切到全能力会话）')
+    } catch (error) {
+      // 升格失败不影响这一轮：留在闲聊会话里如实回一句，别把消息吞了。
+      console.error(`dsh-orb: escalate failed: ${(error as Error).message}`)
+    }
+  }
+
+  /**
+   * 上下文超过阈值就换会话。
+   *
+   * 实测同一个会话：上下文一万时首字 4–5 秒，九万时 25–35 秒——模型和网络都没变。
+   * 到阈值就把最近这段对话节选写进 `memory/short.md`，再换一个干净会话；
+   * 下一轮的记忆注入把短期记忆带过去，话题不断，上下文回到一万以内。
+   */
+  private async maybeRotateSession(): Promise<void> {
+    if (this.contextTokens < ROTATE_TOKENS) return
+    const mode = this.store.chatMode()
+    if (!mode.enabled || !mode.memory) return
+    const workspace = chatModeWorkspace(mode)
+    const digest = this.recentDigest()
+    if (workspace !== '' && digest !== '') {
+      try {
+        await writeShortMemory(workspace, digest)
+      } catch (error) {
+        console.error(`dsh-orb: short memory write failed: ${(error as Error).message}`)
+      }
+    }
+    const before = this.contextTokens
+    this.contextTokens = 0
+    try {
+      await this.newSession()
+    } catch (error) {
+      console.error(`dsh-orb: rotate failed: ${(error as Error).message}`)
+      return
+    }
+    this.status(`聊到 ${Math.round(before / 1000)}k 上下文，换了个新对话（短期记忆已归档）`)
+  }
+
+  /** 把当前会话的节选写进短期记忆；刚换的新会话（上下文太少）跳过。 */
+  private async archiveContext(): Promise<void> {
+    if (this.contextTokens < 2000) return
+    const mode = this.store.chatMode()
+    if (!mode.enabled || !mode.memory) return
+    const workspace = chatModeWorkspace(mode)
+    const digest = this.recentDigest()
+    if (workspace === '' || digest === '') return
+    try {
+      await writeShortMemory(workspace, digest)
+      this.status('上一段对话已归档进短期记忆')
+    } catch (error) {
+      console.error(`dsh-orb: short memory write failed: ${(error as Error).message}`)
+    }
+  }
+
+  /** 最近几轮双方说的话，压成一段节选（工具输出不进摘要）。 */
+  private recentDigest(): string {
+    if (!this.sessionId) return ''
+    const session = this.ctx.sessions.get(this.sessionId)
+    if (!session) return ''
+    const lines: string[] = []
+    try {
+      for (const event of session.snapshotEvents()) {
+        const record = asRecord(event.data)
+        if (event.type === 'user/message') {
+          const source = asRecord(record?.source)?.kind
+          if (source !== undefined && source !== 'user') continue
+          const raw = userText(event.data)
+          // 我们拼进模型输入的记忆前缀会随用户消息一起存进会话；摘要前必须剥掉，
+          // 否则 short.md 里会混进上一份记忆，越滚越大（曾被撑到 55 处标记）。
+          const withoutPrefix = raw.includes('[用户刚刚说]') ? (this.afterSnapshot(raw) || raw) : raw
+          const text = withoutPrefix.replace(/\s+/g, ' ').trim()
+          if (text !== '') lines.push(`我：${text.slice(0, 100)}`)
+        } else if (event.type === 'assistant/message') {
+          const text = textOf(asRecord(record?.message)?.content).replace(/\s+/g, ' ').trim()
+          if (text !== '') lines.push(`你：${text.slice(0, 100)}`)
+        }
+      }
+    } catch {
+      return ''
+    }
+    // 攒满 DIGEST_BUDGET 为止。取舍改成「头尾各留一段」：
+    // 只从最新往回截，长对话就只剩尾巴，开头那些「我们本来在干什么」全丢了；
+    // 现在头部拿 30%，其余留给最近的对话，两头都接得住。
+    //
+    // 必须 join：`selectDigest` 返回的是行数组，而归档那边签名要的是整段文本。
+    // 漏了这个 join 的后果实测是**静默失败**——`digest.trim is not a function` 被上层
+    // catch 掉，只在日志里留一行，短期记忆就再也不更新了（2026-11-14 / 11-16 各中过）。
+    return selectDigest(lines, DIGEST_BUDGET).join('\n')
+  }
+
+  /**
+   * 每轮对话前把 `memory/` 三份刷进工作区的 AGENTS.md。
+   * 只靠人设里那句「会话开始先读」实测不生效（四十多个回合一次没读过），
+   * 把内容直接摆进提示词才是确定的；记忆文件没变时不会重复写盘。
+   */
+  /**
+   * 这一轮前置给模型的记忆快照。
+   * AGENTS.md 的指令链在悬浮球会话里实测不加载（预设提示词会加载），所以只能拼进模型输入；
+   * 你看到的消息仍是原文，只有模型多看到这一段带标记的上下文。
+   */
+  /** 去掉消息里已有的记忆前缀，避免同一句话被反复包一层。 */
+  private stripMemoryPrefix(text: string): string {
+    if (!text.startsWith('[dsh-orb 记忆快照')) return text
+    return this.afterSnapshot(text)
+  }
+
+  /**
+   * 取出 `[用户刚刚说]` 之后那句真正由用户说的话。
+   *
+   * 标记必须**从快照结尾往后**找：记忆正文本身也可能出现这几个字
+   * （`MEMORY.md` 里就写过一条讲这件事的笔记），用 `indexOf` 会切在记忆正文中间，
+   * 把半段记忆当成用户说的话记进 `short.md`。
+   */
+  private afterSnapshot(text: string): string {
+    const mark = '[用户刚刚说]'
+    const end = text.indexOf('<!-- dsh-orb-memory:end -->')
+    const at = text.indexOf(mark, end >= 0 ? end : 0)
+    return at < 0 ? '' : text.slice(at + mark.length).replace(/^\s+/, '')
+  }
+
+  private memoryPrefix(): string {
+    const mode = this.store.chatMode()
+    if (!mode.enabled || !mode.memory) return ''
+    const workspace = chatModeWorkspace(mode)
+    if (workspace === '') return ''
+    try {
+      const block = renderMemoryBlock(workspace)
+      // 「怎么跟他说话」那一节每轮都投，不进 sha1 去重：它是越聊越要靠它压住默认腔调的东西，
+      // 而整块快照只投一次、之后每八轮续投，聊到二十轮风格条目早就不在上下文里了。
+      // 它只有几行，重复投的成本可以忽略。
+      const style = renderStyleBlock(workspace)
+      if (block === '' && style === '') return ''
+      this.memoryTurns++
+      const tail = style === '' ? '' : `${style}\n\n`
+      // 同一段对话里整块只投一次，之后每 8 轮续投一次。
+      //
+      // 快照是拼在**每条**用户消息前面的：一句三四千字，四十轮就是六万多个 token，
+      // 而第 2 轮起它本来就已经躺在上下文里了——等于同一份记忆按轮次重复计费。
+      // 只有「换了会话」或「记忆真的改了」才需要重发整块；其余轮次给一句指针就够。
+      // 续投是保险：万一上下文被压缩掉开头的消息，最多八轮就能把记忆补回来。
+      // 指纹里要剥掉「（13 小时前更新）」这种**年龄标签**：它随时间自己变，记忆内容没变。
+      // 不剥的话，聊满一小时就有一轮哈希对不上，白投一整块（约 3900 字 ≈ 2000 token）。
+      // 实测命中过：同一场对话里 13 小时前更新 → 刚刚，两次都是全量。
+      const fingerprint = block.replace(/（(?:刚刚|\d+\s*(?:小时|天)前更新)）/g, '（）')
+      const stamp = `${this.sessionId ?? ''}|${createHash('sha1').update(fingerprint).digest('hex')}`
+      if (stamp !== this.lastMemoryInjected || this.memoryTurns % 8 === 0) {
+        this.lastMemoryInjected = stamp
+        return `[dsh-orb 记忆快照 · 插件注入，不是用户刚说的话]\n${block}\n\n${tail}[用户刚刚说]\n`
+      }
+      return `[dsh-orb 记忆快照 · 本次对话前面已经给过，内容没变]\n\n${tail}[用户刚刚说]\n`
+    } catch {
+      return ''
+    }
+  }
+
+  private async refreshMemory(): Promise<void> {
+    try {
+      const mode = this.store.chatMode()
+      if (!mode.enabled || !mode.memory) return
+      const result = await syncMemory(mode)
+      if (!result.ok) console.error(`dsh-orb: memory sync failed: ${result.error ?? 'unknown'}`)
+    } catch (error) {
+      console.error(`dsh-orb: memory sync failed: ${(error as Error).message}`)
+    }
+  }
+
   /** Start one new turn on the current session. The caller owns the user bubble. */
-  private async submitPrompt(trimmed: string): Promise<void> {
+  private async submitPrompt(rawTrimmed: string): Promise<void> {
+    // 幂等：同一句话被重复提交时，不要把记忆前缀再叠一层。
+    const trimmed = this.stripMemoryPrefix(rawTrimmed)
+    this.lastPromptText = trimmed
+    // 只有用户真的说话才更新基准；我们补的提醒不会盖掉它，也不会重置提醒次数。
+    if (!trimmed.includes(SPIN_MARK)) {
+      this.spinBasePrompt = trimmed
+      this.spinNudges = 0
+    }
     this.voice.activity()
     this.turnInterrupted = false
+    // 聊得太久就先归档再换会话：这一步必须在 beginTurn 之前，否则新会话拿到的是上一轮的状态。
+    await this.maybeRotateSession()
+    // 不再换会话：前台留在原地，重活交给 code_agent 派出去的 Worker（文章第 2 节）。
     this.beginTurn()
+    // 记忆必须先落进 AGENTS.md 再发这条消息：模型的指令是在回合开始时读的。
+    await this.refreshMemory()
+    this.pendingMemoryPrefix = this.memoryPrefix()
     if (this.sessionError && !this.sessionId) {
       // beginTurn already told voice the agent is busy. Ending the turn here
       // is what opens the microphone again; clearing the flag alone leaves it shut.
@@ -886,7 +1164,7 @@ export class OrbRuntime {
         requestId: randomUUID(),
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: trimmed }],
+        content: [{ type: 'text', text: this.pendingMemoryPrefix + trimmed }],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, new AbortController().signal)
       this.drain()
@@ -970,19 +1248,75 @@ export class OrbRuntime {
     return this.creating
   }
 
+  /**
+   * 这个会话的系统提示里有没有当前人设的名字。
+   * 预设提示词只在会话创建时组合一次，所以「改人设」必须靠换会话才生效。
+   */
+  private sessionPersonaCurrent(): boolean {
+    const mode = this.store.chatMode()
+    if (!mode.enabled || !mode.memory) return true
+    const marker = mode.personaName.trim()
+    if (marker === '' || this.sessionId === undefined) return true
+    const session = this.ctx.sessions.get(this.sessionId)
+    if (!session) return true
+    try {
+      for (const event of session.snapshotEvents()) {
+        if (event.type !== 'system/message') continue
+        return JSON.stringify(event.data ?? '').includes(marker)
+      }
+    } catch {
+      return true
+    }
+    // 还没有系统消息（空会话）：当作可接受，免得每次启动都重建。
+    return true
+  }
+
   private async createSession(): Promise<string> {
     const workspaceId = await this.workspaceId()
     const saved = await readSavedSession(this.sessionFile)
     if (saved !== undefined) {
-      if (await this.openConversation(saved)) return this.adopt(saved)
+      if (await this.openConversation(saved)) {
+        const adopted = this.adopt(saved)
+        // 人设是会话创建时组合进预设提示词的：旧会话没有当前人设就换新会话，
+        // 否则改了人设永远不生效，只能等用户手动点「新对话」。
+        if (this.sessionPersonaCurrent()) return adopted
+        console.error('dsh-orb: adopted session predates the current persona; starting a fresh one')
+        this.sessionId = undefined
+        await rm(this.sessionFile, { force: true })
+      }
       console.error('dsh-orb: saved session cannot be opened; creating a new one')
       await rm(this.sessionFile, { force: true })
     }
-    const session = await this.ctx.sessionController.create({
-      workspaceId,
-      agentPreset: 'computer-use',
-    })
+    const preset = this.agentPreset()
+    let session
+    try {
+      session = await this.ctx.sessionController.create({ workspaceId, agentPreset: preset })
+    } catch (error) {
+      // 配了个不存在的 preset 时不能让球开不了会话：退回全能力档，如实记一行。
+      console.error(`dsh-orb: preset "${preset}" rejected (${(error as Error).message}); falling back to computer-use`)
+      session = await this.ctx.sessionController.create({ workspaceId, agentPreset: 'computer-use' })
+    }
     return this.adopt(session.sessionId)
+  }
+
+  /**
+   * 悬浮球会话用哪个 agent preset。默认 `computer-use`（能动桌面、能截图、能操作剪贴板）。
+   *
+   * 两次宿主崩溃（0xC0000374，堆损坏）都发生在它的截图/剪贴板路径上；
+   * 想避开就把 profile 里的 `orb-agent-preset.json` 写成 `{"preset":"chat"}`：
+   * 少一套工具 schema，首字也更快，代价是不能替你在桌面上操作。
+   */
+  private agentPreset(): string {
+    const fallback = 'computer-use'
+    try {
+      const file = join(this.store.dir, 'orb-agent-preset.json')
+      if (!existsSync(file)) return fallback
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as { preset?: unknown }
+      const preset = typeof raw.preset === 'string' ? raw.preset.trim() : ''
+      return preset === '' ? fallback : preset
+    } catch {
+      return fallback
+    }
   }
 
   /**
@@ -1046,6 +1380,81 @@ export class OrbRuntime {
     } catch (error) {
       console.error(`dsh-orb: model fallback failed: ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+
+  /**
+   * Start the opt-in phone gateway without requiring the desktop helper. Turning the ball
+   * off therefore does not kill a phone conversation; unloading the plugin still closes it.
+   */
+  async startMobile(): Promise<void> {
+    this.mobileStopped = false
+    if (this.mobile) return
+    this.mobileStarting ??= (async () => {
+      const settings = readMobileSettings(this.store.dir)
+      if (!settings.enabled) return
+      const audio = new MobileAudioOutbox(dshHomePath('dsh-orb', 'mobile-audio'))
+      audio.start()
+      this.mobileAudio = audio
+      const gateway = new MobileGateway({
+        name: () => {
+          const name = this.store.chatMode().personaName.trim()
+          return name === '' ? '阿岚' : name
+        },
+        snapshot: () => this.mobileSnapshot(),
+        prompt: (text) => this.onPrompt(text),
+        stop: async () => {
+          if (this.sessionId && this.turnRunning) await this.stopTurn(this.turnEpoch)
+        },
+      }, audio)
+      let endpoint
+      try {
+        endpoint = await gateway.start(settings)
+      } catch (error) {
+        audio.stop()
+        this.mobileAudio = undefined
+        throw error
+      }
+      if (!endpoint) return
+      if (this.mobileStopped) {
+        await gateway.stop()
+        audio.stop()
+        this.mobileAudio = undefined
+        return
+      }
+      this.mobile = gateway
+      // The pairing token and chat text deliberately never reach the host log.
+      console.error(`dsh-orb: mobile gateway ${endpoint.host}:${endpoint.port}`)
+    })().finally(() => { this.mobileStarting = undefined })
+    return this.mobileStarting
+  }
+
+  stopMobile(): void {
+    this.mobileStopped = true
+    const gateway = this.mobile
+    this.mobile = undefined
+    this.mobileAudio?.stop()
+    this.mobileAudio = undefined
+    if (gateway) void gateway.stop()
+  }
+
+  /** A fresh phone connection gets whole messages, never a token-by-token reconstruction task. */
+  private mobileSnapshot(): { sessionId: string | null; running: boolean; messages: MobileMessage[]; audio: MobileAudioClip[] } {
+    const messages: MobileMessage[] = []
+    for (const key of this.blockOrder) {
+      const item = this.blocks.get(key)
+      if (!item || (item.kind !== 'user' && item.kind !== 'assistant' && item.kind !== 'notice')) continue
+      const text = item.kind === 'user' ? this.stripMemoryPrefix(item.text) : item.text
+      if (text.trim() === '') continue
+      messages.push({
+        key: item.key,
+        kind: item.kind,
+        text,
+        running: item.running,
+        ...(item.response ? { response: true } : {}),
+        ...(item.interrupted ? { interrupted: true } : {}),
+      })
+    }
+    return { sessionId: this.sessionId ?? null, running: this.turnRunning, messages, audio: this.mobileAudio?.list() ?? [] }
   }
 
   private async remember(sessionId: string): Promise<string> {
@@ -1129,6 +1538,7 @@ export class OrbRuntime {
     }
     if (fresh && this.turnRunning) {
       this.idleWarned = false
+      this.lastEventAt = Date.now()
       this.armIdle()
     }
   }
@@ -1172,6 +1582,7 @@ export class OrbRuntime {
     if (type === 'tool/call') {
       const name = toolName(data)
       if (!name) return
+      this.noteToolCall(name, toolArguments(data))
       const id = callId(data)
       const existing = id ? undefined : this.runningTool(name)
       const key = id ? `tool:${id}` : existing ?? `tool:${seq}`
@@ -1204,6 +1615,8 @@ export class OrbRuntime {
     const name = existing?.kind === 'tool' ? existing.text : toolName(record) || ''
     const content = Array.isArray(message?.content) ? message?.content : []
     const error = asRecord(record.error)
+    if (error !== undefined || message?.isError === true) this.spinErrors += 1
+    else this.spinErrors = 0
     const detail: ToolDetail = {
       args: existing?.detail?.args ?? '',
       result: clip(resultText(content, error ?? undefined), 8000),
@@ -1280,6 +1693,8 @@ export class OrbRuntime {
     const turn = numberOf(record.turn)
     const step = numberOf(record.step)
     const usage = readUsage(record.usage)
+    // 上下文规模直接看 provider 报的 totalTokens：这是决定首字快慢的唯一变量。
+    if (usage?.totalTokens !== undefined) this.contextTokens = usage.totalTokens
     // Only the newest settled message is the final answer; demote the previous one first.
     // The interrupted flag is raised after the demote: a demoted block belongs to an
     // earlier, completed answer and must not be republished as interrupted.
@@ -1373,9 +1788,97 @@ export class OrbRuntime {
    * Start (or adopt) a turn. The epoch is what lets stopTurn tell whether its await
    * still owns the turn it was asked to cancel.
    */
+  /** 回合看门狗：只对「完全没事件」生效，想得慢、在调工具都不会被误杀。 */
+  private armStall(): void {
+    this.lastEventAt = Date.now()
+    this.stallRetried = false
+    this.spinReads.clear()
+    this.spinWrites = 0
+    this.spinErrors = 0
+    this.spinCalls = 0
+    this.stopStall()
+    this.stallTimer = setInterval(() => { void this.checkStall() }, STALL_CHECK_MS)
+  }
+
+  private stopStall(): void {
+    if (this.stallTimer) clearInterval(this.stallTimer)
+    this.stallTimer = undefined
+  }
+
+  /** 记一次工具调用：读了哪些文件、有没有改、错了几次——进展看门狗的原料。 */
+  private noteToolCall(name: string, args: string): void {
+    this.spinCalls += 1
+    const kind = name.toLowerCase()
+    if (kind === 'edit' || kind === 'write' || kind === 'apply_patch') {
+      this.spinWrites += 1
+      return
+    }
+    if (kind !== 'read') return
+    // 只记「打开过哪些文件」：同一个文件换个 offset 再读是正常工作方式，
+    // grep/glob 更是拿同一个目录反复搜，都不该算成打转。
+    const matched = args.match(/"(?:file_path|path)"\s*:\s*"((?:[^"\\]|\\.)*)"/)
+    const target = matched?.[1]
+    if (target === undefined) return
+    this.spinReads.add(target)
+  }
+
+  /**
+   * 判「有动作但没进展」，空串表示没看出来。
+   * 只认硬信号：同一个文件读了三次却一个字节没改，或连续三次工具失败还在同一套思路里。
+   * 「调用重复」那层官方已有 repeat-tool-reminder 管着，这里只管实质进展。
+   */
+  private spinReason(): string {
+    if (this.spinCalls < 4) return ''
+    if (this.spinWrites === 0 && this.spinReads.size >= 3) {
+      return `已经看了 ${this.spinReads.size} 个文件，却一个都没改`
+    }
+    if (this.spinErrors >= 3) return `连续 ${this.spinErrors} 次工具调用失败`
+    return ''
+  }
+
+  private async checkStall(): Promise<void> {
+    if (!this.turnRunning || this.sessionId === undefined) return
+    const quiet = Date.now() - this.lastEventAt
+    if (quiet < STALL_MS) return
+    const sessionId = this.sessionId
+    // 进展看门狗：有事件在流、但事件在原地打转，比「完全没反应」更常见。
+    // 同一条用户请求最多提醒一次：重发会重新 armStall，不设上限就会每 15 秒烧一次。
+    const spin = this.spinBasePrompt === '' ? '' : this.spinReason()
+    if (spin !== '' && this.spinNudges < 1) {
+      this.spinNudges += 1
+      try {
+        await this.ctx.sessionController.cancel({ sessionId })
+      } catch {
+        // 已经停了
+      }
+      this.status('她好像卡在同一个地方了，我让她换个做法')
+      void this.submitPrompt(
+        `${this.spinBasePrompt}\n\n${SPIN_MARK}你刚才${spin}。换个做法再试；如果确实过不去，就停下来把卡点告诉用户，不要继续重复。）`,
+      )
+      return
+    }
+    // 一次重发：这段还没产出任何东西，重来一遍很便宜。
+    const retry = !this.stallRetried && this.lastPromptText !== ''
+    this.stallRetried = true
+    this.lastEventAt = Date.now()
+    try {
+      await this.ctx.sessionController.cancel({ sessionId })
+    } catch {
+      // 已经结束或不在跑了
+    }
+    if (retry) {
+      this.status('模型没响应，我重发一次')
+      void this.submitPrompt(this.lastPromptText)
+      return
+    }
+    this.stopStall()
+    this.status(`这条请求挂了 ${Math.round(quiet / 1000)} 秒，没有回音`)
+  }
+
   private beginTurn(): void {
     this.turnEpoch += 1
     this.turnRunning = true
+    this.armStall()
     this.selection.setSessionRunning(true)
     this.broadcast({ type: 'turn', running: true })
     this.voice.beginTurn()
@@ -1384,6 +1887,7 @@ export class OrbRuntime {
   private finishTurn(): void {
     this.turnRunning = false
     this.idleWarned = false
+    this.stopStall()
     this.selection.setSessionRunning(false)
     for (const key of [...this.blockOrder]) {
       const item = this.blocks.get(key)
@@ -1594,6 +2098,14 @@ export class OrbRuntime {
 
   private broadcast(message: unknown): void {
     for (const socket of this.sockets) this.send(socket, message)
+    if (!this.mobile) return
+    const record = asRecord(message)
+    if (record?.type === 'block' && record.kind === 'user' && typeof record.text === 'string') {
+      const text = this.stripMemoryPrefix(record.text)
+      if (text.trim() !== '') this.mobile.publish({ ...record, text })
+      return
+    }
+    this.mobile.publish(message)
   }
 
   /**
@@ -1634,13 +2146,36 @@ export class OrbRuntime {
         : {}),
     }
     delete env.ELECTRON_RUN_AS_NODE
-    const child = spawn(this.binary, [`--user-data-dir=${userData}`, helperMain()], {
+    // Windows 上这份 Electron 在受限令牌里初始化自己的沙箱会直接 STATUS_BREAKPOINT
+    // （0x80000003，无 stderr、无转储）。加 --no-sandbox 后 JS 才能跑起来。
+    const args = [`--user-data-dir=${userData}`]
+    if (process.platform === 'win32') args.push('--no-sandbox')
+    args.push(helperMain())
+    const child = spawn(this.binary, args, {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
     this.child = child
-    console.error(`dsh-orb: helper started pid ${child.pid ?? 'unknown'}`)
+    console.error(`dsh-orb: helper started pid ${child.pid ?? 'unknown'} binary=${this.binary} main=${helperMain()} ud=${userData}`)
+    // stderr 被管道接走却没人读，helper 一崩就只剩退出码。把原因写进日志。
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim()
+      if (text !== '') console.error(`dsh-orb: helper stderr: ${text.slice(0, 800)}`)
+    })
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim()
+      if (text !== '') console.error(`dsh-orb: helper stdout: ${text.slice(0, 400)}`)
+    })
+    child.on('error', (error: Error) => {
+      // spawn 失败时 `code` 才是最有用的那半句（EPERM / ENOENT 一眼看出是权限还是路径），
+      // 但它在 `ErrnoException` 上，不在 `Error` 的声明里。
+      const code = (error as NodeJS.ErrnoException).code ?? ''
+      console.error(`dsh-orb: helper spawn error: ${code} ${error.message}`)
+    })
+    child.on('exit', (code, signal) => {
+      console.error(`dsh-orb: helper exit code=${code} signal=${signal}`)
+    })
     const stable = setTimeout(() => {
       if (this.child === child) this.failures = 0
     }, 60_000)
@@ -2134,6 +2669,9 @@ export class OrbRuntime {
 
   private async newSession(): Promise<void> {
     this.failQuestion('ask_user_question was aborted before the user answered', 'ASK_ABORTED')
+    // 手动「新对话」也要归档：否则只有到 4 万自动轮换才留记忆，用户点一下新建，
+    // 上一段对话就凭空消失了。
+    await this.archiveContext()
     // Aligned with the main window's reuseOrCreateBlank(): pressing New Chat inside a
     // conversation that has not started a turn keeps the user on it. Minting one on every press
     // is what filled profiles with empty "untitled" conversations nothing could open or delete.
@@ -2142,10 +2680,15 @@ export class OrbRuntime {
       await this.publishChrome()
       return
     }
-    const session = await this.ctx.sessionController.create({
-      workspaceId: await this.workspaceId(),
-      agentPreset: 'computer-use',
-    })
+    const preset = this.agentPreset()
+    let session
+    try {
+      session = await this.ctx.sessionController.create({ workspaceId: await this.workspaceId(), agentPreset: preset })
+    } catch (error) {
+      // 配置里写了个不存在的 preset（例如 chat）时，不能让「新对话」把宿主带崩。
+      console.error(`dsh-orb: preset "${preset}" rejected (${(error as Error).message}); falling back to computer-use`)
+      session = await this.ctx.sessionController.create({ workspaceId: await this.workspaceId(), agentPreset: 'computer-use' })
+    }
     await this.adopt(session.sessionId)
     this.resetTranscript()
     await this.publishChrome()
@@ -2230,6 +2773,8 @@ export class OrbRuntime {
 
   private resetTranscript(): void {
     this.pendingPrompt = undefined
+    // 新会话的上下文是空的：不归零就会在第一次 submit 时立刻又触发一次换会话。
+    this.contextTokens = 0
     this.blocks.clear()
     this.blockOrder.length = 0
     this.watermark = 0

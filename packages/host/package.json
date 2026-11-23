@@ -24,12 +24,14 @@
     "@dsh-orb/helper": "file:../helper",
     "@dsh-orb/native-selection": "file:../native-selection",
     "@dsh-orb/voice": "file:../voice",
-    "koffi": "^3.1.0"
+    "koffi": "^3.1.0",
+    "ws": "8.22.0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-home-paths": ">=0.1.7-rc.2 <0.3.0-0"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-home-paths": "0.1.7-rc.2"
+    "@deepseek-ai/dsh-home-paths": "0.1.7-rc.2",
+    "@types/ws": "8.18.1"
   }
 }

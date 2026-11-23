@@ -337,6 +337,29 @@ describe('windows desktop backend', () => {
     expect(host.calls).toContain('key:87:down:0')
   })
 
+  it('refuses to click when the observed window cannot be brought forward', async () => {
+    // 2026-11-16：点击是全局 SendInput，按光标位置命中；目标被压着时点在遮挡者身上，
+    // 以前照样报 "Clicked ..."。现在必须先把它推到前台，推不动就抛错。
+    const target = fact({ hwnd: 5, appName: 'notepad', title: 'Untitled' })
+    const ball = fact({ hwnd: 9, appName: 'electron', title: 'ball' })
+    const host = ops({
+      listWindows: () => shot([target, ball], 5),
+      foregroundWindowId: () => 9,
+      focusWindow: () => false,
+    })
+    const backend = createWindowsDesktopBackend(host)
+    await runWithCaptureExcludeWindowIds([9], async () => {
+      const screens = await backend.listScreens()
+      await expect(backend.click({
+        screen: screens[0]!,
+        position: [500, 500],
+        button: 'left',
+        count: 1,
+      })).rejects.toThrow(/不在最前面/u)
+    })
+    expect(host.calls.some((call) => call.includes('down'))).toBe(false)
+  })
+
   it('refuses to focus a remembered handle that another app now owns', async () => {
     const ball = fact({ hwnd: 9, appName: 'electron', title: 'ball' })
     const host = ops({

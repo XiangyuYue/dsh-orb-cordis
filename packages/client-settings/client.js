@@ -58,6 +58,17 @@ window.__ModuleLoader__.load({
       chatTitle: '对话风格',
       chatDescription: '悬浮球里的对话按这段提示词说话。只影响悬浮球的会话，主窗口和后台任务不受影响。',
       chatToggle: '启用自定义对话风格',
+      chatModeTitle: '闲聊模式（按工作区）',
+      chatModeDescription: '给一个工作区写一份人设：规则落在该目录 AGENTS.md 的标记块里，只有在这个目录开会话才生效。从独立插件 dsh-orb-chat 并进来。',
+      chatModeToggle: '在这个工作区启用闲聊模式',
+      chatModeWorkspace: '生效的工作区路径',
+      chatModeName: '名字',
+      chatModePersona: '人设与说话方式',
+      chatModeMemory: '维护长期记忆（memory/ 三个文件）',
+      chatModeHint: '保存后写入「工作区/AGENTS.md」的标记块，不动你已有的内容；重新开会话生效。',
+      chatModeSaved: '已写入 {file}',
+      chatModeSavedOff: '已保存（当前是关闭状态，没有写入工作区）',
+      chatModeFailed: '保存了配置，但写入工作区失败：{error}',
       chatTextLabel: '对话风格提示词',
       chatHint: '改完下一句话就生效，不用重启、也不会新建对话。默认文案是「朋友模式」：短句、口语、不写总结，但仍然会操作电脑。关掉开关就回到默认助手语气。',
       runtimePreparingTitle: '正在下载悬浮球运行时',
@@ -301,6 +312,17 @@ window.__ModuleLoader__.load({
       chatTitle: 'Conversation style',
       chatDescription: 'The ball talks in this voice. Only ball conversations use it; the main window and background agents do not.',
       chatToggle: 'Use a custom conversation style',
+      chatModeTitle: 'Chat mode (per workspace)',
+      chatModeDescription: 'Writes a persona into one workspace: the rules live in a marker block inside that folder AGENTS.md, so only sessions opened there use it. Merged in from the standalone dsh-orb-chat plugin.',
+      chatModeToggle: 'Turn chat mode on for this workspace',
+      chatModeWorkspace: 'Workspace folder',
+      chatModeName: 'Name',
+      chatModePersona: 'Persona and speaking style',
+      chatModeMemory: 'Keep long-term memory (three files under memory/)',
+      chatModeHint: 'Saving writes the marker block into <workspace>/AGENTS.md and leaves the rest of the file alone. Takes effect in a new conversation.',
+      chatModeSaved: 'Written to {file}',
+      chatModeSavedOff: 'Saved (currently off, nothing written)',
+      chatModeFailed: 'Saved, but writing the workspace failed: {error}',
       chatTextLabel: 'Conversation style prompt',
       chatHint: 'The next message already follows it — no restart, no new conversation. The shipped text is 朋友模式: short, spoken, no recaps, and still able to drive the computer. Turn the switch off to go back to the default assistant voice.',
       runtimePreparingTitle: 'Downloading the floating-ball runtime',
@@ -854,8 +876,7 @@ window.__ModuleLoader__.load({
         // Below the runtime wait/failure: an interrupted download is more urgent than release
         // notes. Above the update card because this note is the reason the user came to look.
         whatsNewNotice(text, snap, mutate),
-        // Outside the fieldset: an update is worth offering even where the ball itself is off.
-        updateCard(text, snap, mutate),
+        // The update card is gone: this fork does not take upstream releases (see AGENTS.md).
         h('fieldset', { className: 'dsh-orb-set-fields', disabled },
           card({
             icon: 'orb',
@@ -917,6 +938,7 @@ window.__ModuleLoader__.load({
           // After the behaviour rows: the switch changes how the ball talks, and the textarea
           // needs the width of a full card, so it closes this column rather than splitting it.
           chatStyleCard(text, snap, disabled, mutate),
+          chatModeCard(text, snap, disabled, mutate),
           snap.tcc && snap.tcc.applicable ? tccCard(text, snap, disabled, mutate) : null),
         h(WorkspaceCard, { text, snap, refreshSettings }),
         h(HistoryCard, { text, snap, mutate, refreshHistory }))
@@ -987,6 +1009,78 @@ window.__ModuleLoader__.load({
             },
           }),
           h('span', { className: 'dsh-orb-set-voice-field-hint' }, text.chatHint)),
+      })
+    }
+
+    /** 闲聊模式：把一整个人设写进某个工作区的 AGENTS.md（标记块），按目录生效。 */
+    function chatModeCard(text, snap, disabled, mutate) {
+      const saved = snap.chatMode && typeof snap.chatMode === 'object'
+        ? snap.chatMode
+        : { enabled: false, workspace: '', personaName: '', persona: '', memory: true }
+      const commit = (patch) => { void mutate('/.dsh-orb/chat-mode', patch) }
+      const sync = snap.chatModeSync && typeof snap.chatModeSync === 'object' ? snap.chatModeSync : null
+      const status = sync === null
+        ? text.chatModeHint
+        : sync.ok === true
+          ? (sync.skipped === 'disabled'
+              ? text.chatModeSavedOff
+              : text.chatModeSaved.replaceAll('{file}', String(sync.file ?? '')))
+          : text.chatModeFailed.replaceAll('{error}', String(sync.error ?? ''))
+      // Text boxes commit on blur: one edit is one POST, and the caret never fights a re-render.
+      const field = (label, control) => h('label', { className: 'dsh-orb-set-voice-field is-wide' },
+        h('span', { className: 'dsh-orb-set-voice-field-label' }, label),
+        control)
+      const textField = (aria, value, onCommit, placeholder = '') => h('input', {
+        type: 'text',
+        className: 'dsh-orb-set-voice-input',
+        'aria-label': aria,
+        defaultValue: String(value ?? ''),
+        placeholder,
+        spellCheck: false,
+        disabled,
+        onBlur: (event) => {
+          const next = event.target.value
+          if (next === value) return
+          onCommit(next)
+        },
+      })
+      return card({
+        icon: 'command',
+        title: text.chatModeTitle,
+        description: text.chatModeDescription,
+        control: toggleHead(text, saved.enabled === true, text.chatModeToggle, disabled,
+          (enabled) => {
+            if (enabled === saved.enabled) return
+            commit({ enabled })
+          }),
+        body: h('div', { className: 'dsh-orb-set-voice-fields' },
+          field(text.chatModeWorkspace, textField(text.chatModeWorkspace, saved.workspace,
+            (workspace) => commit({ workspace }), 'D:\\dsh-home\\workspace')),
+          field(text.chatModeName, textField(text.chatModeName, saved.personaName,
+            (personaName) => commit({ personaName }))),
+          field(text.chatModePersona, h('textarea', {
+            className: 'dsh-orb-set-voice-input dsh-orb-set-voice-textarea',
+            'aria-label': text.chatModePersona,
+            rows: 9,
+            defaultValue: String(saved.persona ?? ''),
+            spellCheck: false,
+            disabled,
+            onBlur: (event) => {
+              const next = event.target.value
+              if (next === saved.persona) return
+              commit({ persona: next })
+            },
+          })),
+          h('label', { className: 'dsh-orb-set-voice-field is-wide dsh-orb-set-voice-row' },
+            h('input', {
+              type: 'checkbox',
+              checked: saved.memory !== false,
+              disabled,
+              'aria-label': text.chatModeMemory,
+              onChange: (event) => commit({ memory: event.target.checked }),
+            }),
+            h('span', { className: 'dsh-orb-set-voice-field-label' }, text.chatModeMemory)),
+          h('span', { className: 'dsh-orb-set-voice-field-hint' }, status)),
       })
     }
 

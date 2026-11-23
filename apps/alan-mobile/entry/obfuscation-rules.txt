@@ -1,0 +1,5 @@
+# Keep UI component names and the entry ability readable to the ArkUI runtime.
+-keep-property-name
+-keep-global-name
+EntryAbility
+Index

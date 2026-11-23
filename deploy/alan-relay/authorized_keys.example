@@ -1,0 +1,1 @@
+restrict,port-forwarding,permitlisten="127.0.0.1:17381" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA+z9cJ1soerRE5sH/K7PloP/TFOCBdNCL1RUyEI9VLC alan-mobile-relay@desktop

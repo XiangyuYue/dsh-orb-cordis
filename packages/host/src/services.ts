@@ -78,11 +78,21 @@ function pinSession(
   const presets = ctx.get('permissionPresets') as { set?(session: SessionLike, name: string): void } | undefined
   if (typeof presets?.set !== 'function') return
   if (!isPermissionPreset(preset)) return
-  try {
-    presets.set(session, preset)
-  } catch (error) {
-    console.error(`dsh-orb: permission preset failed: ${error instanceof Error ? error.message : String(error)}`)
+  // 2.0.22 起，会话还没开局就往里追加事件会抛 “cannot append before session”。
+  // 这里等它开局再补，最多 10 次、每次 1 秒；其它错误照旧记一行。
+  const attempt = (left: number): void => {
+    try {
+      presets.set?.(session, preset)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (left > 0 && message.includes('cannot append before session')) {
+        setTimeout(() => { attempt(left - 1) }, 1000)
+        return
+      }
+      console.error(`dsh-orb: permission preset failed: ${message}`)
+    }
   }
+  attempt(10)
 }
 
 function isOrbSession(session: SessionLike, workspaceRoot: string): boolean {

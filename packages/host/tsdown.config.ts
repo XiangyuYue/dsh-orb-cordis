@@ -10,7 +10,7 @@ export default defineConfig({
   dts: true,
   clean: true,
   deps: {
-    neverBundle: ['@deepseek-ai/dsh-home-paths', '@dsh-orb/native-selection', 'koffi'],
+    neverBundle: ['@deepseek-ai/dsh-home-paths', '@dsh-orb/native-selection', 'koffi', 'ws'],
     // The installable host has no workspace link to this package. Its pure
     // modules have to travel inside the host bundle. Declaration emit keeps the
     // import, because the voice package only exports types from those paths.

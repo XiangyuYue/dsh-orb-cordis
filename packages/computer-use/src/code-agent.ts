@@ -65,7 +65,11 @@ const DESCRIPTION = 'Delegate one stretch of file search or file production to a
   + 'Tell the user the background Code agent is running. Continue with a GUI action in this turn only when it does not need this result; otherwise end the turn. Do not call wait, long_wait, or bash sleep to poll that session. '
   + 'A plugin notice arrives later when that session is idle and this session is idle; then decide again: do remaining GUI, or call code_agent with that session_id for another stretch, and tell the user the short conclusion. Do not recite a long report. '
   + 'Pass cwd when the user named a path or said this folder and <frontmost_folder> is present. '
-  + 'Omit cwd to create a new subdirectory under this session\'s workspace. '
+  // 2026-11-19：原来的文案是「Omit cwd to create a new subdirectory under this session\'s workspace」，
+  // 而她的会话工作区根是 `D:\\`——省略 cwd 就会去 mkdir 盘根，`EPERM` 直接失败（11-16 装 LibreCAD 废过一次）。
+  // 提示词里写「必须显式传 cwd」她也照省不误，因为工具描述本身在教她省。改这里比改提示词管用。
+  + 'ALWAYS pass cwd: an existing absolute directory. Omitting it asks the harness to create a directory '
+  + 'under this session\'s workspace, which fails with EPERM when that workspace is a drive root. '
   + 'session_id cannot target this Computer Use session, a subagent child, or a non-standard session.'
 
 /**
@@ -184,6 +188,42 @@ async function locationForCreate(
   if (workspaceId !== undefined) return { workspaceId }
   if (directory === undefined) return {}
   return { cwd: directory }
+}
+
+/**
+ * 读一个 Session 的头部事实。
+ *
+ * dsh 0.2.2 起 `sessionController.inspect` 没了（继续会话会直接抛
+ * `inspect is not a function`），官方换成 `list`：同样的 origin / cwd /
+ * agentPreset 都能从列表行拿到。老版本还能用的时候优先用老接口。
+ */
+async function sessionFacts(ctx: Context, sessionId: SessionId): Promise<HeaderFacts> {
+  const controller = ctx.sessionController as unknown as {
+    inspect?: (id: SessionId) => Promise<{ meta: HeaderFacts }>
+    list?: (filter: Record<string, never>, signal?: AbortSignal) => Promise<unknown>
+  }
+  if (typeof controller.inspect === 'function') {
+    const inspected = await controller.inspect(sessionId)
+    return inspected.meta
+  }
+  const listed = await controller.list?.({}, AbortSignal.timeout(15_000))
+  const rows = (Array.isArray(listed) ? listed : (listed as { items?: readonly unknown[] } | undefined)?.items ?? []) as readonly {
+    sessionId?: string
+    parentSessionId?: string
+    origin?: string
+    cwd?: string
+    projections?: { values?: { agentPreset?: string } }
+  }[]
+  const row = rows.find((item) => item.sessionId === sessionId)
+  if (row === undefined) throw new Error(`code_agent cannot read session "${sessionId}"`)
+  // 列表行只带子集，补齐 HeaderFacts 实际会读到的字段即可。
+  return {
+    id: sessionId,
+    parentSession: row.parentSessionId,
+    origin: row.origin,
+    cwd: row.cwd,
+    agentPreset: row.projections?.values?.agentPreset,
+  } as unknown as HeaderFacts
 }
 
 function ownedBySubagent(
@@ -371,13 +411,13 @@ export function apply(ctx: Context): void {
             `code_agent can continue only a session this Computer Use agent started, not "${sessionId}"`,
           )
         }
-        const inspected = await ctx.sessionController.inspect(sessionId)
-        const header = inspected.meta
+        const header = await sessionFacts(ctx, sessionId)
         if (header.origin === 'subagent' || ownedBySubagent(ctx, header)) {
           throw new Error(`code_agent cannot continue subagent session "${sessionId}"`)
         }
-        if (header.agentPreset !== 'standard') {
-          throw new Error(`code_agent can continue only a standard session, not "${header.agentPreset ?? 'unknown'}"`)
+        // 列表行里的 agentPreset 可能还没同步出来；只有确认不是 standard 才拦。
+        if (header.agentPreset !== undefined && header.agentPreset !== 'standard') {
+          throw new Error(`code_agent can continue only a standard session, not "${header.agentPreset}"`)
         }
         if (args.cwd !== undefined && header.cwd !== undefined && args.cwd !== header.cwd) {
           throw new Error(`code_agent cwd "${args.cwd}" does not match session "${sessionId}" cwd "${header.cwd}"`)

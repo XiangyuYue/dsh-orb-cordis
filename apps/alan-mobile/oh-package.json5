@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "alan-mobile",
+  "version": "1.0.0",
+  "description": "阿岚的 HarmonyOS 手机客户端",
+  "license": "MIT",
+  "dependencies": {}
+}

@@ -1,0 +1,11 @@
+.hvigor/
+.sign/
+.idea/
+.cxx/
+node_modules/
+oh_modules/
+build/
+local.properties
+**/.preview/
+**/build/
+**/oh_modules/

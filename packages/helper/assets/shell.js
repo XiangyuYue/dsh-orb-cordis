@@ -13,6 +13,9 @@ import {
 
 const api = window.dshOrb
 const COLLAPSE_MS = 180
+/** 刚展开的冷却期：这段时间里判成「离开」也不收，挡掉改窗口尺寸时的瞬时误判。 */
+const EXPAND_GRACE_MS = 600
+let expandAt = 0
 const ANIMATION_MS = 300
 const HINT_MS = 2600
 const DOCK_HOVER_DELAY_MS = 800
@@ -316,6 +319,8 @@ function main() {
   let permissionOpen = false
   let historyOpen = false
   let agentItems = []
+  /** 上一次重建 strip 时的「谁 + 什么状态」签名；秒数不算在内。 */
+  let agentStripKey = ''
   let agentClock
   let pending
   let sessionId = ''
@@ -619,6 +624,27 @@ function main() {
     applyDockedFrom(await api.unsnap())
   }
 
+  /**
+   * 展开/收起那段过渡的取证：每帧记一次面板的可见性、透明度和矩形。
+   *
+   * 透明窗的内容抓屏抓不到（gdigrab 拍出来是一片白），只能让渲染端自己说。
+   * 这条日志能分清两件事：「过渡根本没跑（opacity 一步到 1）」还是
+   * 「过渡在跑、只是那几百毫秒里窗口是透的」。
+   */
+  function traceExpand(tag) {
+    const started = Date.now()
+    const tick = () => {
+      const t = Date.now() - started
+      const style = getComputedStyle(panel)
+      const rect = panel.getBoundingClientRect()
+      api.diag?.(`trace ${tag} t=${t} hidden=${panel.hidden} opacity=${style.opacity}`
+        + ` rect=${Math.round(rect.left)},${Math.round(rect.top)} ${Math.round(rect.width)}x${Math.round(rect.height)}`
+        + ` body=${document.body.className} viewport=${window.innerWidth}x${window.innerHeight}`)
+      if (t < 420) requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
+  }
+
   async function setExpanded(next, force = false) {
     if (pageClosed()) return
     if (collapseTimer !== undefined) {
@@ -630,12 +656,49 @@ function main() {
       collapseFrame = undefined
     }
     if (next) {
+      // 球的锚点必须先换边，再改窗口尺寸。
+      // 收起态 #ball 贴着窗口左上角（top/left: --chrome），展开态靠 expand-left/up 改贴右下角；
+      // 而窗口是「以球为锚点朝展开方向长」的。先长窗口再打类的那一帧，球落在新窗口左上角，
+      // 正好是面板左上角，然后才弹回去——就是用户反复看到的「闪到聊天框左上角」。
+      // 收起窗口只有 96px，球从左上角换到右下角位移 0px；换好边再长窗口，球原地不动。
+      if (api.expandPreview) {
+        try {
+          applyDirection(await api.expandPreview())
+          applyDocked(undefined)
+        } catch {
+          // 预告失败不影响展开，退回「改完尺寸再对齐」的老路径。
+        }
+      }
+      // 顺序：先让面板就位并开始长大，**再**把窗口拉大。
+      //
+      // 反过来（先 await 窗口尺寸、再 hidden=false + 加类）中间要过两次 IPC 往返，
+      // 那几帧窗口已经 344×444 了、面板却还是 display:none——整块区域是透明的，
+      // 主窗口从底下透出来一眼，然后面板「啪」地整块出现。用户看到的就是「闪 + 残影」。
+      // 而且 hidden 和 class 在同一个任务里改，浏览器只会算最终态，300ms 过渡根本不跑。
+      panel.hidden = false
+      // 读一次布局：把「已显示、还没展开」这一态坐实。少了这一步，hidden 和 class
+      // 落在同一帧里，浏览器只算最终态，CSS 过渡直接不跑，面板是「啪」地出现的。
+      void panel.offsetWidth
+      document.body.classList.add('expanded')
+      // 再等两帧，**让展开态的布局真正画出去**，然后才改窗口尺寸。
+      //
+      // 窗口是「以球为锚点朝展开方向长」的：收起 (2435,816) 96×96，展开 (2063,294) 516×666，
+      // 原点往左上挪。如果尺寸先改、布局后到，中间那一帧球还按 96px 的旧布局算，
+      // 就被画在 (12,12)——正好是新窗口的左上角，用户看到「球闪到面板左上角又跳回来」。
+      // 展开时要改窗口尺寸，而窗口原点会从球的左上挪到面板左上。OS 有可能把「旧布局的
+      // 内容」摆到新原点上呈现一帧——那一帧球就出现在面板左上角（用户报的「闪一下跳过去
+      // 又跳回来」）。渲染端改什么都拦不住这一帧，因为那是窗口已经搬走了。
+      // 兜底：搬家期间把球藏起来，落地后再淡回来。跳变就看不见了。
+      document.body.classList.add('repositioning')
+      // 只要一帧就够：球已经藏起来了，多等只会让它消失得更久。
+      await new Promise((resolve) => requestAnimationFrame(resolve))
       const state = await api.setExpanded(true)
+      requestAnimationFrame(() => document.body.classList.remove('repositioning'))
       applyDocked(undefined)
       applyDirection(state)
-      panel.hidden = false
       expanded = true
-      document.body.classList.add('expanded')
+      expandAt = Date.now()
+      traceExpand('expand')
       stop.hidden = !stopShown()
       renderAgentStrip()
       syncGif()
@@ -645,6 +708,7 @@ function main() {
     if (!force && (pinned || running || asking() || voiceHold)) return
     expanded = false
     document.body.classList.remove('expanded')
+    traceExpand('collapse')
     renderAgentStrip()
     if (docked !== undefined) dockTab.hidden = false
     stop.hidden = true
@@ -665,8 +729,26 @@ function main() {
   function scheduleCollapse() {
     if (pinned || running || asking() || dragging || voiceHold) return
     if (collapseTimer !== undefined) clearTimeout(collapseTimer)
-    collapseTimer = setTimeout(() => {
+    collapseTimer = setTimeout(async () => {
       collapseTimer = undefined
+      // 改窗口尺寸时 DOM 的 pointerleave 会误报，于是刚展开就排了一次收起；
+      // 收起后球又回到指针下面、再触发 enter、再展开——那就是闪烁循环。
+      // OS 光标位置才是权威：光标还在窗口里就不收。
+      const inside = await api.cursorInside()
+      // 取证只记视口内坐标：渲染端读窗口屏幕原点会把缓存值带进来，那条不变量
+      // （位置只由主进程说）有测试守着，不要为了日志破例。
+      const ballRect = ball.getBoundingClientRect()
+      api.diag?.(`collapse-timer inside=${inside} pointerInside=${pointerInside} expanded=${expanded} sinceExpand=${Date.now() - expandAt}`
+        + ` ball=${Math.round(ballRect.left)},${Math.round(ballRect.top)} ${Math.round(ballRect.width)}x${Math.round(ballRect.height)}`
+        + ` viewport=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio}`)
+      if (inside) {
+        pointerInside = true
+        return
+      }
+      if (Date.now() - expandAt < EXPAND_GRACE_MS) {
+        scheduleCollapse()
+        return
+      }
       void setExpanded(false)
     }, COLLAPSE_MS)
   }
@@ -2229,7 +2311,7 @@ function main() {
     return (event.buttons & 1) === 1
   }
 
-  document.body.addEventListener('pointerenter', (event) => {
+  document.body.addEventListener('pointerenter', () => {
     pointerInside = true
     dockPointerInside = true
     // A dropped pointerup (capture stolen, window hidden mid-gesture) would leave the
@@ -2523,9 +2605,22 @@ function main() {
     if (historyOpen) renderHistory()
   })
   api.onAgents?.((items) => {
-    agentItems = sortAgentItems(Array.isArray(items)
+    const next = sortAgentItems(Array.isArray(items)
       ? items.filter((item) => item !== null && typeof item === 'object' && typeof item.sessionId === 'string')
       : [])
+    // 只在「谁、什么状态」真的变了的时候重建 strip；秒数变化交给 agentClock 就地改文本。
+    //
+    // 宿主每秒推一次 agents（payload 里带已运行秒数，所以每秒都算「变了」），
+    // 原来这里每次都 `replaceChildren()` 把整条 strip 拆了重建——这个窗口是透明窗，
+    // 整层重绘的那一两帧会露出下面的主窗口，看起来就是悬浮球/面板「闪」一下。
+    const key = next.map((item) => `${item.sessionId}:${item.state}`).join('|')
+    const same = key === agentStripKey
+    agentItems = next
+    if (same) {
+      refreshAgentTimes()
+      return
+    }
+    agentStripKey = key
     renderAgentStrip()
   })
   api.onExpandState?.((state) => {

@@ -3,6 +3,35 @@
  * Sizes match the fork overlay exactly: a 72px ball, 12px of transparent chrome, and a 320×420 panel.
  */
 
+import { appendFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+/** 悬停闪烁取证：只有 %TEMP%/dsh-orb-geometry.on 存在时才写。 */
+const GEOMETRY_LOG = join(tmpdir(), 'dsh-orb-geometry.log')
+const GEOMETRY_MARKER = join(tmpdir(), 'dsh-orb-geometry.on')
+
+function geometryLog(message: string): void {
+  if (!existsSync(GEOMETRY_MARKER)) return
+  try {
+    appendFileSync(GEOMETRY_LOG, `${new Date().toISOString()} ${message}\n`)
+  } catch {
+    // 诊断不能影响球的显示。
+  }
+}
+
+/** 渲染端的取证入口：写进同一份日志，前缀 renderer。 */
+export function diagLog(message: string): void {
+  geometryLog(`renderer ${message}`)
+}
+
+function rect(value: { x: number, y: number, width: number, height: number }): string {
+  return `${Math.round(value.x)},${Math.round(value.y)} ${Math.round(value.width)}x${Math.round(value.height)}`}
+
+function point(value: { x: number, y: number }): string {
+  return `${Math.round(value.x)},${Math.round(value.y)}`
+}
+
 export const BALL_SIZE = 72
 export const PANEL_SIZE = { width: 320, height: 420 } as const
 export const CHROME_INSET = 12
@@ -346,17 +375,57 @@ export class FloatingPlacement {
       const origin = this.currentBallOrigin()
       this.docked = undefined
       const next = expandedOverlayBounds(origin, display.workArea, this.stripWidth)
+      // 目标矩形和现有窗口一模一样时不再 setBounds：OS 会把请求的 344x444 取整成
+      // 345x445，重设一次就缩 1px、系统再补回来——那是每轮闪烁的旧因。
+      // 但位置或方向真的变了（拖动中面板没收、松手要换个方向贴边）必须重设，
+      // 否则松手后窗口停在旧位置，方向也还是旧的。
+      const current = this.window.getBounds()
+      const same = current.x === next.x && current.y === next.y
+        && current.width === next.width && current.height === next.height
       this.direction = { horizontal: next.horizontal, vertical: next.vertical }
+      if (same) {
+        geometryLog(`expand skip bounds-match bounds=${rect(current)} dir=${next.horizontal}/${next.vertical}`)
+        return { expanded: true, ...this.direction, docked: undefined, strip: this.stripWidth }
+      }
+      geometryLog(`expand in bounds=${rect(bounds)} collapsed=${isCollapsed(bounds)} origin=${point(origin)} -> ${rect(next)} dir=${next.horizontal}/${next.vertical} strip=${this.stripWidth}`)
       this.window.setBounds({ x: next.x, y: next.y, width: next.width, height: next.height })
+      geometryLog(`expand out bounds=${rect(this.window.getBounds())}`)
       return { expanded: true, ...this.direction, docked: undefined, strip: this.stripWidth }
     }
     if (this.docked) {
+      geometryLog(`collapse in docked=${this.docked.side} bounds=${rect(bounds)}`)
       this.applyTab(this.docked.side, this.docked.y, display.workArea)
       return { expanded: false, ...this.direction, docked: this.docked.side, strip: this.stripWidth }
     }
     const origin = clampedBallOrigin(this.currentBallOrigin(), display.workArea)
+    geometryLog(`collapse in bounds=${rect(bounds)} collapsed=${isCollapsed(bounds)} origin=${point(origin)}`)
     this.window.setBounds(collapsedWindowBounds(origin))
+    geometryLog(`collapse out bounds=${rect(this.window.getBounds())}`)
     return { expanded: false, ...this.direction, docked: undefined, strip: this.stripWidth }
+  }
+
+  /**
+   * Which corner the next expand would grow from, without touching the window.
+   *
+   * The renderer asks for this *before* resizing so it can anchor the ball on the side the
+   * window is about to grow from. Without it the order is: window grows first, one frame still
+   * paints the collapsed layout, and a ball pinned to the window's top-left lands exactly on the
+   * panel's top-left corner before snapping back — reported as a flash on hover.
+   */
+  previewExpand(): ExpandState {
+    const bounds = this.window.getBounds()
+    if (!isCollapsed(bounds) && !this.docked) {
+      return { expanded: true, ...this.direction, docked: undefined, strip: this.stripWidth }
+    }
+    const display = this.displayAt(center(bounds))
+    const next = expandedOverlayBounds(this.currentBallOrigin(), display.workArea, this.stripWidth)
+    return {
+      expanded: true,
+      horizontal: next.horizontal,
+      vertical: next.vertical,
+      docked: undefined,
+      strip: this.stripWidth,
+    }
   }
 
   /**
@@ -375,6 +444,7 @@ export class FloatingPlacement {
       const display = this.displayAt(center(bounds))
       const origin = this.currentBallOrigin()
       const nextBounds = expandedOverlayBounds(origin, display.workArea, this.stripWidth)
+      geometryLog(`strip=${this.stripWidth} in bounds=${rect(bounds)} origin=${point(origin)} -> ${rect(nextBounds)} dir=${nextBounds.horizontal}/${nextBounds.vertical}`)
       this.direction = { horizontal: nextBounds.horizontal, vertical: nextBounds.vertical }
       this.window.setBounds({ x: nextBounds.x, y: nextBounds.y, width: nextBounds.width, height: nextBounds.height })
     }

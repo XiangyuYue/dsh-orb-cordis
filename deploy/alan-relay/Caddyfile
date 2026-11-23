@@ -1,0 +1,46 @@
+{
+	# Only TCP 80/443 are needed. Do not open UDP/443 for HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+}
+
+alan.evanyuepersonalagent.site {
+	# Do not write request URLs, Authorization headers, audio paths or query strings
+	# into an access log. Operational logs still go to the user's journal.
+	log {
+		output discard
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+
+	@websocket path /ws
+	handle @websocket {
+		reverse_proxy 127.0.0.1:17381 {
+			flush_interval -1
+		}
+	}
+
+	# Reserved for the authenticated voice bridge. It returns 404 until the PC
+	# gateway implements audio; no additional public listener is introduced.
+	@audio path /audio/*
+	handle @audio {
+		reverse_proxy 127.0.0.1:17381 {
+			flush_interval -1
+		}
+	}
+
+	@health path /health
+	handle @health {
+		reverse_proxy 127.0.0.1:17381
+	}
+
+	# This host has no browser site, static files or DSH management endpoint.
+	handle {
+		respond "Not found" 404
+	}
+}

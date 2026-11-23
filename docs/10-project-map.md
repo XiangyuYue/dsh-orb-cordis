@@ -1,0 +1,226 @@
+# 项目地图：自维护的悬浮球分支
+
+> 建立于 2026-10-31。上下文被压缩后先读这一页；它替代「回忆」。
+
+## 1. 定位
+
+- 仓库：`D:\dsh\dsh-orb-cordis`，上游 `mini-yifan/dsh-orb-cordis`，**MIT**（版权归 mini-yifan，保留 LICENSE 与声明）。
+- 自 2026-10-30 起按**自维护分支**推进：不再向上游提 PR，也不让官方更新覆盖本地构建。
+- 用户账号：`xianyuyijinban`（对上游只有 pull 权限，本来也推不上去）。
+- 机器：Intel Core Ultra X7 358H + **Arc B390**（Xe3 核显）+ 32 GB，Windows。
+
+## 2. 路径地图
+
+| 用途 | 路径 |
+| --- | --- |
+| 源码 | `D:\dsh\dsh-orb-cordis` |
+| 构建产物 | `D:\dsh\dsh-orb-cordis\dsh-orb-0.2.0.tgz` |
+| DSH profile | `D:\dsh-home\profiles\desktop` |
+| profile 依赖声明 | 同上 `package.json` → `"dsh-orb": "file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0.tgz"` |
+| 已安装插件 | `D:\dsh-home\profiles\desktop\node_modules\dsh-orb` |
+| 插件数据 | `D:\dsh-home\dsh-orb`（`electron-runtime/`、`voice/`、`helper-data/`） |
+| 设置文件 | profile 目录：`orb-voice.json`、`chat-style.json`、`orb-agent-models.json`、`observation-frame.json` … |
+| 附件/截图 | `D:\dsh-home\attachments\` |
+| 肥鱼语音服务 | `D:\feiyu_voice\astrbot_plugin_feiyu_voice-main\server` |
+| 肥鱼模型 | 同上 `models\FeiyuVoice-CosyVoice3`（6.94 GiB，32 文件） |
+| 肥鱼 TTS 环境 | `D:\feiyu_voice\xpu\tts`（`source/` + `venv/`） |
+| 设计文档 | `docs\01-analysis.md` … `docs\09-voice-tts.md`；手机端见 `docs\12-mobile.md` |
+| HarmonyOS 手机工程 | `apps\alan-mobile`（DevEco 打开这个目录本身） |
+
+## 3. 分支
+
+| 分支 | 内容 |
+| --- | --- |
+| `main` | 上游 0.2.0（`0655743`），未加任何本地改动 |
+| `feat/orb-chat-style` | 对话风格（L1 朋友模式） |
+| `local/orb-build` | **本地构建分支**：chat style + 语音菜单开关 + 自建 TTS 后端 + 更新渠道开关 + TTS 中文摘要 |
+| `fix/tts-zh-model-digest` | 上游 PR #89（未合，摘要已含在 local/orb-build） |
+| `fix/orb-turn-watch-lifecycle` / `fix/pack-windows-and-platform-tests` | 上游 PR #35 / #36（开着，未被合） |
+
+## 4. 任务地图
+
+### 已完成
+
+- **手机端语音播报 + 后台通知（2026-11-24，宿主 0.2.0-dsh.112 / 应用 1.0.1）**：宿主新增 `mobile-audio.ts`（`MobileAudioOutbox`，宿主单调序号、PCM16 单声道 WAV，最近 24 段 / 12 MiB），`voice.ts` 的 `mirrorAudio()` 把**正在播放的同一份 PCM** 镜像给手机（通义只在 `onDone` 后镜像，停止/出错的句子不发），`mobile.ts` 增加 `voice-audio` / `voice-audio-stop` 事件与 `GET /audio/<seq>.wav`（Bearer 或 query token，401/404 分明）。手机端 `VoicePlayer.ets` 下载到沙箱后 `AVPlayer.fdSrc` 顺序播放，`ReplyNotifier.ets` 在后台发本地通知（ID 1001、只显示「她回复了」），`module.json5` 加 `dataTransfer`/`audioPlayback` 后台模式与 `KEEP_BACKGROUND_RUNNING`。真机验证：能出声、后台收到通知、回应用后通知清除；**没有 Push Kit，杀进程后收不到**。细节和三个坑（`ForEach` 键导致流式截断、键盘 `OFFSET` 顶飞、`personaName` 与人设正文不一致）见 `docs/12-mobile.md`。
+- **Windows 本地常驻 + 公网中继（2026-11-22，2026-11-24 复验）**：`D:\dsh-home\dsh-orb\mobile-deploy` 下有计划任务 `AlanMobileLocal`、受限反向隧道（只允许 `127.0.0.1:17381`）、单实例 Mutex、指数退避重连和状态查询；说明见 `deploy/alan-relay/LOCAL-WINDOWS.md`。2026-11-24 复验：任务重新拉起后服务器侧 `127.0.0.1:17381` 有监听。公网 `alan.evanyuepersonalagent.site` 仍不可用，原因在服务器：443 被**非 Caddy** 的进程占用（`caddy` 服务/二进制/`/etc/caddy` 都不存在），80 返回 308，本地握手报 TLS `internal error`，证书却是签给本域名的 Let's Encrypt 证书。需要服务器部署方处理，不在本仓库范围内。
+- **手机端第一版（2026-11-21）**：`packages/host/src/mobile.ts` 是独立 WebSocket 网关，令牌鉴权，复用 `OrbRuntime` 的会话/记忆/流式块；`apps/alan-mobile` 是 HarmonyOS NEXT / API 26 原生工程，当前只做同一 Wi-Fi 下的文字聊天、历史快照、停止和重连。启用文件是 profile 的 `orb-mobile.json`；部署和边界见 `docs/12-mobile.md`。2026-11-22 已用本机 DevEco 26.0.1 / SDK 26.0.1 / hvigor 6.26.20 跑通签名 `assembleHap`，并在 Mate 60（API 26）安装、连接和完成一次真实问答；兼容下限 26.0.0、目标 26.0.1，签名配置 `.sign/` 不进 Git/源码包。
+- 上游 4 个 PR 全部 rebase 到 0.2.0：#29、#30 判定「上游已自行修复」并关闭；#35（halt 复位）、#36（.gitattributes）保持可合并。
+- `#89`：补 2026-10-29 重导出的中文 Matcha 摘要 `78a9fd17…`。
+- **对话风格**：`chat-style.json` + 设置页卡片 + `orb:chat-style` 段落（order 1760，排在 Computer Use 政策之后），只作用于悬浮球会话，改完下一句生效。
+- **语音总开关**：球右键菜单「语音（唤醒 / 输入 / 播报）」，与设置页同一份 `voiceEnabled`。
+- **彩带**：从「跟随被操作窗口」改成「挂屏幕边缘」（helper `showFrame` 按 `display.bounds` 内缩 16px）。
+- **第三个播报后端**：`custom-tts.ts`（肥鱼 `/v1/speech` → 轮询 job → WAV 解码 → 播放），设置页第三段「自建（肥鱼）」。
+- **更新渠道**：`update.ts` 的 `fetch()` 默认返回 undefined，不联网；`DSH_ORB_ALLOW_UPDATE=1` 是逃生口。
+- **常驻 TTS 引擎**（2026-10-31 深夜）：`feiyu_runtime/tts.py` 拆出 `Session`（加载一次、按 style 换 llm 权重）+ `serve()` 常驻循环，`feiyu_runtime/worker.py` 加 `--serve`；服务端新增 `feiyu_voice_service/resident.py` 按「包 + 运行时 profile」缓存常驻进程（协议行走独立 fd，fd 1 重定向到 `jobs/resident.log`），`jobs.py` 的 `speech + managed` 任务直接走常驻，只有启动失败才回落单发。
+  实测：首句 67.3 s（其中启动 42.9 s = 校验 6.9 GB 哈希 + 模型加载 17.3 s，首个请求另有 24 s 的 XPU 首次调用预热），随后 **9.7–13.1 s/句**；同一文本两次输出字节级一致（CPU 采样器 + 每请求重置种子）。对比单发路径 42–49 s/句。
+  可靠性：手动 `Stop-Process` 杀掉常驻进程后，下一个任务自动重启（61.8 s 冷启动）并成功，再下一个回到 12.5 s；`max_jobs=200` 到期自动回收，避免 XPU 显存长期碎片化。
+- **XPU 性能剖析（2026-10-31 深夜，`probe/profile_xpu.py`）**：稳态 12 s/句的锅不在 GPU，而在 **`prepare()` 硬编码的 4 线程**——解码每 token 有真实 CPU 侧工作（采样、cache 记账），4 线程把 47 ms/token 拖到 72–93 ms/token。`feiyu_runtime/tts.py` 改成 `OMP_NUM_THREADS=8` + `torch.set_num_threads(8)` 后，**2.5 s 音频稳态 6.3–6.7 s（rtf 1.7–2.5）**。
+  拆解（温暖进程，单句 2.7 s 音频）：LLM 解码 75 token × 47 ms ≈ 3.3 s、flow ≈ 1.0–1.1 s、hift ≈ 1.2–1.3 s、采样 0.5 s、前端/misc ≈ 0.5 s。首次调用另有 flow 2.4 / hift 2.3 s 的 lazy 开销，之后 hift 只要 0.13 s。
+  半精度全是负收益（同样文本、同样 token 数）：bf16 权重 494 ms/token、fp16 权重 360 ms/token、fp16 autocast 总计 15.2 s（flow 4.65 / hift 3.55）。这台机器 fp32 matmul 6.5 TFLOPS、fp16 37 TFLOPS，**硬件有余量，是 torch 2.11 XPU 的 kernel 路径吃不到**；IPEX / torchao 均未安装。
+  显存与内存：设备侧只占 **3.2 GB**（llm 2.02 + flow 1.33 + hift 0.08，fp32），峰值 3.4 GB；进程 RSS 12.4 GB 的大头是**先在 CPU 上把 7 GB 权重全加载一遍**（AutoModel 后即 7.6 GB）+ iGPU 共享显存 3.2 GB + speech_tokenizer ONNX 0.97 GB。
+  提示缓存：`Session.speaker()` 在首次请求时把参考音前端（0.97 GB ONNX 分词器 + campplus）缓存成 `feiyu-<style>-<ref 前 12 位>`，之后每句只做文本分词。A/B 验证：`FEIYU_TTS_SPK_CACHE=0` 关掉与默认打开，同一文本输出 sha256 完全一致（`ac1afc3f…`），数值透明；每句再省约 0.8 s。
+  当前稳态：**2.5–2.8 s 音频 → 3.9–5.2 s（rtf 1.4–2.1）**，冷启动约 35 s（校验 + 加载 + 首次调用预热）。对比最初的单发 42–49 s/句，约 9–10 倍。
+- **rtf > 1 是天花板（2026-10-31 深夜，定论）**：合成比播放慢，句间静默不是 bug 是算术；「说一段卡一段」= 队列每句都要等合成完。两轮尝试：
+  - `torch.compile`（`probe/compile_llm.py`，dynamic=True 编译 Qwen2 解码环）：45.8 → **41.9 ms/token，仅 1.09×**，rtf 仍 1.5。解码是带宽墙（fp32 权重 2.02 GB/token ÷ 42 ms ≈ 48 GB/s），不是发射开销，编译救不了。
+  - 流式（`POST /v1/speech/stream`，CosyVoice 原生 `stream=True`，25 token 一块）：首块 3.2 s，但**每 2–3 s 才产出 1 s 音频（0.4× 实时）**，播放器必然欠载。端点保留但不接线。
+  - 结论：这台机器 + torch 2.11 XPU 上，CosyVoice3 只能做「朗读」不能做「对话」。
+- **双引擎投放（离线兜底）**：对话可走自带本地 Matcha（`D:\dsh-home\dsh-orb\voice\tts\matcha-icefall-zh-baker`，ONNX 3 步，rtf ≪ 1，无缝），`orb-voice.json` 的 `ttsBackend` 已切 `local`（备份 `orb-voice.json.bak-dual`，肥鱼字段全部保留）；朗读/要音色时在设置页切回「自建（肥鱼）」。若日后要「音色好又实时」，走 orb 自带的通义后端（`qwenApiKey` 已填入并验证，见下条）。
+
+- **语音引擎最终状态（2026-10-31 收盘）**：
+  - 对话 → **通义（百炼）实时 TTS**：`ttsBackend=qwen`、`qwenVoice=Bella`、`qwenSpeed=1.4`；端点 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-tts-flash-realtime`（写死北京地域，国际站 key 不通用）。
+  - Key 验证（本机 curl，2026-10-31）：`qwen3-tts-flash` HTTP 200 出音频；`qwen-tts` / `qwen-tts-latest` 404 `Model not exist`；`qwen3-tts-flash-realtime` 在 HTTP 上回 `current user api does not support http call`——**只走 WebSocket**，正是球用的那条。
+  - 音色是**预置固定**的 48 个，改不了也不能克隆（这个模型）。同一句话实测 F0 / 频谱重心：肥鱼 309 Hz / 3522 Hz；Bella 萌宝 320 / 2698（最接近）、Momo 283 / 2331、Chelsie 234 / 3057、Cherry 236 / 2314。候选音频在 `D:\feiyu_voice\probe\voices\`，参考音 `models/FeiyuVoice-CosyVoice3/references/cute_N01.wav`。
+  - 肥鱼（`custom` 后端）配置全部保留，随时切回做朗读；本地 Matcha 仍是兜底（`ttsBackend=local` 时）。
+  - 要「肥鱼音色 + 云端速度」只有**声音复刻**一条路：素材 ≥10 s（可用本地肥鱼现生成）→ 百炼建克隆音色 → qwen 后端从 `qwen3-tts-flash-realtime` 换成 `cosyvoice-v2` 的 `/api-ws/v1/inference` 协议（一处代码改动）。用户 2026-10-31 决定「先这样」，未开工。
+
+- **并入 dsh-orb-chat（2026-11-01，0.2.0-dsh.5）**：用户自己写的独立插件 `D:\dsh\dsh-orb-chat`（按工作区生效的闲聊模式）合并进悬浮球：
+  - 宿主新增 `packages/host/src/chat-mode.ts`（`parseChatMode` / `renderChatModeBlock` / `syncChatMode` / 旧配置迁移），`preferences.ts` 加 `chatMode` 存取，`routes.ts` 快照加 `chatMode`、新增 `POST /.dsh-orb/chat-mode`（回包带 `chatModeSync` 供设置页显示写入结果）。
+  - 设置页新增「闲聊模式（按工作区）」卡片，挨着「对话风格」：开关、工作区路径、名字、人设文本、记忆开关；文本输入 blur 提交，一次编辑一次 POST。
+  - 配置搬到 profile 的 `orb-chat-mode.json`；**首次读取自动迁移** `%DSH_HOME%/dsh-orb-chat.json`（只读不改）。
+  - 标记块 `<!-- dsh-orb-chat:begin/end -->` 与 `memory/{state,people,diary}.md` 布局保持兼容，现有工作区 `D:\dsh-home\dsh_orb` 原样继续用。
+  - profile 里已移除独立插件依赖与 bundles 项（否则会出现两个「闲聊模式」、两边都写同一个标记块）。
+  - 测试：`packages/host/tests/chat-mode.test.ts` 5 个用例（解析默认值、名字替换、标记块幂等、工作区不存在报错、关闭时不写文件）全过；client-settings 24 pass。
+
+- **悬停闪烁（2026-11-03，0.2.0-dsh.22，根治）**：上游 issue #74 同款，零回复。
+  - 现象：指针移到球上，球先「闪到聊天面板左上角」再弹回右下角，然后展开；收起方向不闪。
+  - 真因（**结构性，不是时序**）：`#ball` 收起态是 `top/left: var(--chrome)`（贴窗口左上角），展开态靠 `expand-left/up` 类改贴右下角；而窗口是「以球为锚点朝展开方向长」的。`setExpanded(true)` 先 `setBounds` 把窗口长成面板大小（原点落到面板左上角），后由 `applyDirection()` 打类——**中间那一帧**球仍贴左上角，正好画在面板左上角。等两帧（dsh.20）无效，因为错位发生在尺寸改变的那一帧本身。
+  - 修法：新增 `orb:expand-preview`（`geometry.ts::previewExpand()` 只算方向、不动窗口）。渲染端**先**打 `expand-*` 类再 resize：收起窗口 96×96，球从左上角换到右下角位移 0 px，窗口随后朝反方向长，球原地不动。
+  - 顺带修：dsh.13 的「已展开就跳过」守卫太粗——它吞掉了 `clamp()` 在松手时的重新贴边（面板开着拖动、松手换方向），导致窗口不移动且方向返回旧值（`geometry.test.ts::release layout` 抓到）。改成**目标矩形与现有窗口完全一致才跳过**。
+  - 顺带修：渲染端诊断不再读窗口屏幕原点（`drag-input.test.ts` 的不变量），`getContentBounds`/`getPosition` 的类型缺口用窄化断言补上，`tsc` 全绿。
+  - 新增用例 `expand preview`（四个象限：预告方向 == 实际展开方向，且预告不触发 `setBounds`）。helper 全量 123 pass。
+
+### 进行中
+
+- **记忆改成主题式（2026-11-14，0.2.0-dsh.89）**：参照 openclaw 的 `MEMORY.md` + `memory/YYYY-MM-DD.md` 两层结构重做。
+  - 新增 `memory/MEMORY.md`：按主题分节（关于他 / 工作与设备 / 约定与偏好 / 🚨 踩过的坑），一条一行带日期；上限 150 行 / 约 3500 字。第一版已从 state/people/diary 蒸出来，50 条。
+  - `diary.md` 降级为**原始流水，退出注入集**（仍在写、仍能 grep）。之前每轮往里塞 800 字流水，其中还有 `2026-11-14 上一段聊到：- **offer 这条最要紧**…` 这种把 Markdown 当句子的垃圾——是 `archiveShortMemory()` 取摘要第一行造成的，已改成先剥列表符号和粗体。
+  - 注入上限 6000 → **3800**（实测整块 3574）。主题节 **1800**、处境 1000、短期记忆 560、人物印象 420。
+  - 取舍规则：**按文件顺序取**，不按分数抢。按分数抢过一版，把「agent preset 写错会让宿主 fatal load failure」「肥鱼 XPU 出静音」这类最贵的教训挤掉了——因为技术教训天然比日常碎事旧，而「越新分越高」只认日期。文件是人整理过的，顺序本身就是权重。
+  - **不赌「让她自己 grep」**：代码里早有实测结论——只靠人设里一句「会话开始先读 memory/」，四十多个回合一次没读过。所以主题记忆照样整份注入，只是内容换成蒸过的条目。
+  - `orb.ts::memoryPrefix()`：整块**只投一次**，换会话或记忆内容变了（sha1 比对）才重发，其余轮次给一句指针，另加每 8 轮续投。快照是拼在每条用户消息前面的，不这么做就是同一份记忆按轮次重复计费（40 轮 ≈ 6 万 token）。
+  - 夜间任务 `记忆整理（每天）` 04:19 的提示词已同步改成「把 diary 蒸进 MEMORY.md 主题节、同主题合并改写、越重要越往前」。
+  - 验证：`packages/host/tests/chat-mode.test.ts` 10 pass；离线 `renderMemoryBlock('D:/dsh-home/dsh_orb')` = 3574 字，四节全在，只有 1 条（`tar: D:` 那条）被挤掉。重启后实测 `AGENTS.md` 记忆块 3677 字、`## 日记` 节已消失。
+  - **踩到的坑（dsh.90 修）**：`MEMORY.md` 里写了一条讲「摘要前要剥掉标记」的笔记，那条笔记本身带着标记原文，于是 `recentDigest()` 的 `raw.indexOf('[用户刚刚说]')` 切在了记忆正文中间——用真实会话记录比对，旧写法取到的是 `` ` 之前那段），否则 short.md 会滚成 55 处标记。 ``，新写法取到 `他在吗？`。修法：新增 `Orb.afterSnapshot()`，标记**从 `<!-- dsh-orb-memory:end -->` 往后**找；`stripMemoryPrefix` 也改用它。教训：记忆正文是用户/她自己写的，不能假设里面没有插件自己的分隔标记。
+  - 未做：还没有「首轮之外只给指针」的实测（要用户重启后才能观察），也没有观察过夜间任务按新提示词整理的实际效果。
+  - **dsh.90 实测（2026-11-14 21:38）**：一次会话三条用户消息，会话记录里第 1 条前缀 = 整块（转义后 3828 字），第 2、3 条 = 指针（71 字）。`AGENTS.md` 记忆块 3659 字，节顺序 此刻的处境 / 长期记忆（四节）/ 最近聊过 / 人物印象。
+  - 未做：夜间任务按新提示词整理的实际效果还没见过；`state.md` 和 `MEMORY.md` 仍有重复（boardwise 那几条两边都有），等 04:19 那次整理摊平。
+  - **夜间整理第一晚（2026-11-15 04:20，任务照新提示词跑）**：`MEMORY.md` 28 → 30 条 / 2547 字，四节结构保住，合并到位（「三关 + topology」并一条、「0.6.2 + 0.6.1 + 发版闸」并一条，新增「我判错过的」自省条）；`state.md` 4025 → 1622 字节；`diary.md` 打了 `→MEMORY` 标记；`short.md` 删掉已死条目；`people.md` 13 条长堆 → 90 字（技术结论搬走，雷点留）。四份原文都进了 `archive/2026-11-15-*`。
+  - **暴露的尺寸错配（dsh.91 修）**：给的写作上限「3500 字」和真正的注入预算 `MEMORY_TOPIC_BUDGET` 1800 对不上，30 条里有 7 条被截在提示词外。改成 2600（`MEMORY_INJECT_MAX` 3800 → 4400），实测整块 4250 字、30 条全进。夜间提示词的上限同步改成 **45 行 / 2400 字**，并加了一句「已经定案、只作备查的结论搬进 MEMORY.md，state.md 里删掉，别两边都写」。
+  - 教训：**预算常量和写作上限必须是同一个数**。两处各写一个（1800 / 3500），第一次跑就露出来。
+
+  - **第二晚（2026-11-16 04:20）跑顺了**：`MEMORY.md` 45 行 / 2314 字 / 28 条，正好压在新上限（45 行 / 2400 字）里；`state.md` 降到 1218 字节。离线 `renderMemoryBlock` = **3850 字，三节全进、没有一条被挤**（前一晚是 4250 字且挤掉 7 条）。说明「写作上限 = 注入预算」这条对齐之后，夜间任务能自己维持住尺寸。
+  - **宿主堆损坏（2026-11-15 23:45，dsh.103 修）**：宿主以 `0xC0000374 STATUS_HEAP_CORRUPTION` 崩过一次，崩前最后一条日志是 `spill-policy: the current model has no image token calculator`（刚处理完一张图）。这种崩溃只能来自原生模块。**根因定位到官方 CUA 驱动**（`cua-provider` + `cua-driver`）：它们不注册任何工具（2026-11-13 实测 0 个），唯一作用是往宿主进程里加载一个原生截屏/注入模块。**已从 preset 删掉**，用户确认不再崩。教训：宿主要背的原生代码越少越好，**零功能的原生插件一律删**。
+### 进行中（旧）
+- **语音「叫名字没反应」（2026-11-04，0.2.0-dsh.26，已通）**：
+  - 现场证据：抓音助手单独跑 `rate≈15.7k/s peak=0.707`（有声音），而子进程里 `mic alive ... kind=cpal peak=0.001`——**采样在涨、内容是零**。唤醒词配置无误（`%TEMP%\dsh-orb-kws-<pid>.txt` = `j iā l ín @家琳`，`tokens.txt` 里 `j`/`iā`/`l`/`ín` 都在）。
+  - 两个结构性原因：`node-cpal` 在这台机器上给零值流，而它自带的静音探测要求**严格全零且只看开头一秒**，一串 0.001 底噪就能骗过；`NativeCapture` 只在 `ready` **之前**上报退出，`ready` 之后再崩就永远静默——一次崩溃 = 永久失聪。
+  - 修法：起播 2 秒按峰值判零值流立刻切抓音助手，并把结论写进 `D:\dsh-home\dsh-orb\voice\capture.json`（下次启动零等待）；抓音看门狗（4 秒无 PCM 重启，一分钟三次失败如实报「没在听」）；`ready` 之后退出也上报；每 10 秒心跳 `mic alive samples=… peak=…`。
+  - 实测：`15:31:59 peak=0.530` → `15:32:11 kws hit label=家琳 mode=wake` → 「我在呢」`first-audio=7680` → `15:32:22 asr text=终于能听到我说的话了。` → 起回合。
+  - 注意：回合进行中 kill 子进程会打断这一轮，宿主不会补 `endTurn`，面板会一直显示「在忙」——验证时别在回合中途重启。
+
+### 进行中（旧）
+
+- **悬停时球「闪到面板左上角又跳回来」（2026-11-15，未解决，dsh.92–100 六版都没治好）**
+  - 现象（用户原话）：「鼠标一移到悬浮球上，它闪一下跳到悬浮窗的左上角，然后又闪回原位」。球外是**灰环**（`body.expanded #ball` 的 1px 描边），**不是橙环**，所以不是 `pinned` 态。
+  - 已排除：不是 GIF 重播（删动画无效）、不是面板透明度（改过渡曲线/删过渡无效）、不是「球贴哪个角」（把 `#ball` 默认改成 `right/bottom` 无效）、不是布局滞后一帧（`dsh.100` 在 resize 前等两个 rAF，无效）、子智能体列表每秒重建 DOM 已节流（无效）。
+  - 硬数据：悬浮窗收起 `144×144 @ (2435,816)`，展开 `516×666 @ (2063,294)`（物理像素，屏 2560×1600 @150%）。**窗口原点往左上挪了 (372,522)**——球在窗口内的正确偏移从 `(12,12)` 变成 `(372,522)`。
+  - 下一轮从这里开始，**别再动 CSS**：
+    1. **宿主分两步改窗口**：先 `setBounds` 到新原点（尺寸还是 96×96，或反之），再改尺寸——那一帧球就在新原点附近 = 面板左上角。查 `geometry.ts::expandedOverlayBounds` + `main.ts::setExpanded` 是不是只调了一次 `setBounds`。
+    2. **根治**：新增一条 `geometry` 消息，把 bounds 和球的**窗口内绝对偏移**一起给渲染端，`#ball` 用 `left/top` 像素定位，不再靠 `expand-*` 类推断自己是哪个角。
+  - **结局（2026-11-15 晚，dsh.102）**：`setExpanded` 已确认是**一次原子 `setBounds`**（`geometry.ts:391`），所以不是宿主分两步。剩下的一帧是 OS 把「旧布局的内容」呈现在新原点上，渲染端拦不住。**采用兜底：搬家期间给 `body` 挂 `repositioning`，`#ball { opacity: 0 }`，落地后一帧移除、70ms 淡回。**用户实测确认：跳变消失，变成「球短暂消失再出现在右下角」。总不可见约 100ms（1 帧等待 + IPC + 1 帧 + 70ms 淡入）。
+    ⚠️ **别删 `setExpanded` 里那行 `classList.add('repositioning')`**，删了那个「飞到面板左上角」的跳变立刻回来。要改成根治，只有两条路：窗口别动原点（面板会往右下长出屏幕），或接管绘制自己合成。
+  - 诊断卡点（仍未解决，别再走弯路）：`geometryLog`/`diagLog` 写不进文件——标记在、版本对、`fromBall` 也对，连宿主侧 `expand in/out` 都没写出来；`%TEMP%`、`C:\Windows\Temp`、`D:\dsh`、`D:\dsh-home\dsh-orb` 都放过标记。怀疑 helper 的 `os.tmpdir()` 与预期不同。要用就得把路径改成 `app.getPath('userData')`（已知 `D:\dsh-home\dsh-orb\helper-data\de9c066024c13cbf`）或加环境变量开关。
+  - 观测手段的教训：`gdigrab`（GDI）和 `ddagrab`（Desktop Duplication）都**拍不到面板**（球能拍到），录出来面板区域纯白；`PostMessage` 投点击能把窗口撑大但**面板是空壳**；真实光标 `SetCursorPos` 悬停**根本触不发**展开（面板区域 360 帧亮度恒为 243.6）。本机的一切「复现」都不能当证据，只能靠用户录屏。
+
+- **语音打断 + 停顿余量（2026-11-01，0.2.0-dsh.2）**：
+  - 打断：播报期间照样把音频喂给 VAD（`child.ts::onAudio` 新增 `watching` 分支），VAD 开口后若**持续说话 250 ms** 就 `stopSpeak()` 并 `emit({type:'barge-in'})`；宿主 `voice.ts::onChild` 收到后 `apply({type:'stop'})` 清空播报队列，避免它接着念下一句。250 ms 去抖是为了挡住回声消除的残留。
+  - 句末静音阈值从硬编码 0.5 s 改成可配置 `asrSilenceMs`，出厂 **1000 ms**（`VadEar` 与 silero `minSilenceDuration` 用同一个值）。
+  - 新设置项：`bargeIn`（bool，出厂 true）、`asrSilenceMs`（300–3000，出厂 1000），写在 `orb-voice.json`，设置页暂无控件。
+  - 测试：voice 包 102 pass / 6 skip；host 包 27 pass / 1 fail，`follows the listen mode…` 是**改动前就有**的 EPIPE 偶发（`git stash` 在干净树上可复现）。
+  - 装包经验：**不要先 `rm -rf node_modules/dsh-orb`**（上次就是这么把运行中的 DSH 搞到麦克风不可用的），直接改 package.json 里的 tarball 路径再 `pnpm install` 让它自己换。
+
+- **肥鱼 TTS 服务**：已装完（模型 6.94 GiB、XPU 推理环境诊断 success、服务端 `.venv` 就绪、服务跑在 127.0.0.1:9880，`/health` 返回 ok）。
+  **但推理失败**：`RuntimeError: level_zero backend failed with error: 39 (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)`，位置 `cosyvoice/cli/model.py:427` 的 `flow.inference`；同一位置另有一次 `error 20 (UR_RESULT_ERROR_DEVICE_LOST)`。
+  XPU 报告 16.46 GB / 空闲 15.83 GB，短句「你好。」也必现，**确定性复现**，不是偶发。
+  **2026-10-31 晚：驱动升级后 OOM 消失**，改为 `ValueError: Invalid TTS output`（音频 ≤2400 点 / NaN / 振幅 ≤1e-4）——模型在 XPU 上跑完但输出静音。
+  已排除：`PYTORCH_ENABLE_XPU_FALLBACK=0`（不是算子回落）、强制 math 版 SDPA（`site-packages/sitecustomize.py` + `FEIYU_SDPA_MATH=1`）——两者都无效。
+  **CPU 路径可用**：0.84 s 音频耗时 19.5 s（约 23× 实时），`configs/runtime.tts.cpu.local.json` 已生效，`/health` ok；`orb-voice.json` 已写入 custom backend + 地址 + key。
+  **XPU 已修好（2026-10-31 深夜）**：根因是 **采样器跑在设备上、XPU 的 RNG 从未被 `set_all_random_seed` 播种**（它只种 CPU 和 CUDA）。短句时抽到 `speech_token_size+1/+2`（`ignore_eos` 只屏蔽 `+0`），解码循环两种子就 break → 静音 → `Invalid TTS output`。
+  证据：同一文本 CPU 21 token / 0.84 s / absmax 0.328，XPU 2 token / 0.08 s / absmax 7e-4。
+  修复：新增 `feiyu_runtime/xpu_sampling.py`（把 top-p 采样搬到 CPU，跨后端一致），`feiyu_runtime/tts.py` 在 xpu 分支安装它。修复后 XPU 21 token / absmax 0.325，服务连续三次 success。
+  性能：单发路径每句 42–49 s（每个任务重载 6.9 GB 权重）；常驻引擎已落地，稳态 9.7–12.3 s/句，见「已完成 / 常驻 TTS 引擎」。
+  诊断脚本在 `D:\feiyu_voice\probe\`：`probe_tts.py`（分阶段统计 + `--cpu-sampling`）、`cmp_llm.py`（逐层对比 CPU/XPU）、`warm_test.py`（连续三句冷/热耗时）、`determinism_test.py`（同文本两次比对字节）、`resident_probe.py`（服务同款 venv 复现常驻启动）。
+
+### 待办
+
+1. 端到端试听：确认通义（`qwen` / Bella）真能出声、首字延迟符合预期；肥鱼切回后用于朗读。DSH 需重启或设置页重存一次才吃新配置。
+2. **语音输入换成 DSH 同款 ASR**：现在识别在语音子进程里用 sherpa 跑 DSH 那份 SenseVoice 文件；待用户确认是「只换模型」还是「改调 `ctx.speechToText`」。唤醒词必须留在子进程。
+3. 设置页「插件更新」卡片彻底移除（之前隐藏会挂两个用例，需先改用例）。
+4. 版本号改成 `0.2.0-dsh.N`，与自建包对齐。
+5. 迁到私有仓库托管（MIT 允许私有 fork，但分发时仍受 MIT 约束）。
+6. （可选）**声音复刻**：把肥鱼音色搬到百炼 CosyVoice，需要生成 ≥10 s 素材 + 改 qwen 后端协议。
+7. （可选）**句间预取**：若日后用肥鱼做对话，把「播完再合成下一句」改成「边播边合成下一句」，句间静默 ~5 s → ~2 s；受 rtf≈1.5 限制，仍无法完全无缝。
+8. （可选）流式端点 `/v1/speech/stream` 已实现未接线，等引擎 rtf < 1 再接。
+9. **后续再议：把阿岚本体从 Windows 迁到服务器**（用户 2026-11-22 明确暂缓）。届时要整体迁移人设、记忆、会话、模型/语音密钥和工具运行环境，不是只搬插件；服务器只调云端模型/TTS，仍不做本地模型推理，也不碰现有 `new-api` 容器。当前公网中继仍以电脑为本体，不为此预留额外服务。
+
+## 5. 环境坑（都踩过）
+
+| 现象 | 真因 | 解法 |
+| --- | --- | --- |
+| `git ... cannot create standard input pipe` | 沙箱禁止 git-remote-https 建管道 | 用 danger-full-access |
+| `pnpm install` 卡在链接阶段、CPU 打满无产出 | 沙箱文件拦截 | danger-full-access，13 秒完成 |
+| `ERR_PNPM_OUTDATED_LOCKFILE` / 校验不一致 | 本地 tarball 内容变了 | `pnpm install --no-frozen-lockfile --update-checksums` |
+| `tar: Cannot connect to D:` | GNU tar 把 `D:` 当主机名 | `cd` 到目录用相对路径解压 |
+| `git clone` 报 proxy 127.0.0.1 拒绝 | 本地代理偶发掉线 | 先 `net.connect(7890)` 测端口再重试 |
+| `uv` 报 `Failed to initialize cache` | 默认缓存在 AppData，沙箱不可写 | danger-full-access |
+| 测试 `spawn EPERM` | vitest / client-settings 用例 fork 子进程 | 单跑用 `--test-isolation=none`；fork 类用 danger-full-access |
+| 常驻 worker 每次都被判「启动失败」、任务回落单发 | 握手只读了**第一条**事件；worker 先发 `{"event":"starting"}` 再发 `ready` | 循环读到 `ready` 或 `error`；回退原因要 `append` 到 `inference.log`（`run_logged` 用 `w` 打开会覆盖） |
+| 改了代码、打了包，装完 `grep` 还是旧的 | tarball **文件名没变**时 pnpm 直接说 `Already up to date`，根本不重新解包 | 每次出包都改版本号（`0.2.0-dsh.N`），路径变了才会真装；装完必须 `grep` 产物里那句改动确认 |
+
+## 6. 常用命令
+
+```bash
+# 构建 + 打包
+CI=true pnpm build && CI=true pnpm --filter dsh-orb run pack
+
+# 装进 profile（tarball 变过时必须带 --update-checksums）
+cd /d/dsh-home/profiles/desktop
+CI=true pnpm install --no-frozen-lockfile --update-checksums
+
+# 单元测试（无子进程）
+node --experimental-transform-types --disable-warning=ExperimentalWarning \
+  --test --test-isolation=none packages/host/tests/runtime.test.ts
+
+# 类型检查
+npx tsc --noEmit -p packages/host/tsconfig.json
+```
+
+## 7. 设计约束
+
+- 提示词只能「追加段落」，**盖不掉** harness identity（`You are an AI agent powered by DeepSeek Harness.`）；要换身份只能让预设 `complete: true` 独占提示词，那会连工具指引一起丢掉，不可取。
+- 语音开关是**同一份 `voiceEnabled`**：球菜单、设置页、路由三处必须写同一个文件。
+- 自建 TTS 的字段（baseUrl/apiKey/voice/style）与肥鱼协议绑定；换服务只改解析不改播放。
+- 彩带窗口是 click-through（`setIgnoreMouseEvents(true)`），所以可以铺满整屏而不会挡点击。
+
+## 8. 待办：Super-agent 第 6 节 Watchdog（**别忘了**）
+
+> 记录于 2026-11-07，当时版本 dsh.41。用户明确要求「先跑一段时间再决定」，别在 Worker 分派还没稳定时就上监控。
+
+**背景**：照 `https://www.bilibili.com/opus/1265361021143351318`（《Super-agent 设计探索》）逐节落地。五节里已完成 2（双层架构）、3.1（Fast/Slow Path）、3.3（Inline & Spill）、4.1（全双工），剩第 6 节 Watchdog。
+
+**现状**：`orb.ts` 里的回合看门狗只看「90 秒没有任何事件」，不看「事件是不是在原地打转」。文章的做法是让一个**独立的、有工具能力的会话**定期审视 Worker 的实质进展，偏航时直接介入。
+
+**动手前先找证据**：等出现下列任一情况再做，否则判据是凭空写的：
+
+- 派出去的 `code_agent` 半天没动静（面板卡片一直转）
+- 她在同一个问题上绕圈（连续多轮读同一个文件、反复改同一处）
+- 后台任务成功但结果没回流到会话
+
+**已有积木**（别重造）：
+
+- `code_agent` / `code_agent_status` / `code_agent_stop`：Worker 层已通
+- `job_output` / `job_list` / `job_kill`：异步执行已通（实测 18 次调用）
+- `orb.ts::armStall` / `checkStall`：现成的回合看门狗骨架，可扩展成「进展判断」
+- `packages/computer-use/src/code-agent-registry.ts`：Worker 生命周期已在这层
+
+**注意**：`chat` 不是合法 agent preset。合法值：`standard` / `ptc` / `minimal` / `cordis` / `computer-use` / `dispatch`。写错会让宿主以 `fatal load failure` 退出（2026-11-05 踩过）。

@@ -1,0 +1,32 @@
+[Unit]
+Description=Alan mobile public Caddy gateway
+Documentation=https://caddyserver.com/docs/
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/var/www/alan
+Environment=XDG_DATA_HOME=/var/www/alan/caddy/data
+Environment=XDG_CONFIG_HOME=/var/www/alan/caddy/config
+ExecStart=/var/www/alan/bin/caddy run --config /var/www/alan/Caddyfile --adapter caddyfile
+ExecReload=/var/www/alan/bin/caddy reload --config /var/www/alan/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGQUIT
+LimitNOFILE=65536
+SyslogIdentifier=alan-caddy
+
+# The binary receives CAP_NET_BIND_SERVICE once through setcap. Do not set
+# NoNewPrivileges=true, because that would discard the file capability.
+NoNewPrivileges=false
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/www/alan
+
+[Install]
+WantedBy=default.target

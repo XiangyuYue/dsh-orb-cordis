@@ -1007,8 +1007,17 @@ body.composer-capped #prompt::before {
 #ball {
   position: absolute;
   z-index: 1;
-  top: var(--chrome);
-  left: var(--chrome);
+  /* 默认贴**右下角**，不是左上角。
+   *
+   * 收起窗是 96px、球 72px，两种贴法在这 96px 里位置完全一样（都是 12px 内缩），
+   * 所以默认值改右下不影响收起态一分一毫；但窗口长大那一帧如果 `expand-*` 类还没到，
+   * 球会停在右下角（正确位置）而不是画到新窗口的左上角——用户报的「鼠标一碰球，
+   * 它闪一下跳到悬浮窗左上角又跳回来」就是后者。2026-11-03 用 expand-preview 修过一次，
+   * 2026-11-15 又复现，这次连「类没到」这个前提一起消掉。 */
+  top: auto;
+  left: auto;
+  right: var(--chrome);
+  bottom: var(--chrome);
   width: var(--ball);
   height: var(--ball);
   border: 0;
@@ -1255,3 +1264,8 @@ body:not(.running):not(.voice-hold) #stop {
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* 展开/收起改窗口尺寸的那一两帧：球先隐去，落地后再淡回。
+ * 见 shell.js::setExpanded 里的说明——那几帧球的坐标会错，藏起来是唯一不靠猜的处理。 */
+#ball { transition: opacity 70ms ease; }
+body.repositioning #ball { opacity: 0; transition: none; }

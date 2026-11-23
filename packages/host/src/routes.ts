@@ -11,6 +11,7 @@ import { AVATAR_PRESETS, avatarPresetPath, isAvatarPresetId } from './avatar-pre
 import { normalizeCatalog, type ModelCatalog } from './catalog.ts'
 import { EMPTY_HISTORY_STATE, type HistoryPreview, type HistoryState } from './history.ts'
 import { type ChatStyle } from './chat-style.ts'
+import { parseChatMode, syncChatMode, type ChatMode } from './chat-mode.ts'
 import {
   isAgentModelSelection,
   isHistoryRetentionDays,
@@ -391,6 +392,16 @@ async function handle(deps: RouteDeps, req: IncomingMessage, res: ServerResponse
     sendJson(res, 200, await snapshot(deps))
     return
   }
+  if (method === 'POST' && path === `${PREFIX}/chat-mode`) {
+    const body = asRecord(await readJson(req))
+    const patch = body ?? {}
+    const next = parseChatMode({ ...deps.store.chatMode(), ...patch })
+    deps.store.setChatMode(next)
+    // 写文件是同步语义的一部分：工作区不可写时要把原因带回设置页，而不是静默保存。
+    const sync = await syncChatMode(next)
+    sendJson(res, 200, { ...(await snapshot(deps)), chatModeSync: sync })
+    return
+  }
   if (method === 'POST' && path === `${PREFIX}/chat-style`) {
     const body = asRecord(await readJson(req))
     const enabled = body?.enabled
@@ -531,6 +542,7 @@ async function snapshot(deps: RouteDeps, voice: VoiceSettings = deps.store.voice
   millifractionEnabled: boolean
   observationFrameEnabled: boolean
   chatStyle: ChatStyle
+  chatMode: ChatMode
   tcc: TccStatus
   helperError: string
   helperPhase: string
@@ -564,6 +576,7 @@ async function snapshot(deps: RouteDeps, voice: VoiceSettings = deps.store.voice
     millifractionEnabled: deps.store.millifractionEnabled(),
     observationFrameEnabled: deps.store.observationFrameEnabled(),
     chatStyle: deps.store.chatStyle(),
+    chatMode: deps.store.chatMode(),
     tcc: deps.tcc.status(),
     helperError: deps.control.helperStatus?.() ?? '',
     helperPhase: deps.control.helperPhase?.() ?? '',

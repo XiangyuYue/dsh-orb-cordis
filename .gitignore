@@ -65,3 +65,7 @@ packages/bundle/client.js
 
 # Local-only release manual (handbook, never publish)
 RELEASE.md
+
+# 手机端交付产物（可重建，不进版本库）
+alan-mobile-api26-*.hap
+alan-mobile-api26.zip

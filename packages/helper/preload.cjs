@@ -17,8 +17,17 @@ contextBridge.exposeInMainWorld('dshOrb', {
   unsnap() {
     return ipcRenderer.invoke('orb:unsnap')
   },
+  cursorInside() {
+    return ipcRenderer.invoke('orb:cursor-inside')
+  },
+  diag(text) {
+    ipcRenderer.send('orb:diag', String(text))
+  },
   setExpanded(expanded) {
     return ipcRenderer.invoke('orb:expand', Boolean(expanded))
+  },
+  expandPreview() {
+    return ipcRenderer.invoke('orb:expand-preview')
   },
   syncStrip() {
     return ipcRenderer.invoke('orb:sync-strip')

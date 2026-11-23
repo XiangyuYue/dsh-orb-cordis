@@ -8,11 +8,12 @@
 import { createRequire } from 'node:module'
 import { createInterface } from 'node:readline'
 import { Worker } from 'node:worker_threads'
-import { appendFileSync, existsSync, writeFileSync, writeSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { contextFromFiles, keywordLines, tokenizeKeyword } from './keywords.ts'
+import { pinyin } from 'pinyin-pro'
 import { LevelMeter } from './level.ts'
 import { needsMicrophone, transcribing, wantsNativeCapture, type ListenMode } from './listen.ts'
 import { isEcho, type SpokenLine } from './echo.ts'
@@ -24,6 +25,16 @@ import { DEFAULT_TTS_VOLUME, scaledSample } from './volume.ts'
 import { captureBinary, CpalCapture, NativeCapture, type CaptureSource } from './capture.ts'
 import { type VoiceSettings } from './settings.ts'
 
+/** 云端识别失败过一次之后，这一句改走本机模型重解。 */
+interface Job {
+  samples: Float32Array
+  mode: ListenMode
+  from: number
+  to: number
+  keyword: boolean
+  local?: boolean
+}
+
 const require = createRequire(import.meta.url)
 const TARGET_RATE = 16000
 const RING_SAMPLES = TARGET_RATE / 2
@@ -33,6 +44,28 @@ const INTERJECT_LABEL = 'interject'
 
 const VOICE_DEBUG_MARKER = join(tmpdir(), 'dsh-orb-voice-debug.on')
 const VOICE_DEBUG_LOG = join(tmpdir(), 'dsh-orb-voice-debug.log')
+/** 抓音看门狗：多久算一次「还有没有 PCM」，以及多久没 PCM 就判定卡死。 */
+const MIC_WATCH_MS = 1000
+const MIC_STALL_MS = 4000
+/** 心跳行（含峰值）的间隔：零值流只能从这条线看出来。 */
+const MIC_HEARTBEAT_MS = 10_000
+/** 起播后多久检查一次「这条流里到底有没有声音」。 */
+const MIC_STARTUP_MS = 2000
+/** 低于这个峰值就当设备在给零值流：真人房间的底噪也比它高一个数量级。 */
+const MIC_SILENT_PEAK = 0.002
+/** 噪声门：低于这个峰值（约 -34 dBFS）的帧不算人声。 */
+const NOISE_GATE_PEAK = 0.02
+/**
+ * 起句门槛：连续这么多帧超过噪声门才算「开口」。
+ * 键盘敲击是 1–2 帧的宽带脉冲，真正的说话能持续几十帧以上。
+ */
+const OPEN_VOICE_RUN = 3
+
+/** 百炼语音识别：和 TTS 共用同一把 key，走就是同一份账单。 */
+const CLOUD_ASR_URL = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+const CLOUD_ASR_MODEL = 'qwen3-asr-flash'
+/** 云端最多等这么久；超时就退回本机模型，宁可略慢也不能丢一句话。 */
+const CLOUD_ASR_TIMEOUT_MS = 6000
 
 /** Opt-in tracing shared with the host; inert unless the marker file exists. */
 function debug(message: string): void {
@@ -255,13 +288,16 @@ class Engine {
   private kws: any
   private kwsStream: any
   private kwsKey = ''
+  /** 唤醒词的标签集合；插话词与唤醒词拼音相同时，命中后按模式分流。 */
+  private kwsWakeLabels = new Set<string>()
+  private kwsSharedInterject = false
   private lastWake = 0
   /** The acoustic keyword spotter fired inside the open phrase; the ASR text need not repeat it. */
   private armedKeyword = false
   private vad: VadEar | undefined
   private worker: Worker | undefined
   private workerReady = false
-  private jobs: { samples: Float32Array, mode: ListenMode, from: number, to: number, keyword: boolean }[] = []
+  private jobs: Job[] = []
   private decoding = false
   private jobId = 0
   private readonly pending = new Map<number, { mode: ListenMode, from: number, to: number, keyword: boolean }>()
@@ -273,11 +309,41 @@ class Engine {
   /** Which source backs the current capture. A mode change can swap it. */
   private captureKind: 'native' | 'cpal' | undefined
   /** Once native capture cannot be used, this process stays on node-cpal. */
-  private useCpal = false
+  private useCpalUntil = 0
+  /** node-cpal reported pure silence; use the capture helper even in wake mode. */
+  private forceNative = false
   /** Native capture has been ready at least once; a failure after that is retried. */
   private nativeReady = false
   private captureFailures: number[] = []
   private relaunchTimer: ReturnType<typeof setTimeout> | undefined
+  /**
+   * 抓音会静默卡死：helper 进程还在、CPU 归零、一个采样也不出，也没有任何错误事件。
+   * 那时候唤醒词永远命不中、面板也没有任何提示——只能靠「多久没收到 PCM」发现。
+   */
+  private lastPcmAt = 0
+  private pcmSamples = 0
+  private micWatch: ReturnType<typeof setInterval> | undefined
+  private stallRestarts: number[] = []
+  private heartbeatAt = 0
+  /** 心跳窗口内的峰值：有采样不等于有声音，零值流只能靠峰值认出来。 */
+  private peakSinceHeartbeat = 0
+  private silentHeartbeats = 0
+  /** 起播头两秒的峰值：这台机器的 Intel 智音阵列会给一条零值流，越早认出来越好。 */
+  /** 复用一块零缓冲，避免每帧分配。 */
+  private silent(length: number): Float32Array {
+    if (this.quietFrame.length !== length) this.quietFrame = new Float32Array(length)
+    return this.quietFrame
+  }
+
+  private startupPeak = 0
+  /** 连续多少帧过门限：用来把键盘敲击这种 1–2 帧的脉冲和真正的说话区分开。 */
+  private voiceRun = 0
+  /** 开口之前暂时扣下的帧：判定开口后补回去，避免吃掉字头。 */
+  private pendingFrames: Float32Array[] = []
+  /** 喂给 VAD 的静音帧缓冲（不足一帧时按长度截取）。 */
+  private quietFrame = new Float32Array(0)
+  private startupChecked = false
+  private sourceStartedAt = 0
   private spoken: SpokenLine[] = []
   private audioHost: any
   private ttsWorker: Worker | undefined
@@ -287,6 +353,8 @@ class Engine {
   /** A segment accepted by the synthesizer and not yet handed to the speaker. */
   private armed: { id: string, token: number } | undefined
   private player: { stop(): void } | undefined
+  /** 播报期间等待用户持续说话，确认是打断而不是回声残留。 */
+  private bargeInTimer: ReturnType<typeof setTimeout> | undefined
   /** The cloud request for the current sentence, so a stop can close it. */
   private qwen: QwenSpeech | undefined
   /** Smoothed microphone level for the input meter. Commands only; never wake or playback. */
@@ -297,6 +365,8 @@ class Engine {
   configure(message: ConfigureMessage): void {
     this.settings = message.settings
     this.paths = message.paths
+    // 上次已经证明这台机器的 node-cpal 只会给零值流，就别再拿一条哑流去等唤醒词。
+    this.readCaptureState()
     debug(`configure backend=${this.settings?.ttsBackend ?? 'local'} key=${this.settings?.qwenApiKey?.trim() ? 'yes' : 'no'} voice=${this.settings?.qwenVoice ?? ''} speed=${this.settings?.qwenSpeed ?? ''} volume=${this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME} tts=${this.settings?.ttsEnabled === true}`)
     // Build the recognizers before the microphone callback starts. Loading them
     // on the audio thread makes CoreAudio drop the stream.
@@ -372,6 +442,7 @@ class Engine {
       }
       emit({ type: 'playback', id, phase: 'start' })
       debug(`local id=${id} play samples=${samples.length} rate=${sampleRate}`)
+      this.mirrorAudio(id, samples, sampleRate)
       try {
         const line = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
         this.noteSpoken(line)
@@ -427,6 +498,7 @@ class Engine {
       const line = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
       this.noteSpoken(line)
       debug(`custom id=${id} play samples=${audio.samples.length} rate=${audio.sampleRate}`)
+      this.mirrorAudio(id, audio.samples, audio.sampleRate)
       try {
         emit({ type: 'playback', id, phase: 'start' })
         this.player = playPcm(this.native.cpal, this.ensureHost(), audio.samples, audio.sampleRate, volume, (stopped) => {
@@ -470,6 +542,8 @@ class Engine {
     let line: { text: string, startedAt: number, endedAt: number | undefined } | undefined
     let job: QwenSpeech | undefined
     let settled = false
+    const mirrored: Float32Array[] = []
+    let mirroredRate = 24000
     this.armed = { id, token }
 
     const finish = (stopped: boolean): void => {
@@ -490,6 +564,8 @@ class Engine {
       speed,
       onAudio: (samples, sampleRate) => {
         if (token !== this.speakToken) return
+        mirrored.push(samples)
+        mirroredRate = sampleRate
         if (!player) {
           this.armed = undefined
           try {
@@ -516,6 +592,14 @@ class Engine {
         settled = true
         this.qwen = undefined
         if (this.armed?.id === id) this.armed = undefined
+        const frames = mirrored.reduce((sum, chunk) => sum + chunk.length, 0)
+        const merged = new Float32Array(frames)
+        let offset = 0
+        for (const chunk of mirrored) {
+          merged.set(chunk, offset)
+          offset += chunk.length
+        }
+        this.mirrorAudio(id, merged, mirroredRate)
         if (player) player.end()
         else finish(false)
       },
@@ -544,6 +628,49 @@ class Engine {
     const job = this.qwen
     this.qwen = undefined
     job?.cancel()
+  }
+
+  /** Mirror the already-synthesized PCM; the host, not the phone, owns the WAV outbox. */
+  private mirrorAudio(id: string, samples: Float32Array, sampleRate: number): void {
+    if (samples.length === 0) return
+    const pcm = Buffer.alloc(samples.length * 2)
+    for (let index = 0; index < samples.length; index += 1) {
+      const value = Math.max(-1, Math.min(1, samples[index] ?? 0))
+      pcm.writeInt16LE(Math.round(value * 32767), index * 2)
+    }
+    emit({ type: 'audio', id, rate: sampleRate, frames: samples.length, pcm: pcm.toString('base64') })
+  }
+
+  /**
+   * 语音打断：播报时用户开口，就停掉喇叭把这句话接过来。
+   *
+   * 抓音助手带回声消除，播报本身基本听不到；但残留仍会让 VAD 抖一下，
+   * 所以要求「持续说了 250 ms」才真停，避免自己把自己打断。
+   */
+  private watchBargeIn(open: boolean): void {
+    if (!open) {
+      if (this.bargeInTimer !== undefined) {
+        clearTimeout(this.bargeInTimer)
+        this.bargeInTimer = undefined
+      }
+      return
+    }
+    if (this.bargeInTimer !== undefined) return
+    const player = this.player
+    if (player === undefined || this.settings?.bargeIn === false) return
+    this.bargeInTimer = setTimeout(() => {
+      this.bargeInTimer = undefined
+      if (this.player !== player || this.vad?.speaking !== true) return
+      debug('barge-in: user speech stops playback')
+      this.stopSpeak()
+      // 打断之后这句话是直接对它说的，不是背景插话：模式和转写标签都切成 command。
+      // 否则这段音频会带着 interject 标签出去，宿主当它没在叫自己，直接丢掉。
+      this.mode = 'command'
+      this.segmentMode = 'command'
+      this.meter.reset()
+      emit({ type: 'barge-in' })
+    }, 250)
+    this.bargeInTimer.unref?.()
   }
 
   stopSpeak(): void {
@@ -597,7 +724,16 @@ class Engine {
    * off in `wake` is what leaves the user's music and games alone.
    */
   private wantsNative(): boolean {
-    return wantsNativeCapture(this.mode, this.useCpal, captureBinary() !== undefined)
+    return this.forceNative || wantsNativeCapture(this.mode, this.usingCpal(), captureBinary() !== undefined)
+  }
+
+  /**
+   * 抓音助手出问题时退回 node-cpal，但只是**一分钟的退避**，不是永久开关。
+   * 之前它被写成永久 latch，一次崩溃循环就把回声消除永久关掉——结果是播报期间
+   * interject 被判定为不可用、麦克风被释放，打断从此永远不会触发。
+   */
+  private usingCpal(): boolean {
+    return Date.now() < this.useCpalUntil
   }
 
   /**
@@ -615,6 +751,7 @@ class Engine {
   }
 
   private stopMic(): void {
+    this.stopMicWatch()
     if (this.relaunchTimer) clearTimeout(this.relaunchTimer)
     this.relaunchTimer = undefined
     const capture = this.capture
@@ -624,15 +761,115 @@ class Engine {
     try { capture?.close() } catch (error) { fail(error) }
   }
 
+  private startMicWatch(): void {
+    if (this.micWatch) return
+    this.micWatch = setInterval(() => this.checkMic(), MIC_WATCH_MS)
+  }
+
+  private stopMicWatch(): void {
+    if (!this.micWatch) return
+    clearInterval(this.micWatch)
+    this.micWatch = undefined
+  }
+
+  /**
+   * 抓音停了就重启它——这是「叫名字没反应」最常见的那一种：helper 进程还在，
+   * CPU 归零，一个采样都不再吐出，也不报错。没有这条看门狗，界面会一直显示「在听」。
+   */
+  private checkMic(): void {
+    if (this.capture === undefined || !this.micWanted()) {
+      this.stopMicWatch()
+      return
+    }
+    const now = Date.now()
+    // 起播两秒就能判出零值流：cpal 自带的静音探测只看开头一秒、且要求「严格全零」，
+    // 一串 0.001 的底噪就能骗过它，于是一直用一条没有声音的流去等唤醒词。
+    if (!this.startupChecked && this.captureKind === 'cpal' && now - this.sourceStartedAt >= MIC_STARTUP_MS) {
+      this.startupChecked = true
+      if (this.startupPeak < MIC_SILENT_PEAK) {
+        this.forceNative = true
+        this.rememberCpalSilent()
+        debug(`node-cpal silent at start peak=${this.startupPeak.toFixed(4)}; using the capture helper`)
+        this.switchMic('native')
+        return
+      }
+    }
+    if (now - this.heartbeatAt >= MIC_HEARTBEAT_MS) {
+      this.heartbeatAt = now
+      debug(`mic alive samples=${this.pcmSamples} silent=${now - this.lastPcmAt}ms kind=${this.captureKind} peak=${this.peakSinceHeartbeat.toFixed(3)}`)
+      // 采样在流、峰值恒为 0：设备给的是一条零值流。node-cpal 的静音探测只看开头一秒，
+      // 只要中途有一个非零采样就再也不会报，所以这里要独立兜住。
+      if (this.peakSinceHeartbeat === 0) this.silentHeartbeats += 1
+      else this.silentHeartbeats = 0
+      this.peakSinceHeartbeat = 0
+      if (this.silentHeartbeats >= 2 && this.captureKind === 'cpal' && !this.forceNative) {
+        this.forceNative = true
+        this.silentHeartbeats = 0
+        this.rememberCpalSilent()
+        debug('node-cpal stream stayed at zero; switching every mode to the capture helper')
+        this.switchMic('native')
+        return
+      }
+    }
+    const silentFor = now - this.lastPcmAt
+    if (silentFor < MIC_STALL_MS) return
+    this.stallRestarts = this.stallRestarts.filter((at) => now - at < 60_000)
+    this.stallRestarts.push(now)
+    debug(`mic stalled ${silentFor}ms kind=${this.captureKind} restarts=${this.stallRestarts.length}`)
+    if (this.stallRestarts.length >= 3) {
+      // 一分钟里三次还救不回来：别再空转，把「没在听」如实报上去。
+      emit({ type: 'mic', open: false })
+      this.stopMic()
+      return
+    }
+    this.switchMic(this.captureKind ?? 'native')
+  }
+
+  /** 抓音结论落在模型目录旁边，跨重启有效：不必每次启动都先白等一条零值流。 */
+  private captureStatePath(): string | undefined {
+    const dir = this.paths?.kws
+    return dir ? join(dir, '..', 'capture.json') : undefined
+  }
+
+  private rememberCpalSilent(): void {
+    const file = this.captureStatePath()
+    if (!file) return
+    try {
+      writeFileSync(file, `${JSON.stringify({ cpalSilent: true })}\n`)
+    } catch (error) {
+      fail(error)
+    }
+  }
+
+  private readCaptureState(): void {
+    const file = this.captureStatePath()
+    if (!file || !existsSync(file)) return
+    try {
+      const state = JSON.parse(readFileSync(file, 'utf8')) as { cpalSilent?: unknown }
+      if (state.cpalSilent === true) {
+        this.forceNative = true
+        debug('capture state: node-cpal was silent before, using the capture helper')
+      }
+    } catch {
+      // 坏文件当作没有，下一次静音探测会重写。
+    }
+  }
+
   startMic(kind: 'native' | 'cpal' = 'cpal'): void {
     if (this.capture) return
-    if (kind === 'native' && !this.useCpal) {
+    // 新开一路抓音：心跳从这一刻重新计时，否则刚换源就会被自己判成「卡死」。
+    this.lastPcmAt = Date.now()
+    this.sourceStartedAt = this.lastPcmAt
+    this.startupPeak = 0
+    this.startupChecked = false
+    this.startMicWatch()
+    if (kind === 'native' && !this.usingCpal()) {
       const binary = captureBinary()
       if (binary !== undefined) {
         this.openNative(binary)
         return
       }
-      this.useCpal = true
+      this.useCpalUntil = Date.now() + 60_000
       debug('capture helper missing; node-cpal has no echo cancellation')
     }
     this.openCpal()
@@ -667,12 +904,22 @@ class Engine {
     })
   }
 
-  private onCaptureFailure(reason: 'mic-denied' | 'no-device' | 'unavailable' | 'failed' | 'crashed', detail: string): void {
+  private onCaptureFailure(reason: 'mic-denied' | 'no-device' | 'unavailable' | 'failed' | 'crashed' | 'silent', detail: string): void {
     const capture = this.capture
     const kind = this.captureKind
     this.capture = undefined
     this.captureKind = undefined
     try { capture?.close() } catch { /* already closing */ }
+    // 这台机器的 node-cpal 只给零：静音抓音等于永远唤不醒，改用带回声消除的抓音助手，
+    // 代价是它会压低系统输出音量。
+    if (reason === 'silent' && kind === 'cpal' && !this.forceNative) {
+      this.forceNative = true
+      this.rememberCpalSilent()
+      debug('node-cpal delivered silence; switching every mode to the capture helper')
+      emit({ type: 'mic', open: false })
+      if (this.micWanted()) this.startMic('native')
+      return
+    }
     if (reason === 'mic-denied' || kind !== 'native') {
       emit({ type: 'mic', open: false })
       return
@@ -681,7 +928,7 @@ class Engine {
     this.captureFailures = this.captureFailures.filter((at) => now - at < 60_000)
     this.captureFailures.push(now)
     if (!this.nativeReady || this.captureFailures.length >= 3) {
-      this.useCpal = true
+      this.useCpalUntil = Date.now() + 60_000
       this.nativeReady = false
       fail(new Error(`capture fallback: ${reason} ${detail}`))
       if (this.micWanted()) this.startMic('cpal')
@@ -737,15 +984,50 @@ class Engine {
 
   /** 16 kHz mono PCM from the capture source. */
   private onAudio(samples: Float32Array): void {
+    this.lastPcmAt = Date.now()
+    this.pcmSamples += samples.length
+    let framePeak = 0
+    for (let i = 0; i < samples.length; i += 1) {
+      const magnitude = samples[i] < 0 ? -samples[i] : samples[i]
+      if (magnitude > this.peakSinceHeartbeat) this.peakSinceHeartbeat = magnitude
+      if (magnitude > this.startupPeak) this.startupPeak = magnitude
+      if (magnitude > framePeak) framePeak = magnitude
+    }
     this.ring.push(samples)
-    if (this.mode === 'wake') {
+    // 连续过门限的帧数：键盘敲击只有 1–2 帧，说话能持续几十帧。
+    this.voiceRun = framePeak >= NOISE_GATE_PEAK ? this.voiceRun + 1 : 0
+    if (this.voiceRun === 0) this.pendingFrames = []
+    // 噪声门只挡唤醒词：VAD 必须收到静音帧才能判定一句话结束，全模式拦截会把输入卡死。
+    if (this.mode === 'wake' && framePeak < NOISE_GATE_PEAK) return
+    // 播报期间也喂 VAD：这是「用户一开口就掐掉喇叭」的前提。回声消除已经把播报减掉，
+    // 所以这里听到的开口基本就是用户本人。
+    const listening = transcribing(this.mode)
+    const watching = this.player !== undefined && this.settings?.bargeIn !== false
+    if (!listening && !watching) {
       this.feedKeywords(samples)
       return
     }
-    if (!transcribing(this.mode)) return
+    // 面板固定时（command）也喂一份给唤醒词检测器：展开着的时候恰恰最可能喊她的名字。
+    if (this.mode === 'command') this.feedKeywords(samples)
     const level = this.meter.push(samples, Date.now())
     if (level !== undefined) emit({ type: 'level', value: level })
-    this.vad?.push(samples)
+    // 起句门槛：还没开口时，未达标的帧按静音喂给 VAD —— 键盘敲击开不了句子，
+    // 但 VAD 仍然看得到连续静音，不会因为缺帧把一句话永远判不结束。已经在说话就原样喂。
+    if (this.vad) {
+      const open = this.vad.speaking === true || this.voiceRun >= OPEN_VOICE_RUN
+      if (open) {
+        // 开口了：先把之前扣下的那几帧补回去，否则每次开头都缺 60ms，声母会糊。
+        for (const frame of this.pendingFrames) this.vad.push(frame)
+        this.pendingFrames = []
+        this.vad.push(samples)
+      } else {
+        if (framePeak >= NOISE_GATE_PEAK) {
+          this.pendingFrames.push(samples.slice())
+          if (this.pendingFrames.length > OPEN_VOICE_RUN) this.pendingFrames.shift()
+        }
+        this.vad.push(this.silent(samples.length))
+      }
+    }
     // The ASR text of a short name is unreliable («下培鱼» for «大肥鱼»), so an
     // acoustic hit inside the open phrase is what makes an interjection stick.
     this.feedKeywords(samples)
@@ -762,16 +1044,39 @@ class Engine {
       if (!result?.keyword) continue
       spotter.reset(stream)
       const label = String(result.keyword)
+      debug(`kws hit label=${label} mode=${this.mode} speaking=${this.vad?.speaking === true}`)
       const now = Date.now()
+      // 固定面板（command）里也在听唤醒词：命中就当一次唤醒，转写照常继续，
+      // 这样「阿岚，帮我看看这个」整句仍然会被当成一条指令。
+      if (this.mode === 'command' && this.kwsWakeLabels.has(label)) {
+        const cooldownMs = this.settings?.wakeCooldownMs ?? 1500
+        if (now - this.lastWake >= cooldownMs) {
+          this.lastWake = now
+          emit({ type: 'wake' })
+        }
+      }
+      // 插话词和唤醒词常常是同一句话，两者拼音序列完全一样，而 sherpa 只按声学序列
+      // 匹配、返回其中一行的标签——所以命中之后按模式再判一次，不能只认标签。
+      const wakePhrase = this.kwsWakeLabels.has(label)
+      const interject = label === INTERJECT_LABEL || (wakePhrase && this.kwsSharedInterject)
       if (this.mode === 'wake') {
-        if (label === INTERJECT_LABEL) continue
+        if (!wakePhrase) continue
         const cooldown = this.settings?.wakeCooldownMs ?? 1500
         if (now - this.lastWake < cooldown) continue
         this.lastWake = now
         emit({ type: 'wake' })
         continue
       }
-      if (label !== INTERJECT_LABEL) continue
+      if (!interject) continue
+      // 播报中直接说插话词/唤醒词：立刻掐掉，不再等 VAD 攒够 250 ms。
+      // 这条路径是「叫它名字就能打断」，和 VAD 那条「随便说话就能打断」互补。
+      if (this.player !== undefined && this.settings?.bargeIn !== false) {
+        debug(`kws interject stops playback label=${label}`)
+        this.stopSpeak()
+        this.mode = 'command'
+        this.segmentMode = 'command'
+        emit({ type: 'barge-in' })
+      }
       if (this.vad?.speaking !== true) continue
       if (!this.armedKeyword) debug(`kws armed label=${label} mode=${this.mode}`)
       this.armedKeyword = true
@@ -794,14 +1099,27 @@ class Engine {
       return
     }
     let lines: string[] = []
+    let wakeLabels = new Set<string>()
+    let sharedInterject = false
     try {
       const ctx = contextFromFiles(dir)
       lines = wantsWake ? keywordLines(settings.wakeWords, ctx) : []
+      wakeLabels = new Set(
+        settings.wakeWords.map((word) => word.trim().replace(/\s+/g, '_')).filter((word) => word !== ''),
+      )
       // The interject keyword rides the same spotter as a separate label: the ASR
       // text of a short name is the weak link, the acoustic hit is not.
       if (wantsInterject) {
         try {
-          lines.push(tokenizeKeyword(keyword, ctx, INTERJECT_LABEL))
+          const line = tokenizeKeyword(keyword, ctx, INTERJECT_LABEL)
+          const tokens = line.split(' @')[0]
+          if (lines.some((existing) => existing.split(' @')[0] === tokens)) {
+            // 同一句话同时是唤醒词和插话词：拼音序列完全一样，sherpa 只会返回其中
+            // 一行的标签。保留一行，命中后按当前模式决定是唤醒还是插话。
+            sharedInterject = true
+          } else {
+            lines.push(line)
+          }
         } catch {
           // A keyword the model cannot tokenize still works through the transcript.
         }
@@ -819,6 +1137,8 @@ class Engine {
       this.clearKws()
       return
     }
+    this.kwsWakeLabels = wakeLabels
+    this.kwsSharedInterject = sharedInterject
     const key = `${settings.wakeChunk}:${settings.wakeThreshold}:${settings.wakeScore}:${lines.join('|')}`
     if (key === this.kwsKey && this.kws) return
     const keywordsFile = join(tmpdir(), `dsh-orb-kws-${process.pid}.txt`)
@@ -850,6 +1170,8 @@ class Engine {
     this.kws = undefined
     this.kwsStream = undefined
     this.kwsKey = ''
+    this.kwsWakeLabels = new Set<string>()
+    this.kwsSharedInterject = false
   }
 
   private ensureAsr(): void {
@@ -868,11 +1190,13 @@ class Engine {
     }
     if (!this.vad) {
       try {
+        // How much silence closes an utterance. The old 0.5 s cut people off mid-thought.
+        const silence = Math.min(3, Math.max(0.3, (this.settings?.asrSilenceMs ?? 1000) / 1000))
         const detector = new this.native.sherpa.Vad({
           sileroVad: {
             model: vadModel,
             threshold: 0.5,
-            minSilenceDuration: 0.5,
+            minSilenceDuration: silence,
             minSpeechDuration: 0.25,
             maxSpeechDuration: 30,
             windowSize: 512,
@@ -882,9 +1206,10 @@ class Engine {
           provider: 'cpu',
           debug: 0,
         }, 31.5)
-        this.vad = new VadEar(detector, 0.3, 0.5, (open) => {
+        this.vad = new VadEar(detector, 0.3, silence, (open) => {
           if (open) this.segmentMode = this.mode
           debug(`vad open=${open} mode=${this.mode} segment=${this.segmentMode}`)
+          this.watchBargeIn(open)
           emit({ type: 'speech', open })
         }, (samples) => this.enqueue(samples))
       } catch (error) {
@@ -906,32 +1231,7 @@ class Engine {
         this.pump()
         return
       }
-      this.decoding = false
-      const meta = typeof message.id === 'number' ? this.pending.get(message.id) : undefined
-      if (typeof message.id === 'number') this.pending.delete(message.id)
-      if (message.error) fail(message.error)
-      else if (message.text) {
-        // An acoustic keyword hit inside this segment is the user, not the speaker:
-        // the echo canceller already removed the playback before the spotter saw it.
-        const echo = meta !== undefined && meta.keyword !== true && isEcho(message.text, this.spoken, { from: meta.from, to: meta.to }, [
-          this.settings?.interjectKeyword ?? '',
-          ...(this.settings?.dismissPhrases ?? []),
-        ])
-        if (echo) {
-          debug(`asr echo-dropped mode=${meta?.mode} text=${message.text.slice(0, 60)}`)
-          process.stderr.write('echo dropped\n')
-        } else {
-          debug(`asr text mode=${meta?.mode} keyword=${meta?.keyword === true} text=${message.text.slice(0, 80)}`)
-          emit({
-            type: 'utterance',
-            text: message.text,
-            ...(meta ? { mode: meta.mode } : {}),
-            ...(meta?.keyword === true ? { keyword: true } : {}),
-          })
-        }
-      }
-      emit({ type: 'speech', open: false })
-      this.pump()
+      this.finishDecode(message)
     })
     worker.on('error', (error) => {
       if (this.worker === worker) fail(error)
@@ -951,12 +1251,51 @@ class Engine {
     if (worker) void worker.terminate()
   }
 
+  /**
+   * 诊断用：把每段送进识别的原始音频落盘（16 kHz 单声道 WAV）。
+   * 「语音输入不完整」到底是麦克风少录了、还是识别抄漏了——只有听原始音频能分辨。
+   * 只有 %TEMP%/dsh-orb-voice-record.on 存在时才录。
+   */
+  private recordSegment(samples: Float32Array): void {
+    const marker = join(tmpdir(), 'dsh-orb-voice-record.on')
+    if (!existsSync(marker)) return
+    try {
+      const dir = join(tmpdir(), 'dsh-orb-segments')
+      mkdirSync(dir, { recursive: true })
+      const pcm = Buffer.alloc(samples.length * 2)
+      for (let i = 0; i < samples.length; i += 1) {
+        const value = Math.max(-1, Math.min(1, samples[i] ?? 0))
+        pcm.writeInt16LE(Math.round(value * 32767), i * 2)
+      }
+      const header = Buffer.alloc(44)
+      header.write('RIFF', 0)
+      header.writeUInt32LE(36 + pcm.length, 4)
+      header.write('WAVE', 8)
+      header.write('fmt ', 12)
+      header.writeUInt32LE(16, 16)
+      header.writeUInt16LE(1, 20)
+      header.writeUInt16LE(1, 22)
+      header.writeUInt32LE(TARGET_RATE, 24)
+      header.writeUInt32LE(TARGET_RATE * 2, 28)
+      header.writeUInt16LE(2, 32)
+      header.writeUInt16LE(16, 34)
+      header.write('data', 36)
+      header.writeUInt32LE(pcm.length, 40)
+      const name = new Date().toISOString().replace(/[:.]/g, '-')
+      writeFileSync(join(dir, `${name}.wav`), Buffer.concat([header, pcm]))
+    } catch {
+      // 诊断失败绝不影响语音输入。
+    }
+  }
+
   private enqueue(samples: Float32Array): void {
     const copy = new Float32Array(samples)
+    this.recordSegment(copy)
     const mode = transcribing(this.segmentMode) ? this.segmentMode : this.mode
     const keyword = this.armedKeyword
     this.armedKeyword = false
     debug(`segment mode=${mode} samples=${copy.length} keyword=${keyword}`)
+    this.dumpSegment(copy, mode)
     this.jobs.push({
       samples: copy,
       mode,
@@ -967,16 +1306,179 @@ class Engine {
     this.pump()
   }
 
+  /**
+   * 调试模式下把每一段原始音频写成 WAV。识别出错（比如「测一下语音模型」→「恶型」）时
+   * 可以直接拿这份音频离线复现，不用再靠猜是截断、是模型、还是环境噪音。
+   */
+  private dumpSegment(samples: Float32Array, mode: ListenMode): void {
+    if (!existsSync(VOICE_DEBUG_MARKER)) return
+    try {
+      const dir = join(tmpdir(), 'dsh-orb-asr')
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+      const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${mode}-${process.pid}.wav`
+      writeFileSync(join(dir, name), this.wavBytes(samples))
+      this.pruneSegments(dir)
+    } catch {
+      // 取证失败绝不能影响识别。
+    }
+  }
+
+  /** 16 kHz 单声道 PCM → WAV 字节；云端识别和取证都用它。 */
+  private wavBytes(samples: Float32Array): Buffer {
+    const data = Buffer.alloc(44 + samples.length * 2)
+    data.write('RIFF', 0)
+    data.writeUInt32LE(36 + samples.length * 2, 4)
+    data.write('WAVE', 8)
+    data.write('fmt ', 12)
+    data.writeUInt32LE(16, 16)
+    data.writeUInt16LE(1, 20)
+    data.writeUInt16LE(1, 22)
+    data.writeUInt32LE(TARGET_RATE, 24)
+    data.writeUInt32LE(TARGET_RATE * 2, 28)
+    data.writeUInt16LE(2, 32)
+    data.writeUInt16LE(16, 34)
+    data.write('data', 36)
+    data.writeUInt32LE(samples.length * 2, 40)
+    for (let i = 0; i < samples.length; i += 1) {
+      const value = samples[i] < -1 ? -1 : samples[i] > 1 ? 1 : samples[i]
+      data.writeInt16LE(Math.round(value * 32767), 44 + i * 2)
+    }
+    return data
+  }
+
+  /** 只留最近 40 段，一段几秒、每段几百 KB。 */
+  private pruneSegments(dir: string): void {
+    try {
+      const files = readdirSync(dir).filter((name) => name.endsWith('.wav')).sort()
+      for (const name of files.slice(0, Math.max(0, files.length - 40))) {
+        try { unlinkSync(join(dir, name)) } catch { /* 别人正在读 */ }
+      }
+    } catch {
+      // 清理失败无所谓，下一段还会再试。
+    }
+  }
+
+  /**
+   * 名字常被识别成近音字（「阿岚」→「阿南」）：按唤醒词的发音把文本里那一小段改回来。
+   * 只比较韵母，并允许 l/n/r 互换——正好覆盖中文里最常见的 l-n 混淆。
+   */
+  private correctNames(text: string): string {
+    let out = text
+    for (const word of this.settings?.wakeWords ?? []) {
+      const name = word.trim()
+      if (name.length < 2 || out.includes(name)) continue
+      const target = pinyin(name, { toneType: 'none', type: 'array' })
+      for (let i = 0; i + name.length <= out.length; i += 1) {
+        const window = out.slice(i, i + name.length)
+        if (!/^[\u4e00-\u9fff]+$/.test(window)) continue
+        if (!nearPronunciation(window, target)) continue
+        out = out.slice(0, i) + name + out.slice(i + name.length)
+        break
+      }
+    }
+    return out
+  }
+
+  /** 识别结果的统一出口：本机 worker 和云端 ASR 都从这里出去。 */  private finishDecode(message: { id?: number, text?: string, error?: string }): void {
+    this.decoding = false
+    const meta = typeof message.id === 'number' ? this.pending.get(message.id) : undefined
+    if (typeof message.id === 'number') this.pending.delete(message.id)
+    if (message.error) fail(message.error)
+    else if (message.text) {
+      // An acoustic keyword hit inside this segment is the user, not the speaker:
+      // the echo canceller already removed the playback before the spotter saw it.
+      const echo = meta !== undefined && meta.keyword !== true && isEcho(message.text, this.spoken, { from: meta.from, to: meta.to }, [
+        this.settings?.interjectKeyword ?? '',
+        ...(this.settings?.dismissPhrases ?? []),
+      ])
+      if (echo) {
+        debug(`asr echo-dropped mode=${meta?.mode} text=${message.text.slice(0, 60)}`)
+        process.stderr.write('echo dropped\n')
+      } else {
+        const clean = message.text.trim()
+      // 噪声经常被识别成一两个字，这种结果不该进对话。
+      if (clean.length < 2 && meta?.keyword !== true) {
+        emit({ type: 'speech', open: false })
+        this.pump()
+        return
+      }
+      const text = this.correctNames(message.text)
+        debug(`asr text mode=${meta?.mode} keyword=${meta?.keyword === true} text=${text.slice(0, 80)}`)
+        emit({
+          type: 'utterance',
+          text,
+          ...(meta ? { mode: meta.mode } : {}),
+          ...(meta?.keyword === true ? { keyword: true } : {}),
+        })
+      }
+    }
+    emit({ type: 'speech', open: false })
+    this.pump()
+  }
+
   private pump(): void {
-    if (!this.workerReady || this.decoding || this.jobs.length === 0 || !this.worker) return
+    if (this.decoding || this.jobs.length === 0) return
     const job = this.jobs.shift()
     if (!job) return
+    if (!job.local && this.useCloudAsr()) {
+      this.decoding = true
+      const cloudId = ++this.jobId
+      this.pending.set(cloudId, { mode: job.mode, from: job.from, to: job.to, keyword: job.keyword })
+      void this.transcribeCloud(job, cloudId)
+      return
+    }
+    if (!this.workerReady || !this.worker) return
     this.decoding = true
     const id = ++this.jobId
     this.pending.set(id, { mode: job.mode, from: job.from, to: job.to, keyword: job.keyword })
     const bytes = new ArrayBuffer(job.samples.byteLength)
     new Uint8Array(bytes).set(new Uint8Array(job.samples.buffer, job.samples.byteOffset, job.samples.byteLength))
     this.worker.postMessage({ id, samples: bytes }, [bytes])
+  }
+
+  /**
+   * 云端识别（百炼 qwen3-asr-flash）。
+   * 本机 SenseVoice 的 int8 权重会把「语音模型」听成「语因模型」、把句首英文听成「helloso」；
+   * 同一段音频送云端是准的。失败就把它塞回队列、就地退回本机，绝不让一句话丢掉。
+   */
+  private async transcribeCloud(job: Job, id: number): Promise<void> {
+    const key = this.settings?.qwenApiKey?.trim() ?? ''
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), CLOUD_ASR_TIMEOUT_MS)
+    try {
+      const audio = `data:audio/wav;base64,${this.wavBytes(job.samples).toString('base64')}`
+      const response = await fetch(CLOUD_ASR_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: CLOUD_ASR_MODEL,
+          input: { messages: [{ role: 'user', content: [{ audio }] }] },
+          parameters: { asr_options: { language: 'zh' } },
+        }),
+        signal: controller.signal,
+      })
+      if (!response.ok) throw new Error(`status ${response.status}`)
+      const body = await response.json() as {
+        output?: { choices?: { message?: { content?: { text?: string }[] } }[] }
+      }
+      const text = (body.output?.choices?.[0]?.message?.content ?? []).map((part) => part.text ?? '').join('').trim()
+      clearTimeout(timer)
+      debug(`asr cloud id=${id} chars=${text.length}`)
+      this.finishDecode({ id, text })
+    } catch (error) {
+      clearTimeout(timer)
+      debug(`asr cloud failed: ${(error as Error).message}; using the local model for this one`)
+      this.pending.delete(id)
+      this.decoding = false
+      this.jobs.unshift({ ...job, local: true })
+      this.pump()
+    }
+  }
+
+  private useCloudAsr(): boolean {
+    const key = this.settings?.qwenApiKey?.trim() ?? ''
+    // 没写这个字段（旧宿主）时按云端处理：默认要的就是准，显式写 local 才回本机。
+    return this.settings?.asrBackend !== 'local' && key !== '' && this.workerReady
   }
 
   private noteSpoken(line: SpokenLine): void {
@@ -1249,3 +1751,27 @@ function main(): void {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
+
+/** 声母里最容易互相听错的几个：中文里 l/n 不分，r/l 也常混。 */
+const CONFUSABLE_INITIAL = new Set(['l', 'n', 'r', ''])
+
+function splitInitial(syllable: string): [string, string] {
+  const match = /^(zh|ch|sh|[bpmfdtnlgkhjqxrzcsyw])?(.*)$/.exec(syllable)
+  return [match?.[1] ?? '', match?.[2] ?? syllable]
+}
+
+/** 韵母一致、声母只在 l/n/r 之间不同，就算「可能是同一个人名」。 */
+function nearPronunciation(text: string, target: readonly string[]): boolean {
+  const got = pinyin(text, { toneType: 'none', type: 'array' })
+  if (got.length !== target.length) return false
+  let fuzzy = 0
+  for (let i = 0; i < got.length; i += 1) {
+    if (got[i] === target[i]) continue
+    const [gotInitial, gotFinal] = splitInitial(got[i])
+    const [wantInitial, wantFinal] = splitInitial(target[i])
+    if (gotFinal !== wantFinal) return false
+    if (!CONFUSABLE_INITIAL.has(gotInitial) || !CONFUSABLE_INITIAL.has(wantInitial)) return false
+    fuzzy += 1
+  }
+  return fuzzy > 0
+}

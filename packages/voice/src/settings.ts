@@ -35,6 +35,16 @@ export interface VoiceSettings {
   /** Spoken after a wake. Empty means silence. */
   wakeReply: string
   commandEnabled: boolean
+  /** 播报期间用户一说话就掐掉喇叭（语音打断）。出厂 true。 */
+  bargeIn: boolean
+  /** 一段话判定结束所需的静音毫秒数。出厂 1000；调大更容忍停顿。 */
+  asrSilenceMs: number
+  /**
+   * 识别走哪条路：`cloud` 用百炼 qwen3-asr-flash（复用同一把 key），`local` 用本机 SenseVoice。
+   * 同一段实测音频：本机 int8 把「语音模型」听成「语因模型」，云端识别正确。
+   * 云端要联网、要上传音频，失败会自动退回本机。
+   */
+  asrBackend: 'local' | 'cloud'
   /** 执行和正文播报期间，整句带出这个词就算插话。空字符串表示执行和播报期间不听。 */
   interjectKeyword: string
   /** Whole-utterance dismiss phrases. Empty means dismiss is off. */
@@ -76,12 +86,15 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   voiceEnabled: false,
   wakeEnabled: true,
   wakeWords: ['你好大肥鱼'],
+  asrBackend: 'cloud',
   wakeThreshold: 0.25,
   wakeScore: 1,
   wakeChunk: 8,
   wakeCooldownMs: 1500,
   wakeReply: '我在呢',
   commandEnabled: true,
+  bargeIn: true,
+  asrSilenceMs: 1000,
   interjectKeyword: '大肥鱼',
   dismissPhrases: ['你退下吧', '退下吧', '退一下吧'],
   dismissReply: '好的，再见',
@@ -143,6 +156,9 @@ export function parseVoiceSettings(value: unknown, options: ParseVoiceOptions = 
     wakeCooldownMs: numberIn(item.wakeCooldownMs, 500, 5000, DEFAULT_VOICE_SETTINGS.wakeCooldownMs, 0),
     wakeReply: text(item.wakeReply, DEFAULT_VOICE_SETTINGS.wakeReply, REPLY_CHARS),
     commandEnabled: flag(item.commandEnabled, DEFAULT_VOICE_SETTINGS.commandEnabled),
+    bargeIn: flag(item.bargeIn, DEFAULT_VOICE_SETTINGS.bargeIn),
+    asrSilenceMs: numberIn(item.asrSilenceMs, 300, 3000, DEFAULT_VOICE_SETTINGS.asrSilenceMs, 0),
+    asrBackend: item.asrBackend === 'local' ? 'local' : 'cloud',
     interjectKeyword: text(item.interjectKeyword, DEFAULT_VOICE_SETTINGS.interjectKeyword, PHRASE_CHARS),
     dismissPhrases: phrases(item.dismissPhrases, DEFAULT_VOICE_SETTINGS.dismissPhrases),
     dismissReply: text(item.dismissReply, DEFAULT_VOICE_SETTINGS.dismissReply, REPLY_CHARS),

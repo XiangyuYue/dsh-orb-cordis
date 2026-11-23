@@ -85,7 +85,7 @@ try {
     if (extracted.status !== 0) throw new Error(`pack: extracting ${tarball} failed`)
     return join(fetchDir, 'package')
   }
-  const bundled = ['koffi', 'zod']
+  const bundled = ['koffi', 'ws', 'zod']
   for (const name of bundled) {
     const from = packageRoot(bundleRequire.resolve(name))
     await cp(from, join(pkgDir, 'node_modules', name), { recursive: true, dereference: true })

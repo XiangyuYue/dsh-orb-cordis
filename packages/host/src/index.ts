@@ -82,6 +82,9 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
     const detachQuestions = runtime.attachQuestions()
     const detachPermissions = watchOrbPermissions(ctx, store)
     const detachRoutes = registerOrbRoutes({ ctx, store, tcc, control: runtime })
+    void runtime.startMobile().catch((error: unknown) => {
+      console.error(`dsh-orb: mobile gateway failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
     // Theme and locale follow the official settings document; a missing
     // settings service leaves the ball on its system defaults.
     const detachAppearance = watchAppearance(ctx, (appearance) => { runtime.setAppearance(appearance) })
@@ -122,6 +125,7 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
       detachAppearance()
       detachUpdates()
       detachHistory()
+      runtime.stopMobile()
       runtime.halt()
     }
   })

@@ -8,7 +8,7 @@ import { createConnection, type Socket } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { MAX_AVATAR_RESPONSE_BYTES, readAvatarChoice, type AvatarChoice } from './avatar.ts'
 import { collectChromeWindowIds, type NativeHandleWindow } from './chrome-windows.ts'
-import { AGENT_STRIP_WIDTH, FloatingPlacement, initialWindowBounds } from './geometry.ts'
+import { AGENT_STRIP_WIDTH, FloatingPlacement, diagLog, initialWindowBounds } from './geometry.ts'
 import { contextMenuTemplate } from './menu.ts'
 import { attachOverlays, denyWindowPermissions } from './overlays.ts'
 import { type MenuCatalog, type MenuSelection } from './model-menu.ts'
@@ -132,6 +132,17 @@ ipcMain.handle('orb:expand', (event, expanded) => {
 })
 
 /**
+ * 展开前的预告：只算方向，不动窗口。渲染端先用它把球贴到「窗口将要生长的那条边」，
+ * 再改尺寸——否则中间那一帧球会画在新窗口的左上角（用户报的「闪到面板左上角」）。
+ */
+ipcMain.handle('orb:expand-preview', (event) => {
+  if (!fromBall(event) || !placement) {
+    return { expanded: false, horizontal: 'left', vertical: 'up', docked: undefined, strip: 0 }
+  }
+  return placement.previewExpand()
+})
+
+/**
  * The page's own geometry sync. Chips are rendered from the page's list while the reserved
  * strip width lives here, so a state message missed across a page load would leave the
  * panel over them. Re-applying the reservation from this side heals that in one round trip.
@@ -176,6 +187,33 @@ function cursorPoint(): { x: number; y: number } {
 ipcMain.handle('orb:unsnap', async (event) => {
   if (!fromBall(event) || !placement) return { docked: undefined }
   return placement.unsnap()
+})
+
+/**
+ * 光标是否还在球窗口里。改窗口尺寸时 DOM 的 pointerleave 偶尔会误报，
+ * 用它兜底：OS 光标位置才是权威，否则收起/展开会来回抖。
+ */
+ipcMain.handle('orb:cursor-inside', (event) => {
+  if (!fromBall(event) || !win || win.isDestroyed()) return false
+  const point = screen.getCursorScreenPoint()
+  const bounds = win.getBounds()
+  const inside = point.x >= bounds.x && point.x < bounds.x + bounds.width
+    && point.y >= bounds.y && point.y < bounds.y + bounds.height
+  const display = screen.getDisplayNearestPoint(point)
+  // 项目自带的 electron.d.ts 没声明这两个（运行时存在），诊断用，窄化断言即可。
+  const content = (win as unknown as { getContentBounds(): { x: number; y: number; width: number; height: number } }).getContentBounds()
+  const position = (win as unknown as { getPosition(): [number, number] }).getPosition()
+  diagLog(`cursor-inside=${inside} cursor=${point.x},${point.y} window=${bounds.x},${bounds.y} ${bounds.width}x${bounds.height}`
+    + ` content=${content.x},${content.y} ${content.width}x${content.height} pos=${position[0]},${position[1]}`
+    + ` scale=${display.scaleFactor} display=${display.bounds.x},${display.bounds.y} ${display.bounds.width}x${display.bounds.height}`
+    + ` work=${display.workArea.x},${display.workArea.y} ${display.workArea.width}x${display.workArea.height} visible=${win.isVisible()}`)
+  return inside
+})
+
+/** 渲染端取证：原样写进几何日志。 */
+ipcMain.on('orb:diag', (event, text) => {
+  if (!fromBall(event) || typeof text !== 'string') return
+  diagLog(text.slice(0, 300))
 })
 
 ipcMain.on('orb:prompt', (event, text) => {

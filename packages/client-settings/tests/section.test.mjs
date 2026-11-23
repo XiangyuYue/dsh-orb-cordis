@@ -899,100 +899,6 @@ describe('settings section', () => {
     assert.equal(find(view, (node) => node.children?.includes('当前 Harness 或系统回收站不支持清理会话。')).length, 1)
   })
 
-  it('offers the new version and installs it without leaving the page', async () => {
-    const page = loadSection()
-    let view = page.render()
-    await page.flush()
-    view = page.render()
-    const text = (node) => (node.children ?? []).filter((child) => typeof child === 'string').join('')
-    const texts = () => find(view, (node) => typeof node.type === 'string').map(text).join(' ')
-    assert.match(texts(), /当前版本 0\.1\.0。/)
-    assert.ok(find(view, (node) => node.props?.['aria-label'] === '自动检查更新')[0], 'the automatic check is switchable')
-    assert.equal(find(view, (node) => node.type === 'button' && text(node) === '更新').length, 0, 'no update is offered before one is known')
-
-    // The check finds a newer version: the card turns into a banner plus a button.
-    const check = find(view, (node) => node.type === 'button' && text(node) === '检查更新')[0]
-    assert.ok(check, 'a manual check is always available')
-    check.props.onClick()
-    await settle()
-    view = page.render()
-    assert.equal(page.calls.at(-1).path, '/.dsh-orb/update/check')
-    assert.match(texts(), /新版本 0\.2\.0 可用。/)
-    const install = find(view, (node) => node.type === 'button' && text(node) === '更新')[0]
-    assert.ok(install)
-
-    // Installing POSTs and then polls until the host reports the new state.
-    install.props.onClick()
-    await settle()
-    const installCall = page.calls.at(-1)
-    assert.equal(installCall.path, '/.dsh-orb/update/install')
-    assert.deepEqual(JSON.parse(installCall.options.body), {})
-    view = page.render()
-    assert.match(texts(), /正在更新到 0\.2\.0…/)
-    const before = page.calls.length
-    // The settings poll runs alongside the bookmark jump bridge's poll, so the
-    // interval count is only "at least the install poll".
-    assert.ok(await page.tick() >= 1, 'the page polls while the install runs')
-    assert.equal(page.calls.slice(before).some((call) => call.path === '/.dsh-orb/update'), true)
-
-    // A blocked install offers the approval retry with the pending package names.
-    page.setUpdate({ updating: false, available: true, error: 'build-blocked', pendingBuilds: ['koffi'] })
-    page.reset()
-    view = page.render()
-    await page.flush()
-    view = page.render()
-    assert.match(texts(), /更新失败：新版本依赖的安装脚本未获授权/)
-    const allow = find(view, (node) => node.type === 'button' && text(node) === '允许安装脚本并重试')[0]
-    assert.ok(allow)
-    allow.props.onClick()
-    await settle()
-    assert.deepEqual(JSON.parse(page.calls.at(-1).options.body), { approvedBuilds: ['koffi'] })
-
-    // A manager that still reports already-installed has no removal step. Say so in words.
-    page.setUpdate({ updating: false, available: true, error: 'already-installed', pendingBuilds: [] })
-    page.reset()
-    view = page.render()
-    await page.flush()
-    view = page.render()
-    assert.match(texts(), /更新失败：当前 Harness 不允许覆盖已安装的插件，请在插件页移除后再安装新版本。/)
-
-    // Once installed, the card asks for the restart instead of offering the same version again.
-    page.setUpdate({ updating: false, available: false, error: null, restartRequired: true, installedVersion: '0.2.0', latestVersion: '0.2.0' })
-    page.reset()
-    view = page.render()
-    await page.flush()
-    view = page.render()
-    assert.match(texts(), /已更新到 0\.2\.0，重启 DeepSeek Harness 后生效。/)
-    assert.equal(find(view, (node) => node.type === 'button' && text(node) === '更新').length, 0)
-
-    // The host reopened while the after-exit script runs: the card shows the install in
-    // progress instead of the quit-and-reopen notice.
-    page.setUpdate({ updating: false, available: false, error: null, restartRequired: false, deferred: false, installing: true })
-    page.reset()
-    view = page.render()
-    await page.flush()
-    view = page.render()
-    assert.match(texts(), /更新正在安装中，安装完成前请不要退出 DeepSeek Harness。/)
-    assert.equal(find(view, (node) => node.type === 'button' && text(node) === '更新').length, 0)
-
-    const toggle = find(view, (node) => node.props?.['aria-label'] === '自动检查更新')[0]
-    toggle.props.onClick()
-    await settle()
-    assert.deepEqual(JSON.parse(page.calls.at(-1).options.body), { enabled: false })
-    assert.equal(page.calls.at(-1).path, '/.dsh-orb/update/auto')
-  })
-
-  it('leaves the update card out where the host has no version to report', async () => {
-    const page = loadSection()
-    page.setUpdate(null)
-    let view = page.render()
-    await page.flush()
-    view = page.render()
-    const texts = find(view, (node) => typeof node.type === 'string').map((node) => (node.children ?? []).filter((child) => typeof child === 'string').join('')).join(' ')
-    assert.equal(texts.includes('插件更新'), false)
-    assert.equal(texts.includes('检查更新'), false)
-  })
-
   it('lets the save win when a slower settings reload answers after it', async () => {
     const held = Promise.withResolvers()
     let armed = false
@@ -1100,7 +1006,7 @@ describe('settings section', () => {
 
     // A second save outranks the held one; its own answer lands immediately.
     view = page.render()
-    find(view, (node) => node.props?.['aria-label'] === '自动检查更新')[0].props.onClick()
+    find(view, (node) => node.props?.['aria-label'] === '启用悬浮球')[0].props.onClick()
     await settle()
 
     held.resolve()
