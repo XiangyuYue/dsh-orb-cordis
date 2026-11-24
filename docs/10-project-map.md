@@ -41,6 +41,14 @@
 
 ### 已完成
 
+- **手机端界面重做 + 发图发文件（2026-11-25，宿主 `0.2.0-dsh.115` / 应用 1.0.3，协议 1 → 2）**：
+  - 界面按 Kimi 那套重排：白底、黑色主按钮、灰底圆角输入卡，卡里左边圆形「+」右边圆形「↑」；助手消息不套气泡、只有 26px 渐变头像；空状态是「你好，我是阿岚」加两个建议胶囊；附件以缩略图横排在输入框上方。图标换成渲染出来的「发光小球 + 一道轨道」，不是单字（`apps/alan-mobile/tools/make-icon.py`）。
+  - 发图：`PhotoViewPicker` 相册最多 9 张、`cameraPicker` 拍照（`saveUri` 指沙箱，不进系统相册）。图片统一 ImageKit 解码 → 长边 1600 → JPEG q88，顺带把 HEIC 转掉。
+  - 发文件：`DocumentViewPicker` 不限后缀，zip/docx/xlsx/pptx/pdf 都行，一次 5 个。
+  - 宿主新增 `POST /upload`（同令牌、单件 24 MiB、待发 9 件 / 96 MiB / 15 分钟过期）；`orb.ts::attachmentParts` 把图片转 base64 交给 `sessionController.prompt` 走附件闸门，其它文件先 `ctx.attachments.saveFile()` 再以 `{type:'file'}` 入队。附件 id **只有被宿主接受那一轮之后才作废**，失败可原样重试。
+  - 连接失败不再是干巴巴一句：新增 `mobile/Diagnose.ets` 用 `/health` 探一次，区分 DNS / 连不上 / 超时 / 证书 / 401 / 404 / 协议不一致，表头下面直接给人话。
+  - 验证：`tsc` 干净、`assembleHap` 通过、`mobile.test.ts` 5 用例全过（含上传/415/消费 id/重复 id）、真机看过聊天页与附件菜单与相册选择器（9 张上限）、协议不一致时明确报错。**尚未真机走完发图/发文件到模型**，等 DSH 重启后补（见 `docs/12-mobile.md` §9）。
+
 - **显示框自动跟随最新内容（2026-11-24，`0.2.0-dsh.114`，移植上游 `60c499a`）**：把原来"每帧算 `nearBottom < 120` 再贴底"的粗糙逻辑换成 `followBottom` 状态机——程序化滚动有时间窗不误判、`ResizeObserver` 观察 transcript 和每个块处理帧后布局（代码高亮/KaTeX/图片/输入框变高）、发送与新用户消息强制贴底、切会话回底、上滚时出现「回到底部」胶囊。用 `git apply -3` 三方合并，4 处冲突逐个收（不引入划词/圈选的 `lassoId`）。helper 测试 124/124、`tsc` 干净，详见 `docs/04-addenda.md` §37。
 - **TTS 模型钉到 Hub commit（2026-11-24，`0.2.0-dsh.113`，借鉴上游 0.3.x）**：下载 URL 从 `resolve/main` 改成 `resolve/<commit>`，三个修订号写在 `packages/voice/src/manifest.ts`（`TTS_ZH_REVISION` / `TTS_EN_REVISION` / `TTS_VOCODER_REVISION`），`voice-download.ts` 新增 `hubResolveUrl()` 并把 `revision` 串到 `downloadHubFile()`。动机：`main` 是可变引用，上游重传同名文件会让摘要校验失败。落地前逐个 `curl -I -L` 验证三个文件都是 200 且字节数与下载器一致；计划书与实施记录见 `docs/13-tts-revision-pin-plan.md`，上游其它能力的取舍见 `docs/11-upstream-triage.md` §四。
 - **手机端语音播报 + 后台通知（2026-11-24，宿主 0.2.0-dsh.112 / 应用 1.0.1）**：宿主新增 `mobile-audio.ts`（`MobileAudioOutbox`，宿主单调序号、PCM16 单声道 WAV，最近 24 段 / 12 MiB），`voice.ts` 的 `mirrorAudio()` 把**正在播放的同一份 PCM** 镜像给手机（通义只在 `onDone` 后镜像，停止/出错的句子不发），`mobile.ts` 增加 `voice-audio` / `voice-audio-stop` 事件与 `GET /audio/<seq>.wav`（Bearer 或 query token，401/404 分明）。手机端 `VoicePlayer.ets` 下载到沙箱后 `AVPlayer.fdSrc` 顺序播放，`ReplyNotifier.ets` 在后台发本地通知（ID 1001、只显示「她回复了」），`module.json5` 加 `dataTransfer`/`audioPlayback` 后台模式与 `KEEP_BACKGROUND_RUNNING`。真机验证：能出声、后台收到通知、回应用后通知清除；**没有 Push Kit，杀进程后收不到**。细节和三个坑（`ForEach` 键导致流式截断、键盘 `OFFSET` 顶飞、`personaName` 与人设正文不一致）见 `docs/12-mobile.md`。

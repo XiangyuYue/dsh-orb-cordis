@@ -4,22 +4,32 @@
  * and its credentials are never exposed on the LAN socket.
  */
 
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
 import { tokensMatch } from './routes.ts'
 import type { MobileAudioClip, MobileAudioOutbox } from './mobile-audio.ts'
 
 export const MOBILE_SETTINGS_FILE = 'orb-mobile.json'
-export const MOBILE_PROTOCOL_VERSION = 1
+export const MOBILE_PROTOCOL_VERSION = 2
 export const MOBILE_DEFAULT_PORT = 17381
 const MOBILE_MAX_MESSAGE_BYTES = 16 * 1024
 const MOBILE_MAX_PROMPT_CHARS = 8000
 const MOBILE_MAX_CLIENTS = 4
 const MOBILE_HEARTBEAT_MS = 30_000
+/** One photo or one document; larger uploads are refused before a byte is buffered. */
+export const MOBILE_MAX_UPLOAD_BYTES = 24 * 1024 * 1024
+/** How many uploads one turn may carry. */
+const MOBILE_MAX_ATTACHMENTS = 9
+/** All uploads waiting for their prompt together; a phone that never sends cannot exhaust memory. */
+const MOBILE_MAX_PENDING_BYTES = 96 * 1024 * 1024
+/** An upload whose prompt never arrives is dropped, so a forgotten photo does not leak memory. */
+const MOBILE_UPLOAD_TTL_MS = 15 * 60_000
+/** Image formats the attachment store accepts; anything else would be refused later with a worse error. */
+const MOBILE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
 
 export interface MobileSettings {
   readonly enabled: boolean
@@ -44,10 +54,34 @@ export interface MobileSnapshot {
   readonly audio?: readonly MobileAudioClip[]
 }
 
+/** One uploaded photo or document, still waiting for the prompt that names it. */
+export interface MobileAttachment {
+  readonly id: string
+  readonly name: string
+  /** `image` rides the model's image channel, `file` is stored verbatim and referenced. */
+  readonly kind: 'image' | 'file'
+  readonly mediaType: string
+  readonly data: Buffer
+}
+
+/** What the phone is told after an upload; the bytes stay on the host. */
+export interface MobileUploadReceipt {
+  readonly id: string
+  readonly name: string
+  readonly bytes: number
+  readonly kind: 'image' | 'file'
+  readonly mediaType: string
+}
+
+interface PendingUpload extends MobileUploadReceipt {
+  readonly data: Buffer
+  readonly at: number
+}
+
 interface MobileCallbacks {
   readonly name: () => string
   readonly snapshot: () => MobileSnapshot
-  readonly prompt: (text: string) => Promise<void>
+  readonly prompt: (text: string, attachments: readonly MobileAttachment[]) => Promise<void>
   readonly stop: () => Promise<void>
 }
 
@@ -98,6 +132,7 @@ export class MobileGateway {
   private server: Server | undefined
   private sockets: WebSocketServer | undefined
   private readonly clients = new Set<LiveSocket>()
+  private readonly uploads = new Map<string, PendingUpload>()
   private heartbeat: ReturnType<typeof setInterval> | undefined
   private settings: MobileSettings | undefined
 
@@ -160,6 +195,7 @@ export class MobileGateway {
     this.heartbeat = undefined
     for (const client of this.clients) client.terminate()
     this.clients.clear()
+    this.uploads.clear()
     const sockets = this.sockets
     const server = this.server
     this.sockets = undefined
@@ -175,11 +211,7 @@ export class MobileGateway {
     const path = url.pathname
     const audioMatch = /^\/audio\/(\d+)\.wav$/.exec(path)
     if (req.method === 'GET' && audioMatch) {
-      const authorization = req.headers.authorization ?? ''
-      const given = authorization.startsWith('Bearer ')
-        ? authorization.slice('Bearer '.length)
-        : url.searchParams.get('token') ?? ''
-      if (!tokensMatch(given, this.settings?.token ?? '')) {
+      if (!this.authorized(req, url)) {
         res.writeHead(401).end()
         return
       }
@@ -197,6 +229,15 @@ export class MobileGateway {
       res.end(item.data)
       return
     }
+    // Raw bytes in, id out: the phone never sees the attachment store, only this receipt.
+    if (req.method === 'POST' && path === '/upload') {
+      if (!this.authorized(req, url)) {
+        res.writeHead(401).end()
+        return
+      }
+      this.receiveUpload(req, res, url)
+      return
+    }
     if (req.method === 'GET' && path === '/health') {
       const body = JSON.stringify({ ok: true, protocol: MOBILE_PROTOCOL_VERSION })
       res.writeHead(200, {
@@ -208,6 +249,115 @@ export class MobileGateway {
       return
     }
     res.writeHead(404).end()
+  }
+
+  /** Bearer header or `?token=`, the same pair the audio route has always accepted. */
+  private authorized(req: IncomingMessage, url: URL): boolean {
+    const authorization = req.headers.authorization ?? ''
+    const given = authorization.startsWith('Bearer ')
+      ? authorization.slice('Bearer '.length)
+      : url.searchParams.get('token') ?? ''
+    return tokensMatch(given, this.settings?.token ?? '')
+  }
+
+  /** Buffer one upload, then answer with the id its prompt must name. */
+  private receiveUpload(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    this.pruneUploads()
+    const declared = (req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+    const name = uploadName(url.searchParams.get('name') ?? '', declared)
+    const mediaType = declared !== '' && declared !== 'application/octet-stream' ? declared : mediaTypeOf(name)
+    if (mediaType.startsWith('image/') && !isAllowedImage(mediaType)) {
+      this.reply(res, 415, { error: `这个图片格式不支持（${mediaType}），换 JPEG 或 PNG 再发。` })
+      return
+    }
+    const declaredLength = Number(req.headers['content-length'] ?? '0')
+    if (Number.isFinite(declaredLength) && declaredLength > MOBILE_MAX_UPLOAD_BYTES) {
+      this.reply(res, 413, { error: `单个文件最多 ${bytesLabel(MOBILE_MAX_UPLOAD_BYTES)}。` })
+      req.resume()
+      return
+    }
+    const chunks: Buffer[] = []
+    let bytes = 0
+    let refused = false
+    req.on('data', (chunk: Buffer) => {
+      if (refused) return
+      bytes += chunk.length
+      if (bytes > MOBILE_MAX_UPLOAD_BYTES) {
+        refused = true
+        this.reply(res, 413, { error: `单个文件最多 ${bytesLabel(MOBILE_MAX_UPLOAD_BYTES)}。` })
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (refused) return
+      if (bytes === 0) {
+        this.reply(res, 400, { error: '这个文件是空的。' })
+        return
+      }
+      const pending = this.uploads.size
+      if (pending >= MOBILE_MAX_ATTACHMENTS) {
+        this.reply(res, 429, { error: `一次最多带 ${MOBILE_MAX_ATTACHMENTS} 个文件。` })
+        return
+      }
+      const held = [...this.uploads.values()].reduce((sum, item) => sum + item.bytes, 0)
+      if (held + bytes > MOBILE_MAX_PENDING_BYTES) {
+        this.reply(res, 429, { error: '待发送的附件太多，先把这一批发出去。' })
+        return
+      }
+      const data = Buffer.concat(chunks)
+      const receipt: PendingUpload = {
+        id: randomUUID(),
+        name,
+        bytes: data.length,
+        kind: mediaType.startsWith('image/') ? 'image' : 'file',
+        mediaType,
+        data,
+        at: Date.now(),
+      }
+      this.uploads.set(receipt.id, receipt)
+      this.reply(res, 200, {
+        id: receipt.id, name: receipt.name, bytes: receipt.bytes,
+        kind: receipt.kind, mediaType: receipt.mediaType,
+      })
+    })
+    req.on('error', () => { if (!refused) this.reply(res, 400, { error: '上传中断，请重发。' }) })
+  }
+
+  private reply(res: ServerResponse, status: number, body: unknown): void {
+    if (res.headersSent) return
+    const text = JSON.stringify(body)
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(text),
+      'cache-control': 'no-store',
+    })
+    res.end(text)
+  }
+
+  /** Expire uploads whose prompt never came, so a forgotten photo cannot hold memory forever. */
+  private pruneUploads(): void {
+    const cutoff = Date.now() - MOBILE_UPLOAD_TTL_MS
+    for (const [id, item] of this.uploads) if (item.at < cutoff) this.uploads.delete(id)
+  }
+
+  /** Resolve the ids one prompt names; an unknown or expired id refuses the whole message. */
+  private takeUploads(ids: readonly string[]): MobileAttachment[] | undefined {
+    this.pruneUploads()
+    if (ids.length > MOBILE_MAX_ATTACHMENTS) return undefined
+    const picked: MobileAttachment[] = []
+    for (const id of ids) {
+      const item = this.uploads.get(id)
+      if (!item) return undefined
+      picked.push({ id: item.id, name: item.name, kind: item.kind, mediaType: item.mediaType, data: item.data })
+    }
+    return picked
+  }
+
+  /** Only a prompt that the host accepted may retire its uploads; a rejected one stays retryable. */
+  private commitUploads(attachments: readonly MobileAttachment[]): void {
+    for (const item of attachments) this.uploads.delete(item.id)
   }
 
   private upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -273,11 +423,26 @@ export class MobileGateway {
       return
     }
     const text = message.text.trim()
-    if (text === '' || text.length > MOBILE_MAX_PROMPT_CHARS) {
+    const ids = Array.isArray(message.attachments)
+      ? message.attachments.filter((id): id is string => typeof id === 'string' && id !== '').slice(0, MOBILE_MAX_ATTACHMENTS)
+      : []
+    const attachments = ids.length === 0 ? [] : this.takeUploads(ids)
+    if (attachments === undefined) {
+      this.send(socket, JSON.stringify({ type: 'error', message: '附件已经过期，请重新选一次。' }))
+      return
+    }
+    if ((text === '' && attachments.length === 0) || text.length > MOBILE_MAX_PROMPT_CHARS) {
       this.send(socket, JSON.stringify({ type: 'error', message: `一句话最多 ${MOBILE_MAX_PROMPT_CHARS} 字。` }))
       return
     }
-    await this.callbacks.prompt(text)
+    try {
+      await this.callbacks.prompt(text, attachments)
+    } catch (error) {
+      // The uploads stay pending: the phone can retry the same pick without re-picking a file.
+      this.send(socket, JSON.stringify({ type: 'error', message: promptFailure(error) }))
+      return
+    }
+    this.commitUploads(attachments)
     this.send(socket, JSON.stringify({
       type: 'accepted',
       ...(typeof message.clientId === 'string' ? { clientId: message.clientId.slice(0, 100) } : {}),
@@ -341,4 +506,52 @@ function publicEvent(message: unknown): Record<string, unknown> | undefined {
   if (record.type === 'status' && typeof record.text === 'string') return { type: 'status', text: record.text.slice(0, 500) }
   if (record.type === 'reset') return { type: 'reset' }
   return undefined
+}
+
+/** An upload's display name: the phone's filename without any directory part it may have sent. */
+function uploadName(raw: string, mediaType: string): string {
+  const leaf = basename(raw.replace(/\\/g, '/')).replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  if (leaf !== '' && leaf !== '.' && leaf !== '..') return leaf.slice(0, 120)
+  return mediaType.startsWith('image/') ? `photo.${extensionOf(mediaType)}` : 'file'
+}
+
+/** Extension-based guess, used only when the phone did not declare a usable content type. */
+function mediaTypeOf(name: string): string {
+  const extension = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
+  const known: Record<string, string> = {
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif',
+    pdf: 'application/pdf', zip: 'application/zip', txt: 'text/plain', md: 'text/markdown',
+    csv: 'text/csv', json: 'application/json',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  }
+  return known[extension] ?? 'application/octet-stream'
+}
+
+function extensionOf(mediaType: string): string {
+  return mediaType === 'image/png' ? 'png' : mediaType === 'image/webp' ? 'webp' : mediaType === 'image/gif' ? 'gif' : 'jpg'
+}
+
+function isAllowedImage(mediaType: string): boolean {
+  return (MOBILE_IMAGE_TYPES as readonly string[]).includes(mediaType)
+}
+
+/** Human label for a size limit; MiB keeps 24 MB from reading as 25 000 000 bytes. */
+function bytesLabel(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MB`
+}
+
+/**
+ * The three prompt failures a phone user can actually act on, spelled out. Everything else
+ * keeps its own message, truncated so one bad turn cannot flood the banner.
+ */
+function promptFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (/does not support image/i.test(message)) return '当前模型看不了图片，先在电脑上换一个支持看图的模型。'
+  if (/attachment-invalid/i.test(message)) return `附件没被接受：${message.slice(0, 200)}`
+  return `发送失败：${message.slice(0, 200)}`
 }

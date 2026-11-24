@@ -22,6 +22,21 @@ HarmonyOS 手机                         Windows
 - 每条更新携带消息块当前的**完整文本**，不是需要客户端拼接的 token。新连接及手动 `sync` 都收到完整快照。
 - 手机只持久化电脑地址与令牌，不持久化聊天正文。历史由电脑下发。
 
+手机端源码（`entry/src/main/ets`）：
+
+| 文件 | 职责 |
+| --- | --- |
+| `pages/Index.ets` | 全部界面：设置页、聊天页、输入卡、附件托盘、附件菜单 |
+| `mobile/OrbClient.ets` | 重连 WebSocket，协议版本常量 |
+| `mobile/VoicePlayer.ets` | 鉴权下载 WAV → 沙箱 → `AVPlayer` 顺序播放 |
+| `mobile/ConnectionStore.ets` | 常用地址 / 备用地址 / 令牌 |
+| `mobile/Diagnose.ets` | 连不上时用 `/health` 探一次，把原因翻成人话 |
+| `mobile/Uploader.ets` | 原始字节 `POST /upload`，拿回附件 id |
+| `mobile/Media.ets` | 相册 / 相机 / 文件选择，读字节，图片统一压成 JPEG |
+| `mobile/ReplyNotifier.ets` | 后台回复的本地通知 |
+
+图标不是手摆的位图：`tools/make-icon.py` 用 numpy 距离场渲染（靛蓝→紫渐变 + 白色球体 + 一道绕球轨道），2 倍超采样后缩到 512×512，两个 `app_icon.png` 都由它生成。
+
 ## 2. 启用电脑网关
 
 profile 文件：`D:\dsh-home\profiles\desktop\orb-mobile.json`。
@@ -92,7 +107,7 @@ $env:PATH = 'D:\DevEco Studio\jbr\bin;' + $env:PATH
 
 **双地址自动切换（1.0.2 起）**：应用按「常用 → 备用」的顺序尝试，第一行连不上（DNS、TLS、连接超时）时约 1.2 秒后自动换第二行，表头显示当前实际生效的主机名；已经连上后掉线仍只重试同一个地址，不会静默跳走。这一条是给"家里走局域网、出门走公网"准备的——不用每次手动改地址。
 
-## 5. 协议（version 1）
+## 5. 协议（version 2）
 
 WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支持 `?token=` 供其他客户端调试。
 
@@ -100,16 +115,18 @@ WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支
 
 | 消息 | 用途 |
 | --- | --- |
-| `{type:"prompt", text, clientId?}` | 发送一句话；空文本和超过 8000 字会被拒绝 |
+| `{type:"prompt", text, clientId?, attachments?}` | 发送一句话；`attachments` 是先经 `/upload` 拿到的 id 数组。空文本 + 无附件、超过 8000 字、id 超过 9 个都会被拒绝 |
 | `{type:"stop"}` | 停止当前回合 |
 | `{type:"sync"}` | 重新请求完整快照 |
 | `{type:"ping"}` | 应用层探活，返回 `pong` |
 
 电脑 → 客户端：`hello`（名字、会话、回合状态、完整消息数组）、`block`、`block-drop`、`turn`、`session`、`reset`、`status`、`accepted`、`error`、`pong`，以及语音用的 `voice-audio`、`voice-audio-stop`。
 
-音频字节不走 WebSocket：`voice-audio` 只带 `{seq,id,url,mime,sampleRate,durationMs,bytes,createdAt}`，手机凭同一枚 Bearer 令牌去 `GET /audio/<seq>.wav` 取 WAV。没有令牌返回 401，序号不存在返回 404；`?token=` 同样可用。
+音频字节和附件字节都不走 WebSocket：`voice-audio` 只带 `{seq,id,url,mime,sampleRate,durationMs,bytes,createdAt}`，手机凭同一枚 Bearer 令牌去 `GET /audio/<seq>.wav` 取 WAV；附件先 `POST /upload` 拿 id，prompt 里只出现 id。
 
 限制：最多 4 台设备、单条客户端帧 16 KiB、慢消费者缓冲超过 1 MiB 会断开、30 秒心跳。重连只重新拉快照，不自动重发提示词，避免一句话执行两遍。
+
+**协议版本是硬门槛**：`hello.protocol` 与 `OrbClient.protocol` 不一致时手机直接停下并提示「手机和电脑的版本对不上（电脑 N / 手机 M）」，不做降级兼容——1 → 2 的差别是整条附件通道，猜着兼容只会让人以为发出去了。
 
 ## 6. 语音播报与后台通知
 
@@ -122,21 +139,52 @@ WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支
 
 **没有实现 AGC Push Kit**，所以不能声称杀进程后仍能可靠推送；真要长期后台收消息得接 Push Kit 或常驻服务，属于下一阶段。
 
-## 7. 第一版边界
+## 7. 图片与文件（1.0.3 起）
+
+**上传通道**：`POST /upload?name=<文件名>`，同一个 Bearer 令牌，body 就是原始字节（不 base64、不 multipart）。
+
+| 项 | 值 |
+| --- | --- |
+| 单件上限 | 24 MiB（超了 413；`content-length` 已经超限时连字节都不收） |
+| 一轮最多 | 9 件 |
+| 待发总量 | 96 MiB，超过 429 |
+| 过期 | 15 分钟内没有被 prompt 引用就丢弃 |
+| 图片类型 | png / jpeg / webp / gif；HEIC 之类直接 415 |
+| 返回 | `{id, name, bytes, kind, mediaType}` |
+
+**宿主怎么把它变成消息**（`orb.ts::attachmentParts`）：
+
+- 图片 → `{type:'image', mediaType, data:<base64>, name}`，交给 `sessionController.prompt` 的附件闸门解码、校验、降采样后落进 `D:\dsh-home\attachments\v1\objects`。
+- 其它文件 → 先 `ctx.attachments.saveFile({ data, name })` 拿 `FileAttachmentRef`，再作为 `{type:'file', attachment}` 入队。文件**逐字节原样存**、不做归一化，`attachmentId` 就是内容的 sha256。
+- 文本块永远在第一位，记忆前缀照旧拼在这条文本上。
+- 气泡文本里带 `[图片] 文件名` / `[文件] 文件名`，重连回放也看得见发过什么。
+
+**手机上做了什么**：
+
+- 相册：`PhotoViewPicker` 最多 9 张；返回的 uri 只在本次会话内可读，所以发送时才去读字节。
+- 拍照：`cameraPicker` 把 `saveUri` 指到应用 cache，照片落进沙箱、**不进系统相册**，也不需要相机权限。
+- 文件：`DocumentViewPicker` 不设后缀白名单（zip / docx / xlsx / pptx / pdf / md / csv 都行），一次最多 5 个。
+- 图片在发送前统一过一遍 ImageKit：解码 → 长边压到 1600 → 重编 JPEG q88。HEIC 也在这一步转掉，宿主只看得到 JPEG。
+
+**失败时说什么**：`/upload` 的拒绝原样带回（超限、空文件、格式不支持）；prompt 被拒时映射成三句话之一——「当前模型看不了图片，先在电脑上换一个支持看图的模型」/「附件没被接受：…」/「发送失败：…」。**附件 id 只有在宿主接受这一轮之后才作废**，所以重试同一批不必重新选图。
+
+已知边界：图片要模型本身支持看图（`inputModalities` 里得有 `image`），纯文本模型会被拒；文件目前只是「存进去并引用」，没有做解析或摘要。
+
+## 8. 边界
 
 - DSH 必须运行；电脑关机或睡眠后，手机不能继续聊。
 - 只保证当前前台使用。退后台后靠短时 `DATA_TRANSFER` 任务续命，系统可能随时挂起连接；回到前台自动重连并拉快照。后台回复只发本地通知，**没有 Push Kit**，杀进程后收不到。
-- 文字 + 语音播报 + 后台回复通知。没有图片、附件、工具卡片、提问卡片和会话管理页面。
+- 文字 + 图片 + 文件 + 语音播报 + 后台回复通知。仍然没有工具卡片、提问卡片和会话管理页面。
 - 手机和桌面共用当前会话。这是有意设计，不是多账号/多会话服务。
 - 当前只验证家庭局域网。出门使用需要第二阶段：电脑仅监听本机，SSH 反向隧道到用户服务器，手机经可信 HTTPS/WSS 域名连接。
 
-## 7. 验证
+## 9. 验证
 
 ```powershell
 # 宿主类型检查
 npx tsc --noEmit -p packages/host/tsconfig.json
 
-# 真实 WebSocket 客户端：错误令牌、快照、流式块、发送、停止、长度限制
+# 真实 WebSocket 客户端：错误令牌、快照、流式块、发送、停止、长度限制、上传与附件消费
 node --experimental-transform-types --disable-warning=ExperimentalWarning `
   --test --test-isolation=none packages/host/tests/mobile.test.ts
 ```
@@ -148,8 +196,18 @@ API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHa
 2026-11-25 公网链路复验（应用 1.0.2 / 宿主 0.2.0-dsh.114）：手机把常用地址改成 `https://alan.evanyuepersonalagent.site` 后连上，宿主侧看到的连接来自 `127.0.0.1`（SSH 隧道那头），确认流量走的是公网 + Caddy + 隧道；发一句话后 `mobile-audio` 写出 203 KB 的 WAV，标题栏出现「播报中」，音频确实穿过公网下载并播放。故障切换用「不存在的 `192.168.1.99:17381`」当常用地址、公网域名当备用地址验证：主地址先失败，1.5–3 秒内自动切到备用并连上，表头显示 `已连接 · alan.evanyuepersonalagent.site`；切换后 `VoicePlayer` 被重新 `configure`，再发一句仍能播报（`2.wav` 203,564 B，轮询到「播报中」）。
 宿主升到 `0.2.0-dsh.112` 后复验：网关 `hello.name` 返回「阿岚」，手机标题变成「阿岚 · 已连接」；再发两句，`mobile-audio` 写出 `1.wav`（153 KB）和 `2.wav`（134 KB），轮询到「播报中」；后台触发一轮的通知标题也是「阿岚回复了」，回应用后清除。语音和通知都在宿主重启后的新出箱上重新走通了。
 
-## 8. 三个踩过的坑
+2026-11-25 界面重做与附件（应用 1.0.3 / 宿主 0.2.0-dsh.115）：
+
+- 已完成并验证：`assembleHap` 通过（只剩 `packing` 之类的弃用与异常处理警告）；Mate 60 装 1.0.3 后逐屏看过聊天页、附件菜单、相册选择器（底部「已选 0/9」正好等于 `maxSelectNumber`）；协议门槛生效——宿主还是 1 时界面直接显示「手机和电脑的版本对不上（电脑 1 / 手机 2）」并停止连接；`packages/host/tests/mobile.test.ts` 5 个用例全过，其中新增的用例覆盖 401、文件按字节存进待发区、HEIC 415、prompt 接受后才作废 id、重复 id 报错。
+- **尚未真机验证**：宿主升级后手机重启应用 → 选一张图发送 → 宿主 `saveImage` → 模型看到图；以及选一个 xlsx 发送后 `attachments\v1\objects` 里出现对应 sha256 对象。这两条要等 DSH 重启后补，不能用「编译通过」代替。
+
+## 10. 踩过的坑
 
 - **流式回复只显示第一帧（截断）**：`ForEach` 用 `item.key` 作键，键不变时 ArkUI 复用旧组件、不再执行 item builder，所以后到的完整文本永远上不了屏。修法是把文本长度和 running 拼进键：`${item.key}:${item.text.length}:${item.running ? 1 : 0}`。要更省可以改 `@Observed` + `@ObjectLink`，但键方案改动最小。
 - **打开键盘把整页顶飞**：HarmonyOS 默认键盘避让是 `KeyboardAvoidMode.OFFSET`（整页上移），`height('100%')` 的页面会连标题一起被顶出屏幕，看起来像"聊天窗口消失"。修法是在 `aboutToAppear` 里 `getUIContext().setKeyboardAvoidMode(UiKeyboardAvoidMode.RESIZE)`，并让输入框 `onFocus` 后延时再滚一次底。
 - **名字显示成「大肥鱼」**：手机标题、头像首字和通知都读宿主的 `personaName`，它和人设正文里"你叫「阿岚」"是两个独立字段。改人设文案不会改这个名字；两边必须一起改成「阿岚」，否则通知会写成「大肥鱼回复了」。出厂默认已在 `chat-mode.ts` 改为「阿岚」。
+- **相册 uri 不是永久授权**：`PhotoViewPicker` 返回的 uri 只在本次会话可读，别存下来等下一轮再用；发送时才读字节，读失败就提示重选。
+- **`PhotoViewPicker` 没有带 context 的构造**：API 26 上写 `new photoAccessHelper.PhotoViewPicker(context)` 会报 `Expected 0 arguments, but got 1`（带 context 的是 `@ohos.file.picker` 里那个旧类）。用无参构造即可。
+- **ArkTS 不许裸对象字面量**：`{ width, height }` 传给 `createPixelMap`、`{ format, quality }` 传给 `packing` 都会报 `arkts-no-untyped-obj-literals`，必须写成 `image.Size` / `image.PackingOption` 声明过的类型。
+- **相机 `saveUri` 要先建文件**：不给 `saveUri` 时照片进系统相册且回的是公共媒体路径；给了沙箱路径也要先 `openSync(CREATE)` 建出空文件，否则拍照失败。这样拍完不污染相册。
+- **华为相机默认可能出 HEIC**：DSH 附件只认 png/jpeg/webp/gif，所以图片一律在手机上解码重编 JPEG，别指望宿主兜底。

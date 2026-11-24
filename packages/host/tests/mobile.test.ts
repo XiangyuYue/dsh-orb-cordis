@@ -10,6 +10,7 @@ import {
   MobileGateway,
   readMobileSettings,
   writeMobileSettings,
+  type MobileAttachment,
   type MobileSnapshot,
 } from '../src/mobile.ts'
 
@@ -34,6 +35,7 @@ async function boot() {
   const settings = { enabled: true, host: '127.0.0.1', port: 0, token: 'phone-test-token' }
   writeMobileSettings(root, settings)
   const prompts: string[] = []
+  const attachments: MobileAttachment[][] = []
   let stops = 0
   let snapshot: MobileSnapshot = {
     sessionId: 'session-one',
@@ -46,8 +48,9 @@ async function boot() {
   const gateway = new MobileGateway({
     name: () => '阿岚',
     snapshot: () => snapshot,
-    prompt: async (text) => {
+    prompt: async (text, sent) => {
       prompts.push(text)
+      attachments.push([...sent])
       snapshot = { ...snapshot, messages: [...snapshot.messages, { key: `user:${text}`, kind: 'user', text, running: false }] }
     },
     stop: async () => { stops++ },
@@ -56,7 +59,11 @@ async function boot() {
   const endpoint = await gateway.start(readMobileSettings(root))
   assert(endpoint)
   const url = `ws://127.0.0.1:${endpoint.port}/ws`
-  return { root, gateway, audio, endpoint, prompts, url, getStops: () => stops }
+  return {
+    root, gateway, audio, endpoint, prompts, url,
+    getStops: () => stops,
+    getAttachments: () => attachments,
+  }
 }
 
 describe('mobile gateway', () => {
@@ -77,7 +84,7 @@ describe('mobile gateway', () => {
     const { endpoint, url } = await boot()
     const health = await fetch(`http://127.0.0.1:${endpoint.port}/health`)
     assert.equal(health.status, 200)
-    assert.deepEqual(await health.json(), { ok: true, protocol: 1 })
+    assert.deepEqual(await health.json(), { ok: true, protocol: 2 })
     const socket = new WebSocket(`${url}?token=wrong`)
     const [error] = await once(socket, 'error', { signal: AbortSignal.timeout(2500) }) as [Error]
     assert.match(error.message, /401/)
@@ -122,6 +129,51 @@ describe('mobile gateway', () => {
     socket.send(JSON.stringify({ type: 'prompt', text: 'x'.repeat(8001) }))
     assert.equal((await errorPromise).type, 'error')
     assert.equal(prompts.length, 1)
+    socket.close()
+  })
+
+  it('stores an upload, refuses a bad image, and retires the id only after acceptance', async () => {
+    const { endpoint, url, getAttachments } = await boot()
+    const socket = new WebSocket(url, { headers: { authorization: 'Bearer phone-test-token' } })
+    await nextJson(socket)
+    const uploadUrl = `http://127.0.0.1:${endpoint.port}/upload`
+    const bytes = [0x50, 0x4b, 0x03, 0x04, 1, 2, 3]
+
+    assert.equal((await fetch(`${uploadUrl}?name=x.txt`, { method: 'POST', body: 'x' })).status, 401)
+
+    const stored = await fetch(`${uploadUrl}?name=${encodeURIComponent('周报.xlsx')}`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer phone-test-token',
+        'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      },
+      body: Uint8Array.from(bytes),
+    })
+    assert.equal(stored.status, 200)
+    const receipt = await stored.json() as { id: string; kind: string; name: string; bytes: number }
+    assert.equal(receipt.kind, 'file')
+    assert.equal(receipt.name, '周报.xlsx')
+    assert.equal(receipt.bytes, bytes.length)
+
+    const heic = await fetch(`${uploadUrl}?name=IMG_0001.heic`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer phone-test-token', 'content-type': 'image/heic' },
+      body: Uint8Array.from([1, 2, 3]),
+    })
+    assert.equal(heic.status, 415)
+
+    const accepted = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'prompt', text: '', attachments: [receipt.id] }))
+    assert.deepEqual(await accepted, { type: 'accepted' })
+    const sent = getAttachments()[0]
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].name, '周报.xlsx')
+    assert.deepEqual([...sent[0].data], bytes)
+
+    // A consumed id is gone: replaying it must not send the same bytes twice.
+    const replay = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'prompt', text: '再发一次', attachments: [receipt.id] }))
+    assert.equal((await replay).type, 'error')
     socket.close()
   })
 

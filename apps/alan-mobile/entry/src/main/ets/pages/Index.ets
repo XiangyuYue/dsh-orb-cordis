@@ -1,9 +1,40 @@
 import { common } from '@kit.AbilityKit'
 import { KeyboardAvoidMode as UiKeyboardAvoidMode } from '@kit.ArkUI'
+import { BusinessError } from '@kit.BasicServicesKit'
 import { ConnectionStore } from '../mobile/ConnectionStore'
 import { MobileBlock, OrbClient, ServerEvent, VoiceAudioClip } from '../mobile/OrbClient'
 import { VoicePlayer } from '../mobile/VoicePlayer'
 import { clearReplyNotification, notifyReply } from '../mobile/ReplyNotifier'
+import { explainFailure } from '../mobile/Diagnose'
+import { uploadAttachment } from '../mobile/Uploader'
+import {
+  PickedItem,
+  pickDocuments,
+  pickPhotos,
+  readBytes,
+  takePhoto,
+  toJpeg
+} from '../mobile/Media'
+
+/** One attachment waiting in the composer; the bytes are read only when the message is sent. */
+interface TrayItem {
+  key: string
+  name: string
+  kind: string
+  mediaType: string
+  uri: string
+  size: number
+}
+
+/** Palette: one near-black text colour, one gray surface, one indigo accent. */
+const INK = '#101012'
+const SUB = '#8A8D93'
+const SURFACE = '#F4F4F6'
+const SURFACE_DEEP = '#ECECEF'
+const ACCENT = '#5B5FE8'
+const ACCENT_SOFT = '#EEEEFD'
+const DANGER = '#C2564A'
+const ONLINE = '#3EA46B'
 
 @Entry
 @Component
@@ -24,6 +55,9 @@ struct Index {
   @State private messages: MobileBlock[] = []
   @State private voiceEnabled: boolean = true
   @State private voicePlaying: boolean = false
+  @State private tray: TrayItem[] = []
+  @State private attachOpen: boolean = false
+  @State private uploading: boolean = false
   @StorageLink('appForeground') appForeground: boolean = true
   private readonly scroller: Scroller = new Scroller()
   private connectionStore: ConnectionStore | null = null
@@ -32,6 +66,7 @@ struct Index {
   /** Addresses to try in order; the fallback is only attempted when the first one fails. */
   private candidates: string[] = []
   private candidateIndex: number = 0
+  private activeTarget: string = ''
   private attemptGeneration: number = 0
 
   aboutToAppear(): void {
@@ -100,6 +135,7 @@ struct Index {
     if (target === undefined) return
     this.client?.stop()
     this.voicePlayer?.configure(target, this.token)
+    this.activeTarget = target
     this.activeHost = Index.hostOf(target)
     this.connection = '连接中'
     this.connectionDetail = ''
@@ -117,23 +153,35 @@ struct Index {
     if (generation !== this.attemptGeneration) return
     this.connection = state
     this.connectionDetail = detail
-    if (state === '连接失败' && this.candidates.length > 1) {
-      // Give the other address a chance before the user has to think about it. A dropped
-      // connection that once worked retries the same address instead of silently moving.
-      const next = (this.candidateIndex + 1) % this.candidates.length
-      setTimeout((): void => {
-        if (generation !== this.attemptGeneration) return
-        if (this.connection === '已连接') return
-        this.candidateIndex = next
-        this.openCandidate(generation)
-      }, 1200)
+    if (state === '连接失败') {
+      // The socket error alone says nothing useful; the probe names the cause in one sentence.
+      void this.diagnose(generation)
+      if (this.candidates.length > 1) {
+        // Give the other address a chance before the user has to think about it. A dropped
+        // connection that once worked retries the same address instead of silently moving.
+        const next = (this.candidateIndex + 1) % this.candidates.length
+        setTimeout((): void => {
+          if (generation !== this.attemptGeneration) return
+          if (this.connection === '已连接') return
+          this.candidateIndex = next
+          this.openCandidate(generation)
+        }, 1200)
+      }
     }
+  }
+
+  /** Name the cause once the socket gave up; the probe is what turns a bare failure into advice. */
+  private async diagnose(generation: number): Promise<void> {
+    const target = this.activeTarget
+    const reason = await explainFailure(target, this.token)
+    if (generation !== this.attemptGeneration || this.connection !== '连接失败') return
+    this.connectionDetail = reason
   }
 
   private handleEvent(event: ServerEvent): void {
     if (event.type === 'hello') {
-      if (event.protocol !== 1) {
-        this.notice = '手机和电脑插件的协议版本不一致，请更新两边。'
+      if (event.protocol !== OrbClient.protocol) {
+        this.notice = `手机和电脑的版本对不上（电脑 ${event.protocol ?? '?'} / 手机 ${OrbClient.protocol}），更新其中一边。`
         this.client?.stop()
         return
       }
@@ -144,6 +192,11 @@ struct Index {
       this.voicePlayer?.sync(event.audio ?? [])
       this.notice = ''
       this.scrollToBottom()
+      return
+    }
+    if (event.type === 'accepted') {
+      // The host owns the uploads now, so the composer can drop its copies.
+      this.tray = []
       return
     }
     if (event.type === 'block' && event.key && event.kind && typeof event.text === 'string') {
@@ -212,12 +265,97 @@ struct Index {
     }
   }
 
-  private send(): void {
+  /** Upload every attachment, then hand the host their ids in one prompt. */
+  private async send(): Promise<void> {
     const text = this.draft.trim()
-    if (text === '' || this.running || this.client === null) return
-    if (this.client.sendPrompt(text)) {
-      this.draft = ''
+    if ((text === '' && this.tray.length === 0) || this.running || this.uploading) return
+    const client = this.client
+    if (client === null || !client.isConnected()) {
+      this.notice = '还没连上，等一下再发。'
+      return
+    }
+    if (this.tray.length === 0) {
+      if (client.sendPrompt(text)) {
+        this.draft = ''
+        this.notice = ''
+      }
+      return
+    }
+    this.uploading = true
+    const ids: string[] = []
+    try {
+      for (let index = 0; index < this.tray.length; index++) {
+        const item = this.tray[index]
+        this.notice = `正在上传 ${index + 1}/${this.tray.length}…`
+        const raw = readBytes(item.uri)
+        let data = raw
+        let mediaType = item.mediaType
+        let name = item.name
+        if (item.kind === 'image') {
+          data = await toJpeg(raw)
+          mediaType = 'image/jpeg'
+          name = name.replace(/\.[^.]+$/, '') + '.jpg'
+        }
+        const uploaded = await uploadAttachment(this.activeTarget, this.token, data, name, mediaType)
+        ids.push(uploaded.id)
+      }
       this.notice = ''
+      if (client.sendPrompt(text, ids)) this.draft = ''
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.notice = `附件没发出去：${message}`
+    } finally {
+      this.uploading = false
+    }
+  }
+
+  private addToTray(items: PickedItem[]): void {
+    const tray = this.tray.slice()
+    for (const item of items) {
+      if (tray.some((existing: TrayItem) => existing.key === item.key)) continue
+      tray.push({
+        key: item.key,
+        name: item.name,
+        kind: item.kind,
+        mediaType: item.mediaType,
+        uri: item.uri,
+        size: item.bytes
+      })
+    }
+    this.tray = tray
+  }
+
+  private async choosePhotos(): Promise<void> {
+    this.attachOpen = false
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      this.addToTray(await pickPhotos(context))
+    } catch (error) {
+      this.notice = `没能打开相册：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+
+  private async shootPhoto(): Promise<void> {
+    this.attachOpen = false
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const item = await takePhoto(context)
+      if (item !== null) this.addToTray([item])
+    } catch (error) {
+      // Backing out of the camera is a normal answer, not a failure worth a banner.
+      const code = (error as BusinessError).code
+      if (code === 801 || code === 13900042) return
+      this.notice = `没能打开相机：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+
+  private async chooseFiles(): Promise<void> {
+    this.attachOpen = false
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      this.addToTray(await pickDocuments(context))
+    } catch (error) {
+      this.notice = `没能打开文件：${error instanceof Error ? error.message : String(error)}`
     }
   }
 
@@ -229,51 +367,68 @@ struct Index {
 
   @Builder
   SetupPage() {
-    Column({ space: 18 }) {
+    Column() {
       Blank()
-      Text('岚')
-        .width(76)
-        .height(76)
-        .borderRadius(38)
-        .backgroundColor('#F3B5A8')
-        .fontColor(Color.White)
-        .fontSize(34)
-        .fontWeight(FontWeight.Medium)
-        .textAlign(TextAlign.Center)
-      Text('把阿岚带在身边')
-        .fontSize(26)
-        .fontWeight(FontWeight.Medium)
-        .fontColor('#202321')
-      Text('聊天和记忆都留在你的电脑里。\n手机只负责把话送到她那里。')
-        .fontSize(14)
-        .fontColor('#737873')
-        .textAlign(TextAlign.Center)
-        .lineHeight(22)
-      Column({ space: 12 }) {
+      Column({ space: 10 }) {
+        Stack() {
+          Text('岚')
+            .fontSize(30)
+            .fontColor(Color.White)
+            .fontWeight(FontWeight.Medium)
+        }
+          .width(72)
+          .height(72)
+          .borderRadius(24)
+          .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
+          .shadow({ radius: 18, color: '#335B5FE8', offsetY: 8 })
+        Text('把阿岚带在身边')
+          .fontSize(24)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(INK)
+          .margin({ top: 22 })
+        Text('聊天和记忆都留在你的电脑里\n手机只负责把话送到她那里')
+          .fontSize(13)
+          .fontColor(SUB)
+          .textAlign(TextAlign.Center)
+          .lineHeight(21)
+      }
+      Blank()
+      Column({ space: 10 }) {
         TextInput({ text: this.endpoint, placeholder: '电脑地址，例如 192.168.1.100:17381' })
-          .height(50)
-          .backgroundColor(Color.White)
-          .borderRadius(12)
-          .padding({ left: 14, right: 14 })
+          .height(52)
+          .fontSize(15)
+          .fontColor(INK)
+          .placeholderColor(SUB)
+          .backgroundColor(SURFACE)
+          .borderRadius(16)
+          .padding({ left: 16, right: 16 })
           .onChange((value: string) => { this.endpoint = value })
         TextInput({ text: this.fallback, placeholder: '备用地址（可留空），例如 https://域名' })
-          .height(50)
-          .backgroundColor(Color.White)
-          .borderRadius(12)
-          .padding({ left: 14, right: 14 })
+          .height(52)
+          .fontSize(15)
+          .fontColor(INK)
+          .placeholderColor(SUB)
+          .backgroundColor(SURFACE)
+          .borderRadius(16)
+          .padding({ left: 16, right: 16 })
           .onChange((value: string) => { this.fallback = value })
         TextInput({ text: this.token, placeholder: '配对令牌' })
           .type(InputType.Password)
-          .height(50)
-          .backgroundColor(Color.White)
-          .borderRadius(12)
-          .padding({ left: 14, right: 14 })
+          .height(52)
+          .fontSize(15)
+          .fontColor(INK)
+          .placeholderColor(SUB)
+          .backgroundColor(SURFACE)
+          .borderRadius(16)
+          .padding({ left: 16, right: 16 })
           .onChange((value: string) => { this.token = value })
         Button('连接')
           .width('100%')
-          .height(48)
-          .borderRadius(12)
-          .backgroundColor('#D97762')
+          .height(50)
+          .borderRadius(16)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(INK)
           .fontColor(Color.White)
           .enabled((this.endpoint.trim() !== '' || this.fallback.trim() !== '') && this.token.trim() !== '')
           .onClick(() => {
@@ -286,17 +441,26 @@ struct Index {
           })
       }
         .width('100%')
-        .padding(16)
-        .backgroundColor('#F0F0ED')
-        .borderRadius(18)
+        .margin({ bottom: 10 })
       Text('第一行填常用地址；人在外面时把它填成公网域名，家里填局域网 IP。')
-        .fontSize(12)
-        .fontColor('#929792')
-      Blank()
+        .fontSize(11)
+        .fontColor(SUB)
+        .textAlign(TextAlign.Center)
+        .lineHeight(18)
+        .margin({ bottom: 8 })
     }
       .width('100%')
       .height('100%')
-      .padding({ left: 28, right: 28, top: 28, bottom: 28 })
+      .padding({ left: 26, right: 26, top: 24, bottom: 24 })
+  }
+
+  @Builder
+  StatusDot() {
+    Circle()
+      .width(6)
+      .height(6)
+      .fill(this.connection === '已连接' ? ONLINE : this.connection === '连接中' ? '#D9A63C' : '#C4C4C9')
+      .margin({ right: 5 })
   }
 
   @Builder
@@ -304,62 +468,63 @@ struct Index {
     Row() {
       Stack() {
         Text(this.name.substring(0, 1))
-          .fontSize(18)
+          .fontSize(16)
           .fontColor(Color.White)
-      }
-        .width(40)
-        .height(40)
-        .borderRadius(20)
-        .backgroundColor('#F3B5A8')
-      Column({ space: 2 }) {
-        Text(this.name)
-          .fontSize(19)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#202321')
-        Text(this.activeHost === '' ? this.connection : `${this.connection} · ${this.activeHost}`)
-          .fontSize(11)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .fontColor(this.connection === '已连接' ? '#52866B' : '#929792')
+      }
+        .width(36)
+        .height(36)
+        .borderRadius(12)
+        .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
+      Column({ space: 3 }) {
+        Text(this.name)
+          .fontSize(17)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(INK)
+        Row() {
+          this.StatusDot()
+          Text(this.activeHost === '' ? this.connection : `${this.connection} · ${this.activeHost}`)
+            .fontSize(11)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor(SUB)
+        }
+          .width('100%')
       }
         .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
         .margin({ left: 10 })
-      Blank()
-      if (this.running) {
-        LoadingProgress()
-          .width(22)
-          .height(22)
-          .color('#D97762')
-          .margin({ right: 8 })
-      }
       if (this.voicePlaying) {
         Text('播报中')
           .fontSize(11)
-          .fontColor('#D97762')
-          .margin({ right: 4 })
+          .fontColor(ACCENT)
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .backgroundColor(ACCENT_SOFT)
+          .borderRadius(9)
+          .margin({ right: 6 })
       }
-      Button(this.voiceEnabled ? '语音开' : '语音关')
+      Text(this.voiceEnabled ? '语音' : '静音')
         .fontSize(12)
-        .fontColor('#737873')
-        .backgroundColor(Color.Transparent)
-        .padding(8)
+        .fontColor(this.voiceEnabled ? INK : SUB)
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+        .backgroundColor(this.voiceEnabled ? SURFACE : Color.Transparent)
+        .borderRadius(10)
         .onClick(() => {
           this.voiceEnabled = !this.voiceEnabled
           this.voicePlayer?.setEnabled(this.voiceEnabled)
         })
-      Button('连接设置')
+      Text('设置')
         .fontSize(12)
-        .fontColor('#737873')
-        .backgroundColor(Color.Transparent)
-        .padding(8)
+        .fontColor(SUB)
+        .padding({ left: 10, right: 6, top: 6, bottom: 6 })
         .onClick(() => {
           this.client?.stop()
           this.configured = false
         })
     }
       .width('100%')
-      .height(64)
-      .padding({ left: 16, right: 8 })
+      .height(60)
+      .padding({ left: 16, right: 10 })
   }
 
   @Builder
@@ -368,49 +533,267 @@ struct Index {
       Text(item.text)
         .width('100%')
         .textAlign(TextAlign.Center)
-        .fontSize(12)
-        .fontColor('#929792')
-        .margin({ top: 8, bottom: 8 })
+        .fontSize(11)
+        .fontColor(SUB)
+        .margin({ top: 6, bottom: 6 })
     } else if (item.kind === 'user') {
       Row() {
         Blank()
         Text(item.text)
-          .maxLines(100)
-          .fontSize(16)
-          .lineHeight(24)
-          .fontColor('#202321')
+          .maxLines(200)
+          .fontSize(15)
+          .lineHeight(23)
+          .fontColor(INK)
           .copyOption(CopyOptions.LocalDevice)
-          .padding({ left: 15, right: 15, top: 11, bottom: 11 })
-          .backgroundColor('#E9EAE6')
-          .borderRadius({ topLeft: 18, topRight: 5, bottomLeft: 18, bottomRight: 18 })
-          .constraintSize({ maxWidth: '82%' })
+          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+          .backgroundColor(SURFACE)
+          .borderRadius(18)
+          .constraintSize({ maxWidth: '80%' })
       }
         .width('100%')
         .justifyContent(FlexAlign.End)
-        .margin({ top: 8, bottom: 8 })
+        .margin({ top: 6, bottom: 6 })
     } else {
-      Row({ space: 10 }) {
-        Text(this.name.substring(0, 1))
-          .width(28)
-          .height(28)
-          .borderRadius(14)
-          .backgroundColor('#F3B5A8')
-          .fontColor(Color.White)
-          .fontSize(13)
-          .textAlign(TextAlign.Center)
-        Text(item.text)
-          .maxLines(500)
-          .fontSize(16)
-          .lineHeight(25)
-          .fontColor('#202321')
-          .copyOption(CopyOptions.LocalDevice)
+      Row({ space: 8 }) {
+        Stack() {
+          Text(this.name.substring(0, 1))
+            .fontSize(12)
+            .fontColor(Color.White)
+        }
+          .width(26)
+          .height(26)
+          .borderRadius(9)
+          .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
+          .margin({ top: 2 })
+        Column({ space: 4 }) {
+          Text(item.text === '' && item.running ? '……' : item.text)
+            .maxLines(2000)
+            .fontSize(15)
+            .lineHeight(24)
+            .fontColor(INK)
+            .copyOption(CopyOptions.LocalDevice)
+          if (item.interrupted === true) {
+            Text('已停止')
+              .fontSize(11)
+              .fontColor(SUB)
+          }
+        }
+          .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
-          .padding({ top: 1, right: 8 })
       }
         .width('100%')
         .alignItems(VerticalAlign.Top)
-        .margin({ top: 12, bottom: 12 })
+        .margin({ top: 10, bottom: 10 })
     }
+  }
+
+  @Builder
+  Welcome() {
+    Column({ space: 8 }) {
+      Text('你好，我是阿岚')
+        .fontSize(26)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(INK)
+      Text('文字、图片、文件都可以发过来。')
+        .fontSize(13)
+        .fontColor(SUB)
+      Row({ space: 8 }) {
+        this.Suggestion('今天有什么安排？')
+        this.Suggestion('帮我看看这张图')
+      }
+        .margin({ top: 18 })
+    }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .margin({ top: 96 })
+  }
+
+  @Builder
+  Suggestion(label: string) {
+    Text(label)
+      .fontSize(12)
+      .fontColor(SUB)
+      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      .backgroundColor(SURFACE)
+      .borderRadius(12)
+      .onClick(() => { this.draft = label })
+  }
+
+  @Builder
+  TrayItemCard(item: TrayItem) {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      if (item.kind === 'image') {
+        Image(item.uri)
+          .width(62)
+          .height(62)
+          .borderRadius(14)
+          .objectFit(ImageFit.Cover)
+          .backgroundColor(SURFACE_DEEP)
+      } else {
+        Column({ space: 2 }) {
+          Text(extensionOf(item.name))
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(INK)
+          Text(sizeLabel(item.size))
+            .fontSize(9)
+            .fontColor(SUB)
+        }
+          .width(62)
+          .height(62)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor(SURFACE)
+          .borderRadius(14)
+      }
+      Text('×')
+        .fontSize(13)
+        .fontColor(Color.White)
+        .width(18)
+        .height(18)
+        .textAlign(TextAlign.Center)
+        .backgroundColor('#66000000')
+        .borderRadius(9)
+        .margin({ top: 2, right: 2 })
+        .onClick(() => {
+          this.tray = this.tray.filter((existing: TrayItem) => existing.key !== item.key)
+        })
+    }
+      .width(62)
+      .height(62)
+  }
+
+  @Builder
+  AttachMenu() {
+    Column() {
+      this.AttachEntry('相册', '从手机相册里选图片', (): void => { void this.choosePhotos() })
+      Divider().color('#F0F0F2').margin({ left: 14, right: 14 })
+      this.AttachEntry('拍照', '用相机拍一张', (): void => { void this.shootPhoto() })
+      Divider().color('#F0F0F2').margin({ left: 14, right: 14 })
+      this.AttachEntry('文件', 'zip、Word、Excel、PPT 都行', (): void => { void this.chooseFiles() })
+    }
+      .width('100%')
+      .backgroundColor(Color.White)
+      .borderRadius(18)
+      .shadow({ radius: 24, color: '#1A000000', offsetY: 6 })
+      .margin({ bottom: 8 })
+  }
+
+  @Builder
+  AttachEntry(title: string, hint: string, run: () => void) {
+    Row() {
+      Column({ space: 2 }) {
+        Text(title)
+          .fontSize(14)
+          .fontColor(INK)
+        Text(hint)
+          .fontSize(11)
+          .fontColor(SUB)
+      }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      Text('›')
+        .fontSize(18)
+        .fontColor('#C4C4C9')
+    }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      .onClick(run)
+  }
+
+  @Builder
+  Composer() {
+    Column({ space: 8 }) {
+      if (this.attachOpen) {
+        this.AttachMenu()
+      }
+      if (this.tray.length > 0) {
+        Scroll() {
+          Row({ space: 8 }) {
+            ForEach(this.tray, (item: TrayItem) => {
+              this.TrayItemCard(item)
+            }, (item: TrayItem) => item.key)
+          }
+            .padding({ right: 4 })
+        }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+      }
+      Column({ space: 2 }) {
+        TextArea({ text: this.draft, placeholder: '和阿岚说点什么…' })
+          .width('100%')
+          .constraintSize({ minHeight: 44, maxHeight: 132 })
+          .fontSize(15)
+          .fontColor(INK)
+          .placeholderColor(SUB)
+          .backgroundColor(Color.Transparent)
+          .padding({ left: 12, right: 12, top: 10, bottom: 4 })
+          .onChange((value: string) => { this.draft = value })
+          .onFocus(() => {
+            // The page resizes while the keyboard animates in; scroll again once it has settled.
+            setTimeout((): void => { this.scroller.scrollEdge(Edge.Bottom) }, 350)
+          })
+        Row() {
+          Stack() {
+            Text('+')
+              .fontSize(22)
+              .fontColor(INK)
+              .fontWeight(FontWeight.Regular)
+          }
+            .width(34)
+            .height(34)
+            .borderRadius(17)
+            .backgroundColor(Color.White)
+            .onClick(() => { this.attachOpen = !this.attachOpen })
+          if (this.tray.length > 0) {
+            Text(`${this.tray.length} 个附件`)
+              .fontSize(11)
+              .fontColor(SUB)
+              .margin({ left: 8 })
+          }
+          Blank()
+          if (this.running) {
+            Text('停止')
+              .fontSize(13)
+              .fontColor(INK)
+              .padding({ left: 16, right: 16, top: 9, bottom: 9 })
+              .backgroundColor(Color.White)
+              .borderRadius(16)
+              .onClick(() => this.client?.stopTurn())
+          } else {
+            Stack() {
+              if (this.uploading) {
+                LoadingProgress()
+                  .width(18)
+                  .height(18)
+                  .color(Color.White)
+              } else {
+                Text('↑')
+                  .fontSize(19)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Color.White)
+              }
+            }
+              .width(34)
+              .height(34)
+              .borderRadius(17)
+              .backgroundColor(this.canSend() ? INK : '#D3D3D8')
+              .onClick(() => { void this.send() })
+          }
+        }
+          .width('100%')
+          .padding({ left: 8, right: 8, bottom: 6 })
+      }
+        .backgroundColor(SURFACE)
+        .borderRadius(24)
+        .padding({ left: 4, right: 4, top: 4 })
+    }
+      .width('100%')
+      .padding({ left: 12, right: 12, top: 4, bottom: 10 })
+  }
+
+  private canSend(): boolean {
+    return !this.uploading && !this.running && (this.draft.trim() !== '' || this.tray.length > 0)
   }
 
   @Builder
@@ -420,17 +803,7 @@ struct Index {
       List({ scroller: this.scroller }) {
         if (this.messages.length === 0) {
           ListItem() {
-            Column({ space: 12 }) {
-              Text('我在呢。')
-                .fontSize(24)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#30332F')
-              Text('接着说就行，我记得前面聊过什么。')
-                .fontSize(14)
-                .fontColor('#929792')
-            }
-              .width('100%')
-              .margin({ top: 120 })
+            this.Welcome()
           }
         }
         ForEach(this.messages, (item: MobileBlock) => {
@@ -439,55 +812,23 @@ struct Index {
           }
         }, (item: MobileBlock) => `${item.key}:${item.text.length}:${item.running ? 1 : 0}`)
         ListItem() {
-          Column().height(20)
+          Column().height(12)
         }
       }
         .layoutWeight(1)
         .width('100%')
         .scrollBar(BarState.Off)
         .padding({ left: 16, right: 16 })
-      if (this.notice !== '' || this.connectionDetail !== '') {
+      if (this.notice !== '' || (this.connectionDetail !== '' && this.connection !== '已连接')) {
         Text(this.notice !== '' ? this.notice : this.connectionDetail)
           .width('100%')
-          .maxLines(2)
-          .fontSize(12)
-          .fontColor('#B06454')
-          .padding({ left: 18, right: 18, top: 5, bottom: 5 })
+          .maxLines(3)
+          .fontSize(11)
+          .lineHeight(17)
+          .fontColor(DANGER)
+          .padding({ left: 20, right: 20, top: 4, bottom: 6 })
       }
-      Row({ space: 10 }) {
-        TextArea({ text: this.draft, placeholder: '和阿岚说点什么…' })
-          .layoutWeight(1)
-          .height(54)
-          .fontSize(16)
-          .backgroundColor('#F0F0ED')
-          .borderRadius(18)
-          .padding({ left: 15, right: 15, top: 13, bottom: 10 })
-          .onChange((value: string) => { this.draft = value })
-          .onFocus(() => {
-            // The page resizes while the keyboard animates in; scroll again once it has settled.
-            setTimeout((): void => { this.scroller.scrollEdge(Edge.Bottom) }, 350)
-          })
-        if (this.running) {
-          Button('停止')
-            .width(62)
-            .height(46)
-            .borderRadius(16)
-            .backgroundColor('#E9EAE6')
-            .fontColor('#5D625D')
-            .onClick(() => this.client?.stopTurn())
-        } else {
-          Button('发送')
-            .width(62)
-            .height(46)
-            .borderRadius(16)
-            .backgroundColor('#D97762')
-            .fontColor(Color.White)
-            .enabled(this.draft.trim() !== '' && this.connection === '已连接')
-            .onClick(() => this.send())
-        }
-      }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 8, bottom: 12 })
+      this.Composer()
     }
       .width('100%')
       .height('100%')
@@ -503,6 +844,20 @@ struct Index {
     }
       .width('100%')
       .height('100%')
-      .backgroundColor('#F7F7F5')
+      .backgroundColor(Color.White)
   }
+}
+
+function extensionOf(name: string): string {
+  const dot = name.lastIndexOf('.')
+  if (dot < 0 || dot === name.length - 1) return 'FILE'
+  const extension = name.substring(dot + 1).toUpperCase()
+  return extension.length > 5 ? 'FILE' : extension
+}
+
+function sizeLabel(bytes: number): string {
+  if (bytes <= 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }

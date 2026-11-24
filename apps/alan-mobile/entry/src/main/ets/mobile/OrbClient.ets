@@ -52,6 +52,7 @@ interface ClientMessage {
   type: string
   text?: string
   clientId?: string
+  attachments?: string[]
 }
 
 export interface OrbClientListener {
@@ -61,6 +62,8 @@ export interface OrbClientListener {
 
 /** Reconnecting WebSocket client for the one public protocol in packages/host/src/mobile.ts. */
 export class OrbClient {
+  /** Must equal MOBILE_PROTOCOL_VERSION on the host; a mismatch is reported, never papered over. */
+  static readonly protocol: number = 2
   private socket: webSocket.WebSocket | null = null
   private shouldConnect: boolean = false
   private connected: boolean = false
@@ -114,8 +117,11 @@ export class OrbClient {
     this.listener.onState('未连接', '')
   }
 
-  sendPrompt(text: string): boolean {
-    return this.send({ type: 'prompt', text, clientId: `${Date.now()}` })
+  /** `attachments` are upload ids from `POST /upload`, already stored on the host. */
+  sendPrompt(text: string, attachments: string[] = []): boolean {
+    const message: ClientMessage = { type: 'prompt', text, clientId: `${Date.now()}` }
+    if (attachments.length > 0) message.attachments = attachments
+    return this.send(message)
   }
 
   stopTurn(): boolean {

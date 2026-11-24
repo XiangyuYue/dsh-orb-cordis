@@ -55,8 +55,17 @@ import { publishScreenOwner } from './screen-owner.ts'
 import { selectModelKeepDefault } from './select-model.ts'
 import { createForegroundMemory } from './windows-foreground.ts'
 import { EMPTY_UPDATE_STATE, type UpdateChecker, type UpdateState } from './update.ts'
-import { MobileGateway, readMobileSettings, type MobileMessage } from './mobile.ts'
+import { MobileGateway, readMobileSettings, type MobileAttachment, type MobileMessage } from './mobile.ts'
 import { MobileAudioOutbox, type MobileAudioClip } from './mobile-audio.ts'
+
+/**
+ * One piece of a prompt as the session controller admits it: text, an uploaded image
+ * (base64, admitted into the attachment store by the controller), or a stored file.
+ */
+export type PromptPart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly mediaType: string; readonly data: string; readonly name?: string }
+  | { readonly type: 'file'; readonly attachment: { readonly attachmentId: unknown; readonly name: string; readonly bytes: number } }
 
 /** Host services the plugin injects. Shapes match the official 0.1.7-rc.2 controllers. */
 export interface OrbContext {
@@ -110,7 +119,7 @@ export interface OrbContext {
       readonly requestId: string
       readonly sessionId: string
       readonly mode: 'queue' | 'steer'
-      readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+      readonly content: readonly PromptPart[]
       readonly clientTimeZone?: string
     }, signal: AbortSignal): Promise<{ readonly accepted: true }>
     list(request: object, signal: AbortSignal): Promise<{ readonly items?: readonly unknown[] } | readonly unknown[]>
@@ -378,7 +387,7 @@ export class OrbRuntime {
   /** Bumped every time a turn starts; stopTurn uses it to spot a turn that replaced its own. */
   private turnEpoch = 0
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
-  private pendingPrompt: { text: string; key: string; sessionId?: string } | undefined
+  private pendingPrompt: { text: string; key: string; sessionId?: string; attachments: readonly MobileAttachment[] } | undefined
   /** Steps whose first tool-call delta already told voice that the preceding text was mid-turn. */
   private readonly toolVoiceSteps = new Set<string>()
   private child: ChildProcess | undefined
@@ -934,14 +943,16 @@ export class OrbRuntime {
     this.pollAgents(true)
   }
 
-  private async onPrompt(text: string): Promise<void> {
+  private async onPrompt(text: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
     const trimmed = text.trim()
-    if (!trimmed) return
+    if (!trimmed && attachments.length === 0) return
     // A typed send (or the page's command-mode voice prompt) is the newest intent. It
     // preempts a running turn, or a previous voice command still waiting for its turn/end.
     const key = `user:${randomUUID()}`
-    this.block(key, 'user', trimmed, false, 'set')
-    await this.preempt(trimmed, key)
+    // The bubble is what the phone reads back after a reconnect, so an image or a document
+    // must leave a trace even when the sender typed nothing.
+    this.block(key, 'user', attachmentBubble(trimmed, attachments), false, 'set')
+    await this.preempt(trimmed, key, attachments)
   }
 
   /**
@@ -1127,7 +1138,7 @@ export class OrbRuntime {
   }
 
   /** Start one new turn on the current session. The caller owns the user bubble. */
-  private async submitPrompt(rawTrimmed: string): Promise<void> {
+  private async submitPrompt(rawTrimmed: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
     // 幂等：同一句话被重复提交时，不要把记忆前缀再叠一层。
     const trimmed = this.stripMemoryPrefix(rawTrimmed)
     this.lastPromptText = trimmed
@@ -1164,7 +1175,10 @@ export class OrbRuntime {
         requestId: randomUUID(),
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: this.pendingMemoryPrefix + trimmed }],
+        content: [
+          { type: 'text', text: this.pendingMemoryPrefix + trimmed },
+          ...await this.attachmentParts(attachments),
+        ],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, new AbortController().signal)
       this.drain()
@@ -1180,17 +1194,17 @@ export class OrbRuntime {
    * 一句最新的用户命令：停掉旧轮和旧语音，等旧轮真正结束后，把这句话当成新消息另起一轮。
    * 打字、语音命令和插话都走这里；旧轮还在跑时不能立刻开始下一轮（官方要求同一会话只有一轮）。
    */
-  private async preempt(trimmed: string, key: string): Promise<void> {
+  private async preempt(trimmed: string, key: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
     // The latest command wins while the old turn is being stopped.
     this.settlePendingPrompt()
     this.voice.activity()
 
     if (!this.turnRunning || this.sessionId === undefined) {
-      await this.submitPrompt(trimmed)
+      await this.submitPrompt(trimmed, attachments)
       return
     }
 
-    const pending = { text: trimmed, key, sessionId: this.sessionId }
+    const pending = { text: trimmed, key, sessionId: this.sessionId, attachments }
     this.pendingPrompt = pending
     // Stop the old speaker immediately, before cancel() and the eventual turn/end. The
     // remaining old-turn text stays muted until beginTurn rebuilds the queue.
@@ -1229,7 +1243,7 @@ export class OrbRuntime {
       this.dropBlock(pending.key)
       return
     }
-    void this.submitPrompt(pending.text)
+    void this.submitPrompt(pending.text, pending.attachments)
   }
 
   /** Drop a waiting command because a newer input or a stop replaced it. */
@@ -1238,6 +1252,35 @@ export class OrbRuntime {
     if (!pending) return
     this.pendingPrompt = undefined
     this.dropBlock(pending.key)
+  }
+
+  /**
+   * Turn phone uploads into prompt content the controller admits: an image travels as
+   * base64 and is stored during admission, a document is stored verbatim first so the
+   * message can cite its durable id.
+   */
+  private async attachmentParts(attachments: readonly MobileAttachment[]): Promise<PromptPart[]> {
+    const parts: PromptPart[] = []
+    for (const item of attachments) {
+      if (item.kind === 'image') {
+        parts.push({ type: 'image', mediaType: item.mediaType, data: item.data.toString('base64'), name: item.name })
+        continue
+      }
+      const store = this.attachmentStore()
+      if (!store) throw new Error('宿主没有附件存储，暂时收不了文件。')
+      const saved = await store.saveFile({ data: item.data, name: item.name })
+      parts.push({ type: 'file', attachment: saved })
+    }
+    return parts
+  }
+
+  /** The durable attachment service, present on every Host that can take an image. */
+  private attachmentStore(): {
+    saveFile(input: { data: Uint8Array; name?: string }): Promise<{ attachmentId: unknown; name: string; bytes: number }>
+  } | undefined {
+    return this.ctx.get('attachments') as {
+      saveFile(input: { data: Uint8Array; name?: string }): Promise<{ attachmentId: unknown; name: string; bytes: number }>
+    } | undefined
   }
 
   private async ensureSession(): Promise<string> {
@@ -1401,7 +1444,7 @@ export class OrbRuntime {
           return name === '' ? '阿岚' : name
         },
         snapshot: () => this.mobileSnapshot(),
-        prompt: (text) => this.onPrompt(text),
+        prompt: (text, attachments) => this.onPrompt(text, attachments),
         stop: async () => {
           if (this.sessionId && this.turnRunning) await this.stopTurn(this.turnEpoch)
         },
@@ -3047,6 +3090,16 @@ export class OrbRuntime {
     this.readAgentIds.add(sessionId)
     this.pollAgents(true)
   }
+}
+
+/**
+ * What the phone's user bubble says for one sent message. A photo or a document has to
+ * leave a visible trace, because a later reconnect rebuilds the transcript from these blocks.
+ */
+function attachmentBubble(text: string, attachments: readonly MobileAttachment[]): string {
+  if (attachments.length === 0) return text
+  const labels = attachments.map((item) => (item.kind === 'image' ? `[图片] ${item.name}` : `[文件] ${item.name}`))
+  return text === '' ? labels.join('\n') : `${text}\n${labels.join('\n')}`
 }
 
 /** Per-profile Chromium data so desktop and `dsh web` do not share one lock. */
