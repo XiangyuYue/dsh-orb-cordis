@@ -10,6 +10,9 @@ import { clearReplyNotification, notifyReply } from '../mobile/ReplyNotifier'
 struct Index {
   @State private configured: boolean = false
   @State private endpoint: string = ''
+  /** Optional second address: when the first one cannot be reached, the app tries this. */
+  @State private fallback: string = ''
+  @State private activeHost: string = ''
   @State private token: string = ''
   @State private name: string = '阿岚'
   @State private sessionId: string = ''
@@ -26,6 +29,10 @@ struct Index {
   private connectionStore: ConnectionStore | null = null
   private client: OrbClient | null = null
   private voicePlayer: VoicePlayer | null = null
+  /** Addresses to try in order; the fallback is only attempted when the first one fails. */
+  private candidates: string[] = []
+  private candidateIndex: number = 0
+  private attemptGeneration: number = 0
 
   aboutToAppear(): void {
     // OFFSET (the default) slides the whole page up behind the keyboard, which hides the header and the
@@ -35,9 +42,11 @@ struct Index {
     this.connectionStore = new ConnectionStore(context)
     const saved = this.connectionStore.load()
     this.endpoint = saved.endpoint
+    this.fallback = saved.fallback
     this.token = saved.token
     this.configured = saved.configured
-    this.voicePlayer = new VoicePlayer(context, saved.endpoint, saved.token, {
+    const first = saved.endpoint.trim() !== '' ? saved.endpoint : saved.fallback
+    this.voicePlayer = new VoicePlayer(context, first, saved.token, {
       onPlaying: (playing: boolean) => { this.voicePlaying = playing },
       onError: (message: string) => { this.notice = message }
     })
@@ -46,7 +55,7 @@ struct Index {
 
   onPageShow(): void {
     clearReplyNotification()
-    if (this.configured && this.client !== null && !this.client.isConnected()) this.client.start()
+    if (this.configured && (this.client === null || !this.client.isConnected())) this.connect()
   }
 
   aboutToDisappear(): void {
@@ -54,18 +63,71 @@ struct Index {
     this.voicePlayer?.destroy()
   }
 
+  /** `example.com:8443` out of `https://example.com:8443/ws`, for the header subtitle. */
+  private static hostOf(raw: string): string {
+    let value = raw.trim()
+    if (value.startsWith('https://')) value = value.substring(8)
+    else if (value.startsWith('http://')) value = value.substring(7)
+    else if (value.startsWith('wss://')) value = value.substring(6)
+    else if (value.startsWith('ws://')) value = value.substring(5)
+    while (value.endsWith('/')) value = value.substring(0, value.length - 1)
+    if (value.endsWith('/ws')) value = value.substring(0, value.length - 3)
+    return value
+  }
+
   private connect(): void {
     this.client?.stop()
-    this.voicePlayer?.configure(this.endpoint, this.token)
+    this.attemptGeneration += 1
     this.notice = ''
-    this.client = new OrbClient(this.endpoint, this.token, {
-      onEvent: (event: ServerEvent) => this.handleEvent(event),
-      onState: (state: string, detail: string) => {
-        this.connection = state
-        this.connectionDetail = detail
-      }
+    const candidates: string[] = []
+    for (const raw of [this.endpoint, this.fallback]) {
+      const value = raw.trim()
+      if (value !== '' && !candidates.includes(value)) candidates.push(value)
+    }
+    this.candidates = candidates
+    this.candidateIndex = 0
+    if (candidates.length === 0) {
+      this.connection = '未配置'
+      this.connectionDetail = ''
+      return
+    }
+    this.openCandidate(this.attemptGeneration)
+  }
+
+  /** Start the client for the current candidate; a failed attempt hands over to the next one. */
+  private openCandidate(generation: number): void {
+    const target = this.candidates[this.candidateIndex]
+    if (target === undefined) return
+    this.client?.stop()
+    this.voicePlayer?.configure(target, this.token)
+    this.activeHost = Index.hostOf(target)
+    this.connection = '连接中'
+    this.connectionDetail = ''
+    const client = new OrbClient(target, this.token, {
+      onEvent: (event: ServerEvent) => {
+        if (generation === this.attemptGeneration) this.handleEvent(event)
+      },
+      onState: (state: string, detail: string) => this.onClientState(generation, state, detail)
     })
-    this.client.start()
+    this.client = client
+    client.start()
+  }
+
+  private onClientState(generation: number, state: string, detail: string): void {
+    if (generation !== this.attemptGeneration) return
+    this.connection = state
+    this.connectionDetail = detail
+    if (state === '连接失败' && this.candidates.length > 1) {
+      // Give the other address a chance before the user has to think about it. A dropped
+      // connection that once worked retries the same address instead of silently moving.
+      const next = (this.candidateIndex + 1) % this.candidates.length
+      setTimeout((): void => {
+        if (generation !== this.attemptGeneration) return
+        if (this.connection === '已连接') return
+        this.candidateIndex = next
+        this.openCandidate(generation)
+      }, 1200)
+    }
   }
 
   private handleEvent(event: ServerEvent): void {
@@ -194,6 +256,12 @@ struct Index {
           .borderRadius(12)
           .padding({ left: 14, right: 14 })
           .onChange((value: string) => { this.endpoint = value })
+        TextInput({ text: this.fallback, placeholder: '备用地址（可留空），例如 https://域名' })
+          .height(50)
+          .backgroundColor(Color.White)
+          .borderRadius(12)
+          .padding({ left: 14, right: 14 })
+          .onChange((value: string) => { this.fallback = value })
         TextInput({ text: this.token, placeholder: '配对令牌' })
           .type(InputType.Password)
           .height(50)
@@ -207,10 +275,11 @@ struct Index {
           .borderRadius(12)
           .backgroundColor('#D97762')
           .fontColor(Color.White)
-          .enabled(this.endpoint.trim() !== '' && this.token.trim() !== '')
+          .enabled((this.endpoint.trim() !== '' || this.fallback.trim() !== '') && this.token.trim() !== '')
           .onClick(() => {
-            this.connectionStore?.save(this.endpoint, this.token)
+            this.connectionStore?.save(this.endpoint, this.fallback, this.token)
             this.endpoint = this.endpoint.trim()
+            this.fallback = this.fallback.trim()
             this.token = this.token.trim()
             this.configured = true
             this.connect()
@@ -220,7 +289,7 @@ struct Index {
         .padding(16)
         .backgroundColor('#F0F0ED')
         .borderRadius(18)
-      Text('电脑和手机需要连接同一个 Wi-Fi。')
+      Text('第一行填常用地址；人在外面时把它填成公网域名，家里填局域网 IP。')
         .fontSize(12)
         .fontColor('#929792')
       Blank()
@@ -247,8 +316,10 @@ struct Index {
           .fontSize(19)
           .fontWeight(FontWeight.Medium)
           .fontColor('#202321')
-        Text(this.connection)
+        Text(this.activeHost === '' ? this.connection : `${this.connection} · ${this.activeHost}`)
           .fontSize(11)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontColor(this.connection === '已连接' ? '#52866B' : '#929792')
       }
         .alignItems(HorizontalAlign.Start)
