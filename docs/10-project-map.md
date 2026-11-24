@@ -153,6 +153,7 @@
 
 ### 待办
 
+0. **TTS 模型钉到 Hub commit**（借鉴上游 0.3.x）：现在下载仍走 `resolve/main`，上游重传过一次就校验失败。计划书见 `docs/13-tts-revision-pin-plan.md`，落地要升 `0.2.0-dsh.113` 并重启 DSH。上游 0.3.x 其它能力的取舍见 `docs/11-upstream-triage.md` §四。
 1. 端到端试听：确认通义（`qwen` / Bella）真能出声、首字延迟符合预期；肥鱼切回后用于朗读。DSH 需重启或设置页重存一次才吃新配置。
 2. **语音输入换成 DSH 同款 ASR**：现在识别在语音子进程里用 sherpa 跑 DSH 那份 SenseVoice 文件；待用户确认是「只换模型」还是「改调 `ctx.speechToText`」。唤醒词必须留在子进程。
 3. 设置页「插件更新」卡片彻底移除（之前隐藏会挂两个用例，需先改用例）。

@@ -44,3 +44,33 @@
 2. #1（历史重命名/删除）单独一轮，涉及路由 + 客户端 + 数据迁移。
 3. 几何类（#62/#54/#55/#74/#49）需要先复现，不适合盲合。
 4. 语音类（#87/#86/#88）与我们的「对话风格」「自建 TTS」同区，改动要小心。
+
+## 四、0.3.x 上游能力借鉴清单（2026-11-24）
+
+> 基线：我们基于 `0655743`（0.2.0），上游当时是 `390363b`（0.3.1），**领先 91 个提交**。
+> 只做"读 diff 后决定抄不抄"，不合分支、不回推。结论分两类：**要落地**（单独写计划书）与**记录在案、暂不落地**。
+
+### 4.1 要落地
+
+| 项 | 上游位置 | 计划书 |
+| --- | --- | --- |
+| TTS 模型钉到 Hub commit（`resolve/main` → `resolve/<commit>`） | `packages/voice/src/manifest.ts`（`TTS_*_REVISION`）、`packages/host/src/voice-download.ts`（`hubResolveUrl`） | `docs/13-tts-revision-pin-plan.md` |
+
+### 4.2 记录在案、暂不落地
+
+| 项 | 上游位置 | 为什么不落地 | 将来什么条件下再看 |
+| --- | --- | --- | --- |
+| **旁路任务不进会话**（翻译/改写直连 `llm.stream`，不碰 `sessionController`） | `packages/host/src/translate.ts`；提交 `00b387c`、`1c795ab` | 我们还没有"翻译/改写"这类快动作入口，抄来是死代码 | 手机或悬浮球要加"选中即翻译/改写"时，直接照这个模式做：不进历史、不背 Computer Use 策略、不传截图 |
+| **非对话任务的麦克风状态机**（`translationBusy` → `translationQuiet` → `beginInteraction()`） | `packages/host/src/voice.ts`、`packages/voice/src/listen.ts`、`packages/voice/src/idle.ts` | 与上一条配套；没有快动作就没有需要保护的状态 | 同上。要点：非对话任务期间 `listenMode = off`；任务结束后停在"只听唤醒词"，用户主动开口（唤醒词、重新固定球、发新话）才解除 |
+| **Harness 0.2.3+ 路由 auth**（`WebRoute` 默认 `auth: 'required'`，helper token 需按路径放行） | `packages/host/src/routes.ts`；提交 `54b3beb` | 我们 peer 仍 pin `@deepseek-ai/dsh-agent 0.1.7-rc.2`，当前 DSH 2.0.23-next 下没触发 | **升级 DSH / `dsh-web-server` 到默认 `required` 的版本时必做**。判据：`webServer.register` 的 `auth` 会不会拦掉 helper 的 `x-dsh-orb-helper` 请求；改法是给 `register` 传 `auth: (req) => helper 白名单 ? 'anonymous' : 'required'`，并把 `peer` 透传给 `rejectionStatus` |
+| **Markdown 渲染**（Mesh 会话里的 Markdown） | `packages/helper/assets/mesh.js`；提交 `efed0cb` | 她的人设明确「不写小标题、不用 Markdown 强调」，手机气泡纯文本够用；引入渲染器反而要处理字号、代码块、复制 | 模型开始输出代码块/清单，或我们要在手机上看长文时 |
+| **圈选卫星球 + 余额**（`lasso.ts`、`balance.ts`，参数 `skin` 4 种 / `position` 8 个方位 / `length` 26–56 / `balance`） | `packages/host/src/lasso.ts`、`balance.ts`、`preferences.ts`；`docs/12-lasso.md` | 桌面端交互项，依赖官方账号服务的余额接口；我们没有卫星球形态的需求 | 想在桌面上做"圈选一块屏幕发给阿岚"时，卫星球的参数设计（贴主球边缘 + 长度可调 + 4 套皮）可以直接借 |
+| **Orb Mesh 多设备互联**（`mesh.ts` 1128 行、托管服务默认 `https://dshorb.top`、手机 mesh join） | `packages/host/src/mesh.ts`；`docs/14-interconnect-prd.md`、`16-v0-plan.md`、`19-v0-decisions.md` | 它是把本体交给第三方托管中转；我们的路是「电脑本体 + SSH 反向隧道 + 局域网直连」，两套拓扑不能混 | 只有在我们放弃自建隧道、愿意用别人的中继服务时才考虑；否则只借它的"设备/会话树" UI 结构 |
+| **后台桌面 Computer Use**（AX-first、每步回新树、1280px 长边 clamp、pixel 模式默认） | `packages/computer-use/src/*`；`docs/13-background-desktop.md`、`20-desktop-cu-handover.md`；提交 `3a89f1f` | 规模大（几十个提交），我们目前只用到前台 Computer Use | 真要让她"自己看屏幕干活"时，先借 1280px clamp + pixel 模式这两个参数，成本最低 |
+| **中文 README 设为默认** | 提交 `2f2aa14`、`eff9591` | 对外文档策略不同；我们已同时维护 `README.md` 与 `README.zh-CN.md` | 不需要 |
+| **Android 客户端方案** | `docs/10-android.md`（上游标注"讨论稿，未实施"） | 它的思路是"Agent 跑在手机上读屏 + a11y 点按"，与我们的"手机是远程客户端、本体在电脑"是两条路 | 只借其中的参数结论：截图长边压到 1280px 控制 token 成本 |
+
+### 4.3 一句话总结
+
+0.3.x 真正的两条新主线（Mesh 托管互联、后台桌面 CU）都不适合我们；对我们有价值的是**工程习惯**而不是功能——把可变引用钉死（TTS commit）、把"非对话任务"和"对话任务"在状态机里分开、以及升 DSH 时先检查路由 auth 默认值。
+
