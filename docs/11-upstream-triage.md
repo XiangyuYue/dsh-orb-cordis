@@ -50,11 +50,12 @@
 > 基线：我们基于 `0655743`（0.2.0），上游当时是 `390363b`（0.3.1），**领先 91 个提交**。
 > 只做"读 diff 后决定抄不抄"，不合分支、不回推。结论分两类：**要落地**（单独写计划书）与**记录在案、暂不落地**。
 
-### 4.1 要落地
+### 4.1 已落地
 
-| 项 | 上游位置 | 计划书 |
-| --- | --- | --- |
-| TTS 模型钉到 Hub commit（`resolve/main` → `resolve/<commit>`） | `packages/voice/src/manifest.ts`（`TTS_*_REVISION`）、`packages/host/src/voice-download.ts`（`hubResolveUrl`） | `docs/13-tts-revision-pin-plan.md` |
+| 项 | 上游位置 | 计划书 / 记录 | 版本 |
+| --- | --- | --- | --- |
+| TTS 模型钉到 Hub commit（`resolve/main` → `resolve/<commit>`） | `packages/voice/src/manifest.ts`（`TTS_*_REVISION`）、`packages/host/src/voice-download.ts`（`hubResolveUrl`） | `docs/13-tts-revision-pin-plan.md` | `0.2.0-dsh.113` |
+| **显示框自动跟随最新内容**（`followBottom` 状态机、ResizeObserver 重贴底、回到底部胶囊、切会话回底） | `packages/helper/assets/shell.js`、`floating.html`、`floating.css`、`tests/shell-render.test.ts`；提交 `60c499a` | `docs/04-addenda.md` §37 | `0.2.0-dsh.114` |
 
 ### 4.2 记录在案、暂不落地
 

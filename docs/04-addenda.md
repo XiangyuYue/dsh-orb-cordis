@@ -493,3 +493,16 @@ asr text          mode=command    text=啊，大飞就退着吧。           ←
 - **测试**:host 新增 `whats-new.test.ts` 覆盖平台/版本/已关闭;`preferences.test.ts` 覆盖写盘、重载、坏文件;`routes.test.ts` 覆盖 snapshot、dismiss、重复 GET、非法 id、旧版本。client 的 `section.test.mjs` 覆盖首次渲染、两个关闭入口、请求体、英文文案、Linux/缺失/错位 id 隐藏和样式表。
 - **验证/打包**:`pnpm typecheck` 通过;`whats-new.test.ts` 2 例、`preferences.test.ts` 新增 1 例、`routes.test.ts` 新增 1 例、`section.test.mjs` 新增 1 例全部通过;全量 `pnpm test` 527 例,524 过,3 个失败仍是既有环境问题(`deferred-install` 拉未发布的 `dsh-orb@0.2.0`、macOS `say`、voice EPIPE)。`pnpm build`、`pnpm --filter dsh-orb run pack` 通过;新包 `dsh-orb-0.2.0.tgz` 59,826,634 B,SHA-256 `cdf25778…28f4c72e`,解包确认 `client.js` 含 `dsh-orb-set-whats-new`、`dist/host/index.js` 含 `whats-new/dismiss` 与 `orb-whats-new.json`,版本仍为 0.2.0。本轮未做真机设置页截图,以 host/client 测试与解包校验为准;卡片渲染、两个关闭入口和请求体由 client 测试覆盖。
 - **边界/未做**:按 profile、按版本各一次;0.2.1 若有新公告,改 `WHATS_NEW_VERSION` 和 client 文案 id 即可,0.2.0 的关闭不影响。用户如果从不打开设置页就不会看到——这是「只在设置页显示」的直接结果。不做导航角标、toast、自动打开设置页。
+
+## 37. 显示框自动跟随最新内容（移植上游 60c499a）(2026-11-24)
+
+问题：显示框的滚动只有一句 `nearBottom = scrollHeight - scrollTop - clientHeight < 120`，然后每帧把 `scrollTop` 设到 `scrollHeight`。三个可复现的毛病：代码高亮、KaTeX、图片、输入框变高这类**帧后布局**不会重新贴底，最新一行落在折叠线以下；用户上滚看历史时没有任何"回到底部"的入口；切会话会继承上一段的滚动位置。上游 2026-11-03 的 `60c499a` 正是修这个，本仓库只移植这一个提交，其余 0.3.x 的 helper 改动（Mesh 窗口、后台桌面 CU、划词、圈选）一律不引入。
+
+- **状态机**：`followBottom` 代替每帧推算；`programmaticScrollUntil` 时间窗把"我们自己写的滚动"排除在"用户上滚"之外，否则贴底动作会被自己的 scroll 事件判成用户离开底部。
+- **帧后布局**：`ResizeObserver` 同时观察 transcript 和每个内容块；`positionJumpToLatest()` 跟着重算位置，`followBottom` 为真时才 `scheduleScrollToLatest()`。
+- **强制贴底**：发送、以及任何新用户消息（`item.kind === 'user'`）都调 `pinToLatest()`，即使此前停在旧内容上。
+- **回到底部胶囊**：`floating.html` 新增 `#transcript-jump`，`floating.css` 加 29 行样式；位置由 shell.js 按 transcript 的 `offset*` 算，面板缩放时不二次叠加 transform。上滚时出现，点击或滚回底部消失。
+- **切会话**：`programmaticScrollUntil = 0` 并回底，不再继承上一段的滚动位置。
+- **分叉处理**：用 `git apply -3` 三方合并，4 处冲突逐个收——中英文案只取 `jumpToLatest`（`localBadge*` 属于划词功能，不引入）；两处发送点保留我们的 `api.send(payload)` 单参签名，只加 `pinToLatest()`，不引入 `lassoId` / `clearLassoChip()`。
+- **验证**：`node --check` 通过；helper 测试 124/124；`packages/helper` 的 `tsc --noEmit` 干净；新守卫用例断言 `nearBottom` 已消失、`pinToLatest()` 与 `api.send` 相邻、`new ResizeObserver` 存在。
+- **产物/边界**：`0.2.0-dsh.114`，安装后 `dist/helper/assets/shell.js` 含 `function pinToLatest` 与 `transcript-jump`，需重启 DSH 生效。没有引入划词/圈选，所以上游同批的翻译块强制贴底、`lassoId` 传参没有跟；将来加划词时要补回这几行。
