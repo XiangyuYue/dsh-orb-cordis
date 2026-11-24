@@ -41,6 +41,7 @@
 
 ### 已完成
 
+- **TTS 模型钉到 Hub commit（2026-11-24，`0.2.0-dsh.113`，借鉴上游 0.3.x）**：下载 URL 从 `resolve/main` 改成 `resolve/<commit>`，三个修订号写在 `packages/voice/src/manifest.ts`（`TTS_ZH_REVISION` / `TTS_EN_REVISION` / `TTS_VOCODER_REVISION`），`voice-download.ts` 新增 `hubResolveUrl()` 并把 `revision` 串到 `downloadHubFile()`。动机：`main` 是可变引用，上游重传同名文件会让摘要校验失败。落地前逐个 `curl -I -L` 验证三个文件都是 200 且字节数与下载器一致；计划书与实施记录见 `docs/13-tts-revision-pin-plan.md`，上游其它能力的取舍见 `docs/11-upstream-triage.md` §四。
 - **手机端语音播报 + 后台通知（2026-11-24，宿主 0.2.0-dsh.112 / 应用 1.0.1）**：宿主新增 `mobile-audio.ts`（`MobileAudioOutbox`，宿主单调序号、PCM16 单声道 WAV，最近 24 段 / 12 MiB），`voice.ts` 的 `mirrorAudio()` 把**正在播放的同一份 PCM** 镜像给手机（通义只在 `onDone` 后镜像，停止/出错的句子不发），`mobile.ts` 增加 `voice-audio` / `voice-audio-stop` 事件与 `GET /audio/<seq>.wav`（Bearer 或 query token，401/404 分明）。手机端 `VoicePlayer.ets` 下载到沙箱后 `AVPlayer.fdSrc` 顺序播放，`ReplyNotifier.ets` 在后台发本地通知（ID 1001、只显示「她回复了」），`module.json5` 加 `dataTransfer`/`audioPlayback` 后台模式与 `KEEP_BACKGROUND_RUNNING`。真机验证：能出声、后台收到通知、回应用后通知清除；**没有 Push Kit，杀进程后收不到**。细节和三个坑（`ForEach` 键导致流式截断、键盘 `OFFSET` 顶飞、`personaName` 与人设正文不一致）见 `docs/12-mobile.md`。
 - **Windows 本地常驻 + 公网中继（2026-11-22，2026-11-24 复验）**：`D:\dsh-home\dsh-orb\mobile-deploy` 下有计划任务 `AlanMobileLocal`、受限反向隧道（只允许 `127.0.0.1:17381`）、单实例 Mutex、指数退避重连和状态查询；说明见 `deploy/alan-relay/LOCAL-WINDOWS.md`。2026-11-24 复验：任务重新拉起后服务器侧 `127.0.0.1:17381` 有监听。公网 `alan.evanyuepersonalagent.site` 仍不可用，但服务器侧是好的：80/443 由 `alan-caddy`（caddy v2.11.9 改名，跑在 `alan-relay` 的 systemd --user 下，配置 `/var/www/alan/config/Caddyfile`）占用，系统级没有 caddy 属正常；真正原因是 ClientHello 之后约 16 ms 收到 TCP RST，`example.com`、`google.com` 和境外节点同样被 reset，指向未备案域名的 SNI 入站过滤（腾讯云上海，`*.site` 未备案），另有 ufw 未放行 `80/tcp` 的配置缺口。详细取证与可选出路（备案 / 海外机器 / Cloudflare Tunnel / 非标准端口）见 `deploy/alan-relay/LOCAL-WINDOWS.md`。
 - **手机端第一版（2026-11-21）**：`packages/host/src/mobile.ts` 是独立 WebSocket 网关，令牌鉴权，复用 `OrbRuntime` 的会话/记忆/流式块；`apps/alan-mobile` 是 HarmonyOS NEXT / API 26 原生工程，当前只做同一 Wi-Fi 下的文字聊天、历史快照、停止和重连。启用文件是 profile 的 `orb-mobile.json`；部署和边界见 `docs/12-mobile.md`。2026-11-22 已用本机 DevEco 26.0.1 / SDK 26.0.1 / hvigor 6.26.20 跑通签名 `assembleHap`，并在 Mate 60（API 26）安装、连接和完成一次真实问答；兼容下限 26.0.0、目标 26.0.1，签名配置 `.sign/` 不进 Git/源码包。
@@ -153,7 +154,6 @@
 
 ### 待办
 
-0. **TTS 模型钉到 Hub commit**（借鉴上游 0.3.x）：现在下载仍走 `resolve/main`，上游重传过一次就校验失败。计划书见 `docs/13-tts-revision-pin-plan.md`，落地要升 `0.2.0-dsh.113` 并重启 DSH。上游 0.3.x 其它能力的取舍见 `docs/11-upstream-triage.md` §四。
 1. 端到端试听：确认通义（`qwen` / Bella）真能出声、首字延迟符合预期；肥鱼切回后用于朗读。DSH 需重启或设置页重存一次才吃新配置。
 2. **语音输入换成 DSH 同款 ASR**：现在识别在语音子进程里用 sherpa 跑 DSH 那份 SenseVoice 文件；待用户确认是「只换模型」还是「改调 `ctx.speechToText`」。唤醒词必须留在子进程。
 3. 设置页「插件更新」卡片彻底移除（之前隐藏会挂两个用例，需先改用例）。

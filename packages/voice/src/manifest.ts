@@ -51,14 +51,31 @@ export const WAKE_MODEL_BYTES = 9_024_132
 
 /**
  * The Matcha engines and their vocoder are fetched file by file from the
- * Hugging Face Hub. Repository trees are immutable, so one pinned digest per
- * model stays valid, and the domestic mirror serves the same bytes as
- * huggingface.co. `hf-mirror` goes first because GitHub is unreachable from
- * mainland China while that mirror runs at several MB/s there.
+ * Hugging Face Hub. A commit's tree is immutable, but `main` is a moving ref:
+ * upstream re-exported both Matcha packages more than once without renaming
+ * them, so a fresh install kept downloading bytes the pinned digest list had
+ * never seen. Every URL therefore resolves a pinned commit, never `main`, and
+ * the domestic mirror serves the same bytes as huggingface.co. `hf-mirror`
+ * goes first because GitHub is unreachable from mainland China while that
+ * mirror runs at several MB/s there.
+ *
+ * Bumping a revision is a deliberate release step: change the commit here,
+ * update the accepted digests if the file really changed, and smoke-test
+ * synthesis. Never point these back at `main`.
  */
 export const TTS_ZH_REPO = 'csukuangfj/matcha-icefall-zh-baker'
 export const TTS_EN_REPO = 'csukuangfj/matcha-icefall-en_US-ljspeech'
 export const TTS_VOCODER_REPO = 'k2-fsa/sherpa-onnx-models'
+
+/**
+ * The 2026-10-24 builds, the same files an already installed folder holds.
+ * Verified through hf-mirror: `resolve/<commit>/model-steps-3.onnx` answers
+ * 200 with 75624188 / 74157257 bytes and the vocoder with 53884024 bytes,
+ * matching the sizes the downloader checks before hashing.
+ */
+export const TTS_ZH_REVISION = '4ddc32d1724e5ea167116096b860de07b8dcb781'
+export const TTS_EN_REVISION = 'be5535c9e754d0dfd3ab66dac34f78c5b5d66d50'
+export const TTS_VOCODER_REVISION = 'bee11a0c31f3054fa7e73752e59f50d1e05340af'
 
 export const TTS_ORIGINS = ['https://hf-mirror.com', 'https://huggingface.co'] as const
 

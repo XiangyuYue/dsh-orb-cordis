@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { WAKE_MODEL_NPM_MIRROR, WAKE_MODEL_NPM_OFFICIAL, WAKE_MODEL_SHA256, WAKE_MODEL_URL } from '@dsh-orb/voice/manifest'
-import { VoiceDownloads, wakeModelSources } from '../src/voice-download.ts'
+import { TTS_EN_REVISION, TTS_VOCODER_REVISION, TTS_ZH_REVISION, WAKE_MODEL_NPM_MIRROR, WAKE_MODEL_NPM_OFFICIAL, WAKE_MODEL_SHA256, WAKE_MODEL_URL } from '@dsh-orb/voice/manifest'
+import { hubResolveUrl, VoiceDownloads, wakeModelSources } from '../src/voice-download.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'orb-voice-download-'))
 after(() => { rmSync(root, { recursive: true, force: true }) })
@@ -111,5 +111,40 @@ describe('voice model download', () => {
     assert.equal(downloads.view().asr.error, 'download unavailable')
     assert.equal(ready, 0)
     assert.equal(prepares, 1)
+  })
+})
+
+describe('pinned Hub revisions', () => {
+  it('resolves a commit, never the moving main ref', () => {
+    const url = hubResolveUrl(
+      'https://hf-mirror.com',
+      'csukuangfj/matcha-icefall-zh-baker',
+      TTS_ZH_REVISION,
+      'model-steps-3.onnx',
+    )
+    assert.equal(
+      url,
+      `https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/${TTS_ZH_REVISION}/model-steps-3.onnx`,
+    )
+    assert.equal(url.includes('/resolve/main/'), false)
+  })
+
+  it('keeps path separators and encodes each segment on its own', () => {
+    const url = hubResolveUrl(
+      'https://huggingface.co',
+      'k2-fsa/sherpa-onnx-models',
+      TTS_VOCODER_REVISION,
+      'vocoder-models/vocos 22khz/univ.onnx',
+    )
+    assert.equal(
+      url,
+      `https://huggingface.co/k2-fsa/sherpa-onnx-models/resolve/${TTS_VOCODER_REVISION}/vocoder-models/vocos%2022khz/univ.onnx`,
+    )
+  })
+
+  it('pins all three repositories to a full commit id', () => {
+    for (const revision of [TTS_ZH_REVISION, TTS_EN_REVISION, TTS_VOCODER_REVISION]) {
+      assert.match(revision, /^[0-9a-f]{40}$/)
+    }
   })
 })

@@ -1,6 +1,6 @@
 # 计划书：把 TTS 模型钉到 Hub commit（借鉴上游 0.3.x）
 
-> 状态：待实施。上游参考 `390363b`（0.3.1）的 `packages/voice/src/manifest.ts` 与 `packages/host/src/voice-download.ts`。
+> 状态：**已实施（2026-11-24，`0.2.0-dsh.113`）**。上游参考 `390363b`（0.3.1）的 `packages/voice/src/manifest.ts` 与 `packages/host/src/voice-download.ts`。
 > 本计划只改我们自己的 `local/orb-build`，不回推上游、不合并上游分支。
 
 ## 1. 要解决的问题
@@ -109,3 +109,11 @@ export const TTS_VOCODER_REVISION = 'bee11a0c31f3054fa7e73752e59f50d1e05340af'
 - 不改摘要接受列表的顺序与内容（除了将来真的换 commit 时的显式评审）。
 - 不引入"自动检查上游新版本"的逻辑（我们的更新探测本来就是关的，`DSH_ORB_ALLOW_UPDATE=1` 是唯一逃生口）。
 - 不把 ASR/唤醒词一起改，避免把一次低风险改动扩大成下载框架重写。
+## 9. 实施记录（2026-11-24）
+
+- `packages/voice/src/manifest.ts`：新增 `TTS_ZH_REVISION = 4ddc32d1…`、`TTS_EN_REVISION = be5535c9…`、`TTS_VOCODER_REVISION = bee11a0c…`，并把原注释改成"commit 不可变、`main` 会动、换版本是发布步骤"。
+- `packages/host/src/voice-download.ts`：新增 `hubResolveUrl(base, repo, revision, path)`；`TtsPart` 带 `revision`；`downloadHubFile()` 多接一个 `revision` 并用 `hubResolveUrl` 拼 URL。全仓 `resolve/main` 已清零。
+- 落地前逐个 `curl -I -L` 验证钉住的三个文件：都是 200，`content-length` 与下载器检查值一致（75,624,188 / 74,157,257 / 53,884,024）。
+- 测试：`packages/host/tests/voice-download.test.ts` 新增 3 条（钉 commit 而非 main、路径分段编码、三个修订号都是 40 位十六进制），该文件 9/9 通过；`packages/voice/tests/*` + `voice-models` + `voice-download` 合计 113 通过 / 0 失败 / 6 跳过；两个包的 `tsc --noEmit` 干净。
+- 版本与产物：`0.2.0-dsh.113` 已打包并装进 desktop profile；安装后 `dist/host` 含 `4ddc32d1…`、不含 `resolve/main`。
+- 待用户手动重启 DSH 后生效；现有模型文件不触发重下，行为与之前一致。
