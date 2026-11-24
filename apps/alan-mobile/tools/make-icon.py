@@ -1,7 +1,10 @@
-"""Draw the 阿岚 launcher icon: a glowing orb wrapped by a thin orbit, on an indigo-violet field.
+"""Derive the 阿岚 launcher icons from tools/app-icon-source.png.
 
-Everything is rendered as a numpy distance field at 2x and downsampled, so the circle and the
-orbit get clean antialiased edges without relying on PIL's aliased ellipse rasterizer.
+The source art comes with its own rounded corners (transparent outside the squircle).
+HarmonyOS then masks the icon with its own squircle, so shipping that file as-is leaves
+four transparent wedges under the mask. This script fits the background gradient on the
+opaque border ring and extrapolates it over the transparent corners, so the artwork is
+full-bleed, then emits 512x512 PNGs into both resource directories.
 """
 
 from __future__ import annotations
@@ -10,71 +13,69 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
-SIZE = 1024
-SUPERSAMPLE = 2
-TOP = np.array([0x4B, 0x4F, 0xE0], dtype=np.float32)
-BOTTOM = np.array([0xA0, 0x6B, 0xF0], dtype=np.float32)
-SPHERE_RADIUS = 0.225   # of the half canvas
-ORBIT_RX = 0.47         # ellipse half axes, normalized
-ORBIT_RY = 0.175
-ORBIT_TILT_DEG = -19.0
-ORBIT_WIDTH = 0.0075    # half thickness
+SIZE = 512
+# The artwork only lives near the centre, so the outer fifth of the frame is pure background.
+RING_START = 0.74
 
 
-def smoothstep(edge0: float, edge1: float, value: np.ndarray) -> np.ndarray:
-    t = np.clip((value - edge0) / (edge1 - edge0), 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
+def design(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Basis for a smooth 2-D surface: a gradient with a gentle vignette needs 4th order."""
+    return np.stack(
+        [np.ones_like(x), x, y, x * x, y * y, x * y,
+         x ** 3, y ** 3, x * x * y, x * y * y,
+         x ** 4, y ** 4, x ** 2 * y ** 2],
+        axis=-1,
+    )
 
 
-def render() -> Image.Image:
-    size = SIZE * SUPERSAMPLE
-    y, x = np.mgrid[0:size, 0:size].astype(np.float32)
-    cx = cy = (size - 1) / 2.0
-    dx = (x - cx) / (size / 2.0)
-    dy = (y - cy) / (size / 2.0)
-    radius = np.sqrt(dx * dx + dy * dy)
-
-    # Background: diagonal gradient, eased so the middle does not read as a flat band.
-    t = (x + y) / (2.0 * (size - 1))
-    t = t * t * (3.0 - 2.0 * t)
-    rgb = TOP[None, None, :] + (BOTTOM - TOP)[None, None, :] * t[:, :, None]
-    rgb *= (1.0 - 0.10 * np.clip(radius / 1.35, 0.0, 1.0) ** 2)[:, :, None]
-
-    # Glow behind the orb: this is what makes it read as a light source.
-    glow = np.exp(-((radius / 0.52) ** 2)) * 0.20
-    rgb = rgb + (255.0 - rgb) * glow[:, :, None]
-
-    # Orbit: rotated ellipse ring, drawn first so the sphere covers the part behind it.
-    angle = np.deg2rad(ORBIT_TILT_DEG)
-    u = dx * np.cos(angle) + dy * np.sin(angle)
-    v = -dx * np.sin(angle) + dy * np.cos(angle)
-    ellipse = (u / ORBIT_RX) ** 2 + (v / ORBIT_RY) ** 2
-    # Distance to the ellipse in normalized units, good enough for a thin constant-width ring.
-    ring_distance = (np.sqrt(ellipse) - 1.0) * min(ORBIT_RX, ORBIT_RY)
-    ring = (1.0 - smoothstep(ORBIT_WIDTH * 0.7, ORBIT_WIDTH * 1.45, np.abs(ring_distance))) * 0.92
-    rgb = rgb + (255.0 - rgb) * ring[:, :, None]
-
-    # The sphere: white, with the form carried by a gentle shade toward the lower rim.
-    sphere = 1.0 - smoothstep(SPHERE_RADIUS - 0.0016, SPHERE_RADIUS + 0.0016, radius)
-    inner = np.clip(radius / SPHERE_RADIUS, 0.0, 1.0)
-    form = 1.0 - 0.055 * inner ** 2 - 0.075 * np.clip((dy / SPHERE_RADIUS + 1.0) / 2.0, 0.0, 1.0) ** 1.6
-    sphere_color = 255.0 * form
-    rgb = rgb * (1.0 - sphere[:, :, None]) + sphere_color[:, :, None] * sphere[:, :, None]
-
-    image = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB")
-    return image.resize((SIZE, SIZE), Image.LANCZOS)
+def flatten(im: Image.Image) -> Image.Image:
+    """Fill every transparent pixel with the background gradient around it."""
+    rgba = np.array(im.convert("RGBA"))
+    height, width = rgba.shape[:2]
+    # Only fully opaque pixels carry real colour: the source's anti-aliased squircle rim is
+    # straight-alpha black, so keeping it would draw a dark arc around the icon.
+    opaque = (rgba[:, :, 3] >= 254).astype(np.uint8) * 255
+    known = np.array(Image.fromarray(opaque).filter(ImageFilter.MinFilter(5))) > 0
+    if known.all():
+        return im.convert("RGB")
+    yy, xx = np.mgrid[0:height, 0:width]
+    xn = (xx - (width - 1) / 2.0) / (width / 2.0)
+    yn = (yy - (height - 1) / 2.0) / (height / 2.0)
+    ring = known & (np.maximum(np.abs(xn), np.abs(yn)) > RING_START)
+    basis_all = design(xn, yn)
+    basis_ring = design(xn[ring], yn[ring])
+    filled = rgba[:, :, :3].astype(np.float32).copy()
+    for channel in range(3):
+        samples = rgba[:, :, channel][ring].astype(np.float32)
+        coefficients, *_ = np.linalg.lstsq(basis_ring, samples, rcond=None)
+        predicted = (basis_all @ coefficients).astype(np.float32)
+        filled[:, :, channel] = np.where(known, filled[:, :, channel], predicted)
+    # A hair of blur along the old squircle edge hides the transition between real and
+    # extrapolated pixels; it never touches the artwork itself.
+    blurred = np.array(
+        Image.fromarray(np.clip(filled, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2.0))
+    ).astype(np.float32)
+    band = np.array(
+        Image.fromarray((~known).astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(9))
+    ) > 0
+    filled = np.where(band[:, :, None], blurred, filled)
+    return Image.fromarray(np.clip(filled, 0, 255).astype(np.uint8), mode="RGB")
 
 
-def main(targets: list[Path]) -> int:
-    icon = render()
+def main(source: Path, targets: list[Path]) -> int:
+    if not source.exists():
+        print(f"missing source: {source}", file=sys.stderr)
+        return 1
+    icon = flatten(Image.open(source)).resize((SIZE, SIZE), Image.LANCZOS)
     for target in targets:
         target.parent.mkdir(parents=True, exist_ok=True)
-        icon.resize((512, 512), Image.LANCZOS).save(target, format="PNG", optimize=True)
+        icon.save(target, format="PNG", optimize=True)
         print(f"wrote {target}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main([Path(argument) for argument in sys.argv[1:]]))
+    root = Path(__file__).resolve().parent
+    sys.exit(main(root / "app-icon-source.png", [Path(argument) for argument in sys.argv[1:]]))

@@ -55,7 +55,13 @@ import { publishScreenOwner } from './screen-owner.ts'
 import { selectModelKeepDefault } from './select-model.ts'
 import { createForegroundMemory } from './windows-foreground.ts'
 import { EMPTY_UPDATE_STATE, type UpdateChecker, type UpdateState } from './update.ts'
-import { MobileGateway, readMobileSettings, type MobileAttachment, type MobileMessage } from './mobile.ts'
+import {
+  MobileGateway,
+  readMobileSettings,
+  type MobileAttachment,
+  type MobileBlockAttachment,
+  type MobileMessage,
+} from './mobile.ts'
 import { MobileAudioOutbox, type MobileAudioClip } from './mobile-audio.ts'
 
 /**
@@ -358,6 +364,8 @@ export class OrbRuntime {
   private readonly buffers = new Map<Socket, string>()
   private readonly blocks = new Map<string, BlockMessage>()
   private readonly blockOrder: string[] = []
+  /** Attachments per user block, so the phone can draw the photo instead of reading a label. */
+  private readonly blockAttachments = new Map<string, readonly MobileBlockAttachment[]>()
   private pending: PendingQuestion | undefined
   private questionBody: readonly ShownQuestion[] | undefined
   private turnRunning = false
@@ -387,7 +395,7 @@ export class OrbRuntime {
   /** Bumped every time a turn starts; stopTurn uses it to spot a turn that replaced its own. */
   private turnEpoch = 0
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
-  private pendingPrompt: { text: string; key: string; sessionId?: string; attachments: readonly MobileAttachment[] } | undefined
+  private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[] } | undefined
   /** Steps whose first tool-call delta already told voice that the preceding text was mid-turn. */
   private readonly toolVoiceSteps = new Set<string>()
   private child: ChildProcess | undefined
@@ -946,13 +954,17 @@ export class OrbRuntime {
   private async onPrompt(text: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return
+    // Store the attachments first: the durable ids are what let the phone redraw the message as a
+    // photo instead of the `[图片] 文件名` line, and they survive a reconnect.
+    const prepared = await this.prepareAttachments(attachments)
     // A typed send (or the page's command-mode voice prompt) is the newest intent. It
     // preempts a running turn, or a previous voice command still waiting for its turn/end.
     const key = `user:${randomUUID()}`
     // The bubble is what the phone reads back after a reconnect, so an image or a document
     // must leave a trace even when the sender typed nothing.
     this.block(key, 'user', attachmentBubble(trimmed, attachments), false, 'set')
-    await this.preempt(trimmed, key, attachments)
+    if (prepared.view.length > 0) this.blockAttachments.set(key, prepared.view)
+    await this.preempt(trimmed, key, prepared.parts)
   }
 
   /**
@@ -1138,7 +1150,7 @@ export class OrbRuntime {
   }
 
   /** Start one new turn on the current session. The caller owns the user bubble. */
-  private async submitPrompt(rawTrimmed: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
+  private async submitPrompt(rawTrimmed: string, parts: readonly PromptPart[] = []): Promise<void> {
     // 幂等：同一句话被重复提交时，不要把记忆前缀再叠一层。
     const trimmed = this.stripMemoryPrefix(rawTrimmed)
     this.lastPromptText = trimmed
@@ -1177,7 +1189,7 @@ export class OrbRuntime {
         mode: 'queue',
         content: [
           { type: 'text', text: this.pendingMemoryPrefix + trimmed },
-          ...await this.attachmentParts(attachments),
+          ...parts,
         ],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, new AbortController().signal)
@@ -1194,17 +1206,17 @@ export class OrbRuntime {
    * 一句最新的用户命令：停掉旧轮和旧语音，等旧轮真正结束后，把这句话当成新消息另起一轮。
    * 打字、语音命令和插话都走这里；旧轮还在跑时不能立刻开始下一轮（官方要求同一会话只有一轮）。
    */
-  private async preempt(trimmed: string, key: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
+  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = []): Promise<void> {
     // The latest command wins while the old turn is being stopped.
     this.settlePendingPrompt()
     this.voice.activity()
 
     if (!this.turnRunning || this.sessionId === undefined) {
-      await this.submitPrompt(trimmed, attachments)
+      await this.submitPrompt(trimmed, parts)
       return
     }
 
-    const pending = { text: trimmed, key, sessionId: this.sessionId, attachments }
+    const pending = { text: trimmed, key, sessionId: this.sessionId, parts }
     this.pendingPrompt = pending
     // Stop the old speaker immediately, before cancel() and the eventual turn/end. The
     // remaining old-turn text stays muted until beginTurn rebuilds the queue.
@@ -1243,7 +1255,7 @@ export class OrbRuntime {
       this.dropBlock(pending.key)
       return
     }
-    void this.submitPrompt(pending.text, pending.attachments)
+    void this.submitPrompt(pending.text, pending.parts)
   }
 
   /** Drop a waiting command because a newer input or a stop replaced it. */
@@ -1255,32 +1267,92 @@ export class OrbRuntime {
   }
 
   /**
-   * Turn phone uploads into prompt content the controller admits: an image travels as
-   * base64 and is stored during admission, a document is stored verbatim first so the
-   * message can cite its durable id.
+   * Turn phone uploads into both prompt content and the metadata a bubble needs.
+   *
+   * An image is stored here so its durable id is known *before* the message is built; the
+   * controller stores the same bytes again during admission, which is harmless because the
+   * store is content addressed — the second write lands on the same object.
    */
-  private async attachmentParts(attachments: readonly MobileAttachment[]): Promise<PromptPart[]> {
+  private async prepareAttachments(
+    attachments: readonly MobileAttachment[],
+  ): Promise<{ view: MobileBlockAttachment[]; parts: PromptPart[] }> {
+    const view: MobileBlockAttachment[] = []
     const parts: PromptPart[] = []
     for (const item of attachments) {
+      const store = this.attachmentStore()
       if (item.kind === 'image') {
-        parts.push({ type: 'image', mediaType: item.mediaType, data: item.data.toString('base64'), name: item.name })
+        const data = item.data.toString('base64')
+        parts.push({ type: 'image', mediaType: item.mediaType, data, name: item.name })
+        const saved = store === undefined ? undefined : await store.saveImage({
+          data: item.data,
+          mediaType: item.mediaType,
+          name: item.name,
+        }).catch(() => undefined)
+        if (saved !== undefined) {
+          view.push({
+            kind: 'image',
+            attachmentId: String(saved.attachmentId),
+            mediaType: saved.mediaType,
+            width: saved.width,
+            height: saved.height,
+            name: saved.name ?? item.name,
+            bytes: saved.bytes,
+          })
+        }
         continue
       }
-      const store = this.attachmentStore()
-      if (!store) throw new Error('宿主没有附件存储，暂时收不了文件。')
+      if (store === undefined) throw new Error('宿主没有附件存储，暂时收不了文件。')
       const saved = await store.saveFile({ data: item.data, name: item.name })
       parts.push({ type: 'file', attachment: saved })
+      view.push({
+        kind: 'file',
+        attachmentId: String(saved.attachmentId),
+        mediaType: item.mediaType,
+        name: saved.name,
+        bytes: saved.bytes,
+      })
     }
-    return parts
+    return { view, parts }
   }
 
   /** The durable attachment service, present on every Host that can take an image. */
   private attachmentStore(): {
+    saveImage(input: { data: Uint8Array; mediaType: string; name?: string }): Promise<{
+      attachmentId: unknown
+      mediaType: string
+      bytes: number
+      width: number
+      height: number
+      name?: string
+    }>
     saveFile(input: { data: Uint8Array; name?: string }): Promise<{ attachmentId: unknown; name: string; bytes: number }>
   } | undefined {
     return this.ctx.get('attachments') as {
+      saveImage(input: { data: Uint8Array; mediaType: string; name?: string }): Promise<{
+        attachmentId: unknown
+        mediaType: string
+        bytes: number
+        width: number
+        height: number
+        name?: string
+      }>
       saveFile(input: { data: Uint8Array; name?: string }): Promise<{ attachmentId: unknown; name: string; bytes: number }>
     } | undefined
+  }
+
+  /** Read one stored object back for the phone; the id is a content hash, never a path. */
+  private readAttachment(attachmentId: string): { mediaType: string; data: Buffer } | undefined {
+    const match = /^sha256:([a-f0-9]{64})$/.exec(attachmentId)
+    if (!match) return undefined
+    const hex = match[1] as string
+    const path = dshHomePath('attachments', 'v1', 'objects', hex.slice(0, 2), hex)
+    if (!existsSync(path)) return undefined
+    try {
+      const data = readFileSync(path)
+      return { mediaType: sniffMediaType(data), data }
+    } catch {
+      return undefined
+    }
   }
 
   private async ensureSession(): Promise<string> {
@@ -1445,6 +1517,7 @@ export class OrbRuntime {
         },
         snapshot: () => this.mobileSnapshot(),
         prompt: (text, attachments) => this.onPrompt(text, attachments),
+        readAttachment: (attachmentId) => this.readAttachment(attachmentId),
         stop: async () => {
           if (this.sessionId && this.turnRunning) await this.stopTurn(this.turnEpoch)
         },
@@ -1488,6 +1561,7 @@ export class OrbRuntime {
       if (!item || (item.kind !== 'user' && item.kind !== 'assistant' && item.kind !== 'notice')) continue
       const text = item.kind === 'user' ? this.stripMemoryPrefix(item.text) : item.text
       if (text.trim() === '') continue
+      const attachments = item.kind === 'user' ? this.blockAttachments.get(item.key) : undefined
       messages.push({
         key: item.key,
         kind: item.kind,
@@ -1495,6 +1569,7 @@ export class OrbRuntime {
         running: item.running,
         ...(item.response ? { response: true } : {}),
         ...(item.interrupted ? { interrupted: true } : {}),
+        ...(attachments === undefined ? {} : { attachments }),
       })
     }
     return { sessionId: this.sessionId ?? null, running: this.turnRunning, messages, audio: this.mobileAudio?.list() ?? [] }
@@ -1593,8 +1668,13 @@ export class OrbRuntime {
       if (sourceKind === 'user' || sourceKind === undefined) {
         if (!this.replaying) return
         const text = userText(data)
-        if (!text.trim()) return
-        this.block(`user:${seq}`, 'user', text, false, 'set')
+        // A photo sent without a caption has no text of its own: the stored message is an
+        // image part only, so without this the message would vanish from the transcript.
+        const attachments = attachmentsOf(asRecord(data)?.content)
+        if (!text.trim() && attachments.length === 0) return
+        const key = `user:${seq}`
+        this.block(key, 'user', attachmentLabelOf(text, attachments), false, 'set')
+        if (attachments.length > 0) this.blockAttachments.set(key, attachments)
         return
       }
       // The code_agent completion report is the only notice the ball shows as
@@ -1791,6 +1871,7 @@ export class OrbRuntime {
 
   /** Remove one block everywhere: map, order, and the ball's DOM. */
   private dropBlock(key: string): void {
+    this.blockAttachments.delete(key)
     if (!this.blocks.delete(key)) return
     const at = this.blockOrder.indexOf(key)
     if (at >= 0) this.blockOrder.splice(at, 1)
@@ -2145,7 +2226,9 @@ export class OrbRuntime {
     const record = asRecord(message)
     if (record?.type === 'block' && record.kind === 'user' && typeof record.text === 'string') {
       const text = this.stripMemoryPrefix(record.text)
-      if (text.trim() !== '') this.mobile.publish({ ...record, text })
+      const attachments = typeof record.key === 'string' ? this.blockAttachments.get(record.key) : undefined
+      const payload = attachments === undefined ? { ...record, text } : { ...record, text, attachments }
+      if (text.trim() !== '') this.mobile.publish(payload)
       return
     }
     this.mobile.publish(message)
@@ -3097,9 +3180,55 @@ export class OrbRuntime {
  * leave a visible trace, because a later reconnect rebuilds the transcript from these blocks.
  */
 function attachmentBubble(text: string, attachments: readonly MobileAttachment[]): string {
+  return attachmentLabelOf(text, attachments)
+}
+
+/** The label lines a bubble carries for its media; also what replay rebuilds them from. */
+function attachmentLabelOf(text: string, attachments: readonly { kind: string; name?: string }[]): string {
   if (attachments.length === 0) return text
-  const labels = attachments.map((item) => (item.kind === 'image' ? `[图片] ${item.name}` : `[文件] ${item.name}`))
+  const labels = attachments.map((item) => `${item.kind === 'image' ? '[图片]' : '[文件]'} ${item.name ?? '附件'}`)
   return text === '' ? labels.join('\n') : `${text}\n${labels.join('\n')}`
+}
+
+/** Attachments one stored user message cites, so a replay can draw them again. */
+function attachmentsOf(content: unknown): MobileBlockAttachment[] {
+  if (!Array.isArray(content)) return []
+  const items: MobileBlockAttachment[] = []
+  for (const part of content) {
+    const record = asRecord(part)
+    const ref = record === undefined ? undefined : asRecord(record.attachment)
+    if (!record || !ref || typeof ref.attachmentId !== 'string') continue
+    if (record.type === 'image') {
+      items.push({
+        kind: 'image',
+        attachmentId: ref.attachmentId,
+        ...(typeof ref.mediaType === 'string' ? { mediaType: ref.mediaType } : {}),
+        ...(typeof ref.width === 'number' ? { width: ref.width } : {}),
+        ...(typeof ref.height === 'number' ? { height: ref.height } : {}),
+        ...(typeof ref.name === 'string' ? { name: ref.name } : {}),
+        ...(typeof ref.bytes === 'number' ? { bytes: ref.bytes } : {}),
+      })
+      continue
+    }
+    if (record.type === 'file') {
+      items.push({
+        kind: 'file',
+        attachmentId: ref.attachmentId,
+        ...(typeof ref.name === 'string' ? { name: ref.name } : {}),
+        ...(typeof ref.bytes === 'number' ? { bytes: ref.bytes } : {}),
+      })
+    }
+  }
+  return items
+}
+
+/** Content type from the leading bytes; the stored object carries no metadata of its own. */
+function sniffMediaType(data: Buffer): string {
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'image/png'
+  if (data.length >= 6 && data.subarray(0, 3).toString('latin1') === 'GIF') return 'image/gif'
+  if (data.length >= 12 && data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
+  return 'application/octet-stream'
 }
 
 /** Per-profile Chromium data so desktop and `dsh web` do not share one lock. */

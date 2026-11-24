@@ -29,6 +29,8 @@ async function nextJson(socket: WebSocket): Promise<Record<string, unknown>> {
   return JSON.parse(data.toString()) as Record<string, unknown>
 }
 
+const PHOTO_ID = `sha256:${'a'.repeat(64)}`
+
 async function boot() {
   const root = mkdtempSync(join(tmpdir(), 'orb-mobile-'))
   roots.push(root)
@@ -54,6 +56,9 @@ async function boot() {
       snapshot = { ...snapshot, messages: [...snapshot.messages, { key: `user:${text}`, kind: 'user', text, running: false }] }
     },
     stop: async () => { stops++ },
+    readAttachment: (attachmentId) => attachmentId === PHOTO_ID
+      ? { mediaType: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff]) }
+      : undefined,
   }, audio)
   gateways.push(gateway)
   const endpoint = await gateway.start(readMobileSettings(root))
@@ -84,7 +89,7 @@ describe('mobile gateway', () => {
     const { endpoint, url } = await boot()
     const health = await fetch(`http://127.0.0.1:${endpoint.port}/health`)
     assert.equal(health.status, 200)
-    assert.deepEqual(await health.json(), { ok: true, protocol: 2 })
+    assert.deepEqual(await health.json(), { ok: true, protocol: 3 })
     const socket = new WebSocket(`${url}?token=wrong`)
     const [error] = await once(socket, 'error', { signal: AbortSignal.timeout(2500) }) as [Error]
     assert.match(error.message, /401/)
@@ -174,6 +179,39 @@ describe('mobile gateway', () => {
     const replay = nextJson(socket)
     socket.send(JSON.stringify({ type: 'prompt', text: '再发一次', attachments: [receipt.id] }))
     assert.equal((await replay).type, 'error')
+    socket.close()
+  })
+
+  it('passes attachment metadata to the phone and serves the photo bytes by id', async () => {
+    const { gateway, endpoint, url } = await boot()
+    const socket = new WebSocket(url, { headers: { authorization: 'Bearer phone-test-token' } })
+    await nextJson(socket)
+
+    const blockPromise = nextJson(socket)
+    gateway.publish({
+      type: 'block', key: 'user:9', kind: 'user', text: '[图片] a.jpg', running: false,
+      attachments: [
+        { kind: 'image', attachmentId: PHOTO_ID, mediaType: 'image/jpeg', width: 10, height: 20, name: 'a.jpg', bytes: 3 },
+        { kind: 'bogus', attachmentId: 'nope' },
+      ],
+    })
+    const event = await blockPromise
+    assert.deepEqual(event.attachments, [
+      { kind: 'image', attachmentId: PHOTO_ID, mediaType: 'image/jpeg', width: 10, height: 20, name: 'a.jpg', bytes: 3 },
+    ])
+
+    const base = `http://127.0.0.1:${endpoint.port}`
+    assert.equal((await fetch(`${base}/attachment/${encodeURIComponent(PHOTO_ID)}`)).status, 401)
+    const photo = await fetch(`${base}/attachment/${encodeURIComponent(PHOTO_ID)}`, {
+      headers: { authorization: 'Bearer phone-test-token' },
+    })
+    assert.equal(photo.status, 200)
+    assert.equal(photo.headers.get('content-type'), 'image/jpeg')
+    assert.deepEqual([...Buffer.from(await photo.arrayBuffer())], [0xff, 0xd8, 0xff])
+    const missing = await fetch(`${base}/attachment/${encodeURIComponent(`sha256:${'b'.repeat(64)}`)}`, {
+      headers: { authorization: 'Bearer phone-test-token' },
+    })
+    assert.equal(missing.status, 404)
     socket.close()
   })
 

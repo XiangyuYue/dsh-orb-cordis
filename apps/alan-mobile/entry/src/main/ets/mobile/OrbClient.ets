@@ -1,6 +1,17 @@
 import { webSocket } from '@kit.NetworkKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 
+/** What one message carried, as the host stores it: the phone fetches bytes by id. */
+export interface BlockAttachment {
+  kind: string
+  attachmentId: string
+  mediaType?: string
+  width?: number
+  height?: number
+  name?: string
+  bytes?: number
+}
+
 export interface MobileBlock {
   key: string
   kind: string
@@ -8,6 +19,7 @@ export interface MobileBlock {
   running: boolean
   response?: boolean
   interrupted?: boolean
+  attachments?: BlockAttachment[]
 }
 
 export interface VoiceAudioClip {
@@ -37,6 +49,7 @@ export interface ServerEvent {
   response?: boolean
   interrupted?: boolean
   clientId?: string
+  attachments?: BlockAttachment[]
   audio?: VoiceAudioClip[]
   seq?: number
   id?: string
@@ -63,7 +76,7 @@ export interface OrbClientListener {
 /** Reconnecting WebSocket client for the one public protocol in packages/host/src/mobile.ts. */
 export class OrbClient {
   /** Must equal MOBILE_PROTOCOL_VERSION on the host; a mismatch is reported, never papered over. */
-  static readonly protocol: number = 2
+  static readonly protocol: number = 3
   private socket: webSocket.WebSocket | null = null
   private shouldConnect: boolean = false
   private connected: boolean = false

@@ -107,7 +107,7 @@ $env:PATH = 'D:\DevEco Studio\jbr\bin;' + $env:PATH
 
 **双地址自动切换（1.0.2 起）**：应用按「常用 → 备用」的顺序尝试，第一行连不上（DNS、TLS、连接超时）时约 1.2 秒后自动换第二行，表头显示当前实际生效的主机名；已经连上后掉线仍只重试同一个地址，不会静默跳走。这一条是给"家里走局域网、出门走公网"准备的——不用每次手动改地址。
 
-## 5. 协议（version 2）
+## 5. 协议（version 3）
 
 WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支持 `?token=` 供其他客户端调试。
 
@@ -123,6 +123,18 @@ WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支
 电脑 → 客户端：`hello`（名字、会话、回合状态、完整消息数组）、`block`、`block-drop`、`turn`、`session`、`reset`、`status`、`accepted`、`error`、`pong`，以及语音用的 `voice-audio`、`voice-audio-stop`。
 
 音频字节和附件字节都不走 WebSocket：`voice-audio` 只带 `{seq,id,url,mime,sampleRate,durationMs,bytes,createdAt}`，手机凭同一枚 Bearer 令牌去 `GET /audio/<seq>.wav` 取 WAV；附件先 `POST /upload` 拿 id，prompt 里只出现 id。
+
+带附件的用户消息多一个字段，手机就是靠它把「一行文字」画成真图：
+
+```json
+{ "type": "block", "kind": "user", "text": "[图片] IMG_8408.jpg",
+  "attachments": [{ "kind": "image", "attachmentId": "sha256:…", "mediaType": "image/jpeg",
+                    "width": 1200, "height": 1600, "name": "IMG_8408.jpg", "bytes": 273118 }] }
+```
+
+- `GET /attachment/<attachmentId>`（同一个 Bearer 令牌）取回那张图的字节；手机落盘缓存，重连和重启都不再请求第二遍。
+- 快照里的消息同样带 `attachments`，所以断开再连回来，历史里的图片照旧是图片。
+- 宿主重启后从会话日志重放时，会从每条用户消息的 `image` / `file` 内容块里把这些元数据重建出来，不依赖内存。
 
 限制：最多 4 台设备、单条客户端帧 16 KiB、慢消费者缓冲超过 1 MiB 会断开、30 秒心跳。重连只重新拉快照，不自动重发提示词，避免一句话执行两遍。
 
@@ -165,6 +177,7 @@ WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支
 - 拍照：`cameraPicker` 把 `saveUri` 指到应用 cache，照片落进沙箱、**不进系统相册**，也不需要相机权限。
 - 文件：`DocumentViewPicker` 不设后缀白名单（zip / docx / xlsx / pptx / pdf / md / csv 都行），一次最多 5 个。
 - 图片在发送前统一过一遍 ImageKit：解码 → 长边压到 1600 → 重编 JPEG q88。HEIC 也在这一步转掉，宿主只看得到 JPEG。
+- **发出去之后是图，不是字**（1.0.4 起）：气泡里按真实宽高比画 200 宽的缩略图（高度限制 110–300），文件显示成带后缀和大小的小卡片，只有用户真打了字才显示文字气泡。`[图片] 文件名` 那一行仍然留在消息里（桌面悬浮球照旧读它），手机端渲染时把这类行隐藏掉。
 
 **失败时说什么**：`/upload` 的拒绝原样带回（超限、空文件、格式不支持）；prompt 被拒时映射成三句话之一——「当前模型看不了图片，先在电脑上换一个支持看图的模型」/「附件没被接受：…」/「发送失败：…」。**附件 id 只有在宿主接受这一轮之后才作废**，所以重试同一批不必重新选图。
 
@@ -199,6 +212,8 @@ API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHa
 2026-11-25 界面重做与附件（应用 1.0.3 / 宿主 0.2.0-dsh.115）：
 
 - 已完成并验证：`assembleHap` 通过（只剩 `packing` 之类的弃用与异常处理警告）；Mate 60 装 1.0.3 后逐屏看过聊天页、附件菜单、相册选择器（底部「已选 0/9」正好等于 `maxSelectNumber`，勾一张后变「已选 1/9」）；选完回到应用，缩略图贴在输入框左上、带 × 撤销角标，输入卡里显示「1 个附件」、发送键由灰变黑；协议门槛生效——宿主还是 1 时界面直接显示「手机和电脑的版本对不上（电脑 1 / 手机 2）」并停止连接；`packages/host/tests/mobile.test.ts` 5 个用例全过，其中新增的用例覆盖 401、文件按字节存进待发区、HEIC 415、prompt 接受后才作废 id、重复 id 报错。
+- **端到端发图已通（2026-11-25 01:15，应用 1.0.3 / 宿主 dsh.115）**：手机上从相册选一张发出去，宿主把它存进附件库，模型**真的看见了**并在下一句里准确描述画面内容（连图里的字都读出来了）。所以「手机拍照/选图 → 上传 → 附件闸门 → 多模态模型」这条链是通的。
+- **观感问题与修正（1.0.4 / dsh.116）**：1.0.3 只把 `[图片] 文件名` 当文字发出去，用户原话是「不知道的以为发送的文字」。1.0.4 让宿主在消息上带 `attachments` 元数据、新增 `GET /attachment/<id>`，手机在气泡里画缩略图。`mobile.test.ts` 补到 6 个用例（新加「元数据透传 + 按 id 取图 200/401/404」）全过；这一版的真机截图仍待补，因为验证时手机被拔线了。
 - **尚未真机验证**：宿主升级后手机重启应用 → 选一张图发送 → 宿主 `saveImage` → 模型看到图；以及选一个 xlsx 发送后 `attachments\v1\objects` 里出现对应 sha256 对象。这两条要等 DSH 重启后补，不能用「编译通过」代替。
 
 ## 10. 踩过的坑

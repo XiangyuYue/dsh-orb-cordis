@@ -2,8 +2,9 @@ import { common } from '@kit.AbilityKit'
 import { KeyboardAvoidMode as UiKeyboardAvoidMode } from '@kit.ArkUI'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { ConnectionStore } from '../mobile/ConnectionStore'
-import { MobileBlock, OrbClient, ServerEvent, VoiceAudioClip } from '../mobile/OrbClient'
+import { BlockAttachment, MobileBlock, OrbClient, ServerEvent, VoiceAudioClip } from '../mobile/OrbClient'
 import { VoicePlayer } from '../mobile/VoicePlayer'
+import { ThumbCache } from '../mobile/Attachments'
 import { clearReplyNotification, notifyReply } from '../mobile/ReplyNotifier'
 import { explainFailure } from '../mobile/Diagnose'
 import { uploadAttachment } from '../mobile/Uploader'
@@ -58,11 +59,14 @@ struct Index {
   @State private tray: TrayItem[] = []
   @State private attachOpen: boolean = false
   @State private uploading: boolean = false
+  /** Downloaded photo paths per attachment id; a new Map is assigned so the bubble redraws. */
+  @State private thumbs: Map<string, string> = new Map()
   @StorageLink('appForeground') appForeground: boolean = true
   private readonly scroller: Scroller = new Scroller()
   private connectionStore: ConnectionStore | null = null
   private client: OrbClient | null = null
   private voicePlayer: VoicePlayer | null = null
+  private thumbCache: ThumbCache | null = null
   /** Addresses to try in order; the fallback is only attempted when the first one fails. */
   private candidates: string[] = []
   private candidateIndex: number = 0
@@ -85,6 +89,7 @@ struct Index {
       onPlaying: (playing: boolean) => { this.voicePlaying = playing },
       onError: (message: string) => { this.notice = message }
     })
+    this.thumbCache = new ThumbCache(context)
     if (saved.configured) this.connect()
   }
 
@@ -135,6 +140,7 @@ struct Index {
     if (target === undefined) return
     this.client?.stop()
     this.voicePlayer?.configure(target, this.token)
+    this.thumbCache?.configure(target, this.token)
     this.activeTarget = target
     this.activeHost = Index.hostOf(target)
     this.connection = '连接中'
@@ -206,7 +212,8 @@ struct Index {
         text: event.text,
         running: event.running === true,
         response: event.response,
-        interrupted: event.interrupted
+        interrupted: event.interrupted,
+        attachments: event.attachments
       }
       const messages = this.messages.slice()
       const index = messages.findIndex((item: MobileBlock) => item.key === next.key)
@@ -527,6 +534,83 @@ struct Index {
       .padding({ left: 16, right: 10 })
   }
 
+  /** A sent photo: drawn from the host's copy, so it survives a reconnect and a restart. */
+  @Builder
+  PhotoCard(att: BlockAttachment) {
+    Stack() {
+      if (this.thumbPath(att.attachmentId) !== '') {
+        Image(this.thumbPath(att.attachmentId))
+          .width(200)
+          .height(photoHeightOf(att))
+          .objectFit(ImageFit.Cover)
+          .borderRadius(16)
+          .backgroundColor(SURFACE)
+      } else {
+        Stack() {
+          LoadingProgress()
+            .width(20)
+            .height(20)
+            .color('#C0C0C8')
+        }
+          .width(200)
+          .height(photoHeightOf(att))
+          .backgroundColor(SURFACE_DEEP)
+          .borderRadius(16)
+      }
+    }
+      .onAppear(() => { void this.loadThumb(att) })
+  }
+
+  /** A sent document: name, extension and size. Nothing to preview, so it stays a chip. */
+  @Builder
+  FileCard(att: BlockAttachment) {
+    Row({ space: 10 }) {
+      Text(extensionOf(att.name === undefined ? '' : att.name))
+        .width(38)
+        .height(38)
+        .textAlign(TextAlign.Center)
+        .fontSize(10)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(INK)
+        .backgroundColor(Color.White)
+        .borderRadius(10)
+      Column({ space: 2 }) {
+        Text(att.name === undefined ? '文件' : att.name)
+          .fontSize(13)
+          .fontColor(INK)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(sizeLabel(att.bytes === undefined ? 0 : att.bytes))
+          .fontSize(10)
+          .fontColor(SUB)
+      }
+        .alignItems(HorizontalAlign.Start)
+    }
+      .padding({ left: 8, right: 14, top: 8, bottom: 8 })
+      .backgroundColor(SURFACE)
+      .borderRadius(14)
+      .constraintSize({ maxWidth: 240 })
+  }
+
+  private thumbPath(attachmentId: string): string {
+    const hit = this.thumbs.get(attachmentId)
+    return hit === undefined ? '' : hit
+  }
+
+  private async loadThumb(att: BlockAttachment): Promise<void> {
+    const cache = this.thumbCache
+    if (cache === null || this.thumbs.has(att.attachmentId)) return
+    try {
+      const path = await cache.ensure(att.attachmentId, att.mediaType === undefined ? 'image/jpeg' : att.mediaType)
+      const next = new Map<string, string>()
+      this.thumbs.forEach((value: string, key: string) => { next.set(key, value) })
+      next.set(att.attachmentId, path)
+      this.thumbs = next
+    } catch (_) {
+      // A missing preview must not break the transcript; the placeholder stays.
+    }
+  }
+
   @Builder
   MessageRow(item: MobileBlock) {
     if (item.kind === 'notice') {
@@ -539,16 +623,30 @@ struct Index {
     } else if (item.kind === 'user') {
       Row() {
         Blank()
-        Text(item.text)
-          .maxLines(200)
-          .fontSize(15)
-          .lineHeight(23)
-          .fontColor(INK)
-          .copyOption(CopyOptions.LocalDevice)
-          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-          .backgroundColor(SURFACE)
-          .borderRadius(18)
-          .constraintSize({ maxWidth: '80%' })
+        Column({ space: 6 }) {
+          if (item.attachments !== undefined && item.attachments.length > 0) {
+            ForEach(item.attachments, (att: BlockAttachment) => {
+              if (att.kind === 'image') {
+                this.PhotoCard(att)
+              } else {
+                this.FileCard(att)
+              }
+            }, (att: BlockAttachment) => att.attachmentId)
+          }
+          if (visibleText(item.text) !== '') {
+            Text(visibleText(item.text))
+              .maxLines(200)
+              .fontSize(15)
+              .lineHeight(23)
+              .fontColor(INK)
+              .copyOption(CopyOptions.LocalDevice)
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+              .backgroundColor(SURFACE)
+              .borderRadius(18)
+          }
+        }
+          .alignItems(HorizontalAlign.End)
+          .constraintSize({ maxWidth: '82%' })
       }
         .width('100%')
         .justifyContent(FlexAlign.End)
@@ -848,6 +946,24 @@ struct Index {
       .height('100%')
       .backgroundColor(Color.White)
   }
+}
+
+/** What is left of a bubble once the `[图片] …` / `[文件] …` labels are drawn as media. */
+function visibleText(text: string): string {
+  const kept: string[] = []
+  for (const line of text.split('\n')) {
+    if (line.startsWith('[图片] ') || line.startsWith('[文件] ')) continue
+    kept.push(line)
+  }
+  return kept.join('\n').trim()
+}
+
+/** Fixed width, height follows the real aspect ratio so a portrait photo is not cropped. */
+function photoHeightOf(att: BlockAttachment): number {
+  const width = att.width === undefined ? 0 : att.width
+  const height = att.height === undefined ? 0 : att.height
+  if (width <= 0 || height <= 0) return 150
+  return Math.max(110, Math.min(300, Math.round(200 * (height / width))))
 }
 
 function extensionOf(name: string): string {

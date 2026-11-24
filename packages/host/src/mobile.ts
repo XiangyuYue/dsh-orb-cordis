@@ -14,7 +14,7 @@ import { tokensMatch } from './routes.ts'
 import type { MobileAudioClip, MobileAudioOutbox } from './mobile-audio.ts'
 
 export const MOBILE_SETTINGS_FILE = 'orb-mobile.json'
-export const MOBILE_PROTOCOL_VERSION = 2
+export const MOBILE_PROTOCOL_VERSION = 3
 export const MOBILE_DEFAULT_PORT = 17381
 const MOBILE_MAX_MESSAGE_BYTES = 16 * 1024
 const MOBILE_MAX_PROMPT_CHARS = 8000
@@ -45,6 +45,19 @@ export interface MobileMessage {
   readonly running: boolean
   readonly response?: boolean
   readonly interrupted?: boolean
+  /** Photos and documents this message carried; the phone draws them instead of the label text. */
+  readonly attachments?: readonly MobileBlockAttachment[]
+}
+
+/** One attachment as the phone needs to draw it: no bytes, only what it takes to fetch them. */
+export interface MobileBlockAttachment {
+  readonly kind: 'image' | 'file'
+  readonly attachmentId: string
+  readonly mediaType?: string
+  readonly width?: number
+  readonly height?: number
+  readonly name?: string
+  readonly bytes?: number
 }
 
 export interface MobileSnapshot {
@@ -83,6 +96,8 @@ interface MobileCallbacks {
   readonly snapshot: () => MobileSnapshot
   readonly prompt: (text: string, attachments: readonly MobileAttachment[]) => Promise<void>
   readonly stop: () => Promise<void>
+  /** Serve one stored attachment back to the phone, which draws it in the transcript. */
+  readonly readAttachment?: (attachmentId: string) => { readonly mediaType: string; readonly data: Buffer } | undefined
 }
 
 interface LiveSocket extends WebSocket {
@@ -236,6 +251,27 @@ export class MobileGateway {
         return
       }
       this.receiveUpload(req, res, url)
+      return
+    }
+    // A photo's bytes, fetched by the id its block quotes; the phone caches it on disk.
+    if (req.method === 'GET' && path.startsWith('/attachment/')) {
+      if (!this.authorized(req, url)) {
+        res.writeHead(401).end()
+        return
+      }
+      const id = decodeURIComponent(path.slice('/attachment/'.length))
+      const stored = this.callbacks.readAttachment?.(id)
+      if (!stored) {
+        res.writeHead(404).end()
+        return
+      }
+      res.writeHead(200, {
+        'content-type': stored.mediaType,
+        'content-length': stored.data.length,
+        'cache-control': 'private, max-age=86400',
+        'x-content-type-options': 'nosniff',
+      })
+      res.end(stored.data)
       return
     }
     if (req.method === 'GET' && path === '/health') {
@@ -488,11 +524,13 @@ function publicEvent(message: unknown): Record<string, unknown> | undefined {
   const record = message as Record<string, unknown>
   if (record.type === 'block' && (record.kind === 'user' || record.kind === 'assistant' || record.kind === 'notice')) {
     if (typeof record.key !== 'string' || typeof record.text !== 'string') return undefined
+    const attachments = publicAttachments(record.attachments)
     return {
       type: 'block', key: record.key, kind: record.kind, text: record.text,
       running: record.running === true,
       ...(record.response === true ? { response: true } : {}),
       ...(record.interrupted === true ? { interrupted: true } : {}),
+      ...(attachments === undefined ? {} : { attachments }),
     }
   }
   if (record.type === 'block-drop' && typeof record.key === 'string') return { type: 'block-drop', key: record.key }
@@ -506,6 +544,27 @@ function publicEvent(message: unknown): Record<string, unknown> | undefined {
   if (record.type === 'status' && typeof record.text === 'string') return { type: 'status', text: record.text.slice(0, 500) }
   if (record.type === 'reset') return { type: 'reset' }
   return undefined
+}
+
+/** Attachment metadata a block may carry, reduced to the fields the phone knows how to use. */
+function publicAttachments(value: unknown): MobileBlockAttachment[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const kept: MobileBlockAttachment[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const record = entry as Record<string, unknown>
+    if ((record.kind !== 'image' && record.kind !== 'file') || typeof record.attachmentId !== 'string') continue
+    kept.push({
+      kind: record.kind,
+      attachmentId: record.attachmentId.slice(0, 120),
+      ...(typeof record.mediaType === 'string' ? { mediaType: record.mediaType.slice(0, 60) } : {}),
+      ...(typeof record.width === 'number' ? { width: record.width } : {}),
+      ...(typeof record.height === 'number' ? { height: record.height } : {}),
+      ...(typeof record.name === 'string' ? { name: record.name.slice(0, 120) } : {}),
+      ...(typeof record.bytes === 'number' ? { bytes: record.bytes } : {}),
+    })
+  }
+  return kept.length === 0 ? undefined : kept
 }
 
 /** An upload's display name: the phone's filename without any directory part it may have sent. */
