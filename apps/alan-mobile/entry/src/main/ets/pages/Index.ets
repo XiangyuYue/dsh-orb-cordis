@@ -707,17 +707,19 @@ struct Index {
         this.AttachMenu()
       }
       if (this.tray.length > 0) {
-        Scroll() {
-          Row({ space: 8 }) {
-            ForEach(this.tray, (item: TrayItem) => {
+        // A horizontal List, not a Scroll: List keeps the first thumbnail against the left edge,
+        // so one attachment does not float in the middle of the composer.
+        List({ space: 8 }) {
+          ForEach(this.tray, (item: TrayItem) => {
+            ListItem() {
               this.TrayItemCard(item)
-            }, (item: TrayItem) => item.key)
-          }
-            .padding({ right: 4 })
+            }
+          }, (item: TrayItem) => item.key)
         }
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
+          .listDirection(Axis.Horizontal)
+          .height(62)
           .width('100%')
+          .scrollBar(BarState.Off)
       }
       Column({ space: 2 }) {
         TextArea({ text: this.draft, placeholder: '和阿岚说点什么…' })
