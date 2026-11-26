@@ -569,9 +569,29 @@ function publicAttachments(value: unknown): MobileBlockAttachment[] | undefined 
 
 /** An upload's display name: the phone's filename without any directory part it may have sent. */
 function uploadName(raw: string, mediaType: string): string {
-  const leaf = basename(raw.replace(/\\/g, '/')).replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  const leaf = basename(decodeFully(raw).replace(/\\/g, '/')).replace(/[\u0000-\u001f\u007f]/g, '').trim()
   if (leaf !== '' && leaf !== '.' && leaf !== '..') return leaf.slice(0, 120)
   return mediaType.startsWith('image/') ? `photo.${extensionOf(mediaType)}` : 'file'
+}
+
+/**
+ * Some pickers percent-encode a filename twice; `URLSearchParams` already decodes once, so
+ * this finishes the job instead of showing `%E5%8A%9F%E6%88%90.docx` to the user.
+ */
+function decodeFully(raw: string): string {
+  let value = raw
+  for (let round = 0; round < 3; round++) {
+    if (!/%[0-9A-Fa-f]{2}/.test(value)) break
+    let next: string
+    try {
+      next = decodeURIComponent(value)
+    } catch {
+      break
+    }
+    if (next === value) break
+    value = next
+  }
+  return value
 }
 
 /** Extension-based guess, used only when the phone did not declare a usable content type. */

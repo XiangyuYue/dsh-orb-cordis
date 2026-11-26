@@ -960,10 +960,12 @@ export class OrbRuntime {
     // A typed send (or the page's command-mode voice prompt) is the newest intent. It
     // preempts a running turn, or a previous voice command still waiting for its turn/end.
     const key = `user:${randomUUID()}`
+    // Register the metadata *before* the block: a user block is published once, so anything
+    // added to the map afterwards never reaches a phone that is already connected.
+    if (prepared.view.length > 0) this.blockAttachments.set(key, prepared.view)
     // The bubble is what the phone reads back after a reconnect, so an image or a document
     // must leave a trace even when the sender typed nothing.
     this.block(key, 'user', attachmentBubble(trimmed, attachments), false, 'set')
-    if (prepared.view.length > 0) this.blockAttachments.set(key, prepared.view)
     await this.preempt(trimmed, key, prepared.parts)
   }
 
@@ -1283,11 +1285,19 @@ export class OrbRuntime {
       if (item.kind === 'image') {
         const data = item.data.toString('base64')
         parts.push({ type: 'image', mediaType: item.mediaType, data, name: item.name })
-        const saved = store === undefined ? undefined : await store.saveImage({
+        if (store === undefined) {
+          // The image still reaches the model; only the phone's thumbnail loses its id.
+          console.error('dsh-orb: attachments service unavailable; sending the image without metadata')
+          continue
+        }
+        const saved = await store.saveImage({
           data: item.data,
           mediaType: item.mediaType,
           name: item.name,
-        }).catch(() => undefined)
+        }).catch((error: unknown) => {
+          console.error(`dsh-orb: image save failed: ${error instanceof Error ? error.message : String(error)}`)
+          return undefined
+        })
         if (saved !== undefined) {
           view.push({
             kind: 'image',
@@ -1295,7 +1305,7 @@ export class OrbRuntime {
             mediaType: saved.mediaType,
             width: saved.width,
             height: saved.height,
-            name: saved.name ?? item.name,
+            name: item.name,
             bytes: saved.bytes,
           })
         }
@@ -1308,7 +1318,9 @@ export class OrbRuntime {
         kind: 'file',
         attachmentId: String(saved.attachmentId),
         mediaType: item.mediaType,
-        name: saved.name,
+        // `saved.name` is the store's sanitized leaf, which is percent-encoded on disk;
+        // the name the phone sent is the one a person should read.
+        name: item.name,
         bytes: saved.bytes,
       })
     }

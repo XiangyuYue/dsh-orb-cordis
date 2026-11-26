@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit'
 import { http } from '@kit.NetworkKit'
-import { fileIo } from '@kit.CoreFileKit'
+import { fileIo, fileUri } from '@kit.CoreFileKit'
 import { baseUrlOf } from './Diagnose'
 
 /**
@@ -36,7 +36,7 @@ export class ThumbCache {
     return hit === undefined ? '' : hit
   }
 
-  /** Download once and remember the local file; concurrent callers share the same path. */
+  /** Download once and remember the local file; the returned value is a `file://` URI for Image. */
   async ensure(attachmentId: string, mediaType: string): Promise<string> {
     const hit = this.ready.get(attachmentId)
     if (hit !== undefined) return hit
@@ -44,8 +44,10 @@ export class ThumbCache {
       : mediaType === 'image/gif' ? 'gif' : 'jpg'
     const path = `${this.dir}/${attachmentId.replace('sha256:', '')}.${extension}`
     if (fileSize(path) > 0) {
-      this.ready.set(attachmentId, path)
-      return path
+      // Already downloaded by an earlier launch; Image needs a URI, not a bare path.
+      const uri = fileUri.getUriFromPath(path)
+      this.ready.set(attachmentId, uri)
+      return uri
     }
     const request = http.createHttp()
     try {
@@ -67,8 +69,9 @@ export class ThumbCache {
       } finally {
         fileIo.closeSync(file)
       }
-      this.ready.set(attachmentId, path)
-      return path
+      const uri = fileUri.getUriFromPath(path)
+      this.ready.set(attachmentId, uri)
+      return uri
     } finally {
       request.destroy()
     }

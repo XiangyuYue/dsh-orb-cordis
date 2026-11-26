@@ -156,9 +156,31 @@ function fileNameOf(uri: string, fallback: string): string {
   const cut = uri.indexOf('?')
   const path = cut >= 0 ? uri.substring(0, cut) : uri
   const slash = path.lastIndexOf('/')
-  const name = slash >= 0 ? path.substring(slash + 1) : path
+  const raw = slash >= 0 ? path.substring(slash + 1) : path
+  const name = decodeFully(raw)
   if (name === '' || !name.includes('.')) return fallback
   return name
+}
+
+/**
+ * The pickers hand back a percent-encoded leaf, and some of them encode it twice
+ * (`%25E5%25…`), so a single decode is not enough. Decode while the name still looks
+ * encoded; anything that stops changing is returned as is.
+ */
+function decodeFully(raw: string): string {
+  let value = raw
+  for (let round = 0; round < 3; round++) {
+    if (!/%[0-9A-Fa-f]{2}/.test(value)) break
+    let next = value
+    try {
+      next = decodeURIComponent(value)
+    } catch (_) {
+      break
+    }
+    if (next === value) break
+    value = next
+  }
+  return value
 }
 
 /** Media type from the file name; the host re-checks it and refuses what it cannot show. */

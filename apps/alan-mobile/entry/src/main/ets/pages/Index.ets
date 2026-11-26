@@ -61,6 +61,8 @@ struct Index {
   @State private uploading: boolean = false
   /** Downloaded photo paths per attachment id; a new Map is assigned so the bubble redraws. */
   @State private thumbs: Map<string, string> = new Map()
+  /** Attachment id → why its preview could not be fetched, so the bubble shows a reason. */
+  @State private thumbErrors: Map<string, string> = new Map()
   @StorageLink('appForeground') appForeground: boolean = true
   private readonly scroller: Scroller = new Scroller()
   private connectionStore: ConnectionStore | null = null
@@ -201,8 +203,10 @@ struct Index {
       return
     }
     if (event.type === 'accepted') {
-      // The host owns the uploads now, so the composer can drop its copies.
+      // The host owns the uploads now, so the composer can drop its copies. Asking for a
+      // snapshot right after covers a host that publishes the block before it knows the ids.
       this.tray = []
+      this.client?.sync()
       return
     }
     if (event.type === 'block' && event.key && event.kind && typeof event.text === 'string') {
@@ -545,6 +549,24 @@ struct Index {
           .objectFit(ImageFit.Cover)
           .borderRadius(16)
           .backgroundColor(SURFACE)
+      } else if (this.thumbErrors.has(att.attachmentId)) {
+        // Never leave a silent grey box: name the picture and say the preview failed.
+        Column({ space: 4 }) {
+          Text(att.name === undefined ? '图片' : att.name)
+            .fontSize(12)
+            .fontColor(INK)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('预览没取回来')
+            .fontSize(10)
+            .fontColor(SUB)
+        }
+          .width(200)
+          .constraintSize({ minHeight: 72 })
+          .padding(10)
+          .backgroundColor(SURFACE)
+          .borderRadius(16)
+          .alignItems(HorizontalAlign.Start)
       } else {
         Stack() {
           LoadingProgress()
@@ -565,7 +587,7 @@ struct Index {
   @Builder
   FileCard(att: BlockAttachment) {
     Row({ space: 10 }) {
-      Text(extensionOf(att.name === undefined ? '' : att.name))
+      Text(extensionOf(attachmentName(att)))
         .width(38)
         .height(38)
         .textAlign(TextAlign.Center)
@@ -575,7 +597,7 @@ struct Index {
         .backgroundColor(Color.White)
         .borderRadius(10)
       Column({ space: 2 }) {
-        Text(att.name === undefined ? '文件' : att.name)
+        Text(attachmentName(att))
           .fontSize(13)
           .fontColor(INK)
           .maxLines(1)
@@ -599,15 +621,20 @@ struct Index {
 
   private async loadThumb(att: BlockAttachment): Promise<void> {
     const cache = this.thumbCache
-    if (cache === null || this.thumbs.has(att.attachmentId)) return
+    if (cache === null || this.thumbs.has(att.attachmentId) || this.thumbErrors.has(att.attachmentId)) return
     try {
       const path = await cache.ensure(att.attachmentId, att.mediaType === undefined ? 'image/jpeg' : att.mediaType)
       const next = new Map<string, string>()
       this.thumbs.forEach((value: string, key: string) => { next.set(key, value) })
       next.set(att.attachmentId, path)
       this.thumbs = next
-    } catch (_) {
-      // A missing preview must not break the transcript; the placeholder stays.
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const next = new Map<string, string>()
+      this.thumbErrors.forEach((value: string, key: string) => { next.set(key, value) })
+      next.set(att.attachmentId, message)
+      this.thumbErrors = next
+      this.notice = `图片预览没取回来：${message}`
     }
   }
 
@@ -633,8 +660,8 @@ struct Index {
               }
             }, (att: BlockAttachment) => att.attachmentId)
           }
-          if (visibleText(item.text) !== '') {
-            Text(visibleText(item.text))
+          if (bubbleText(item) !== '') {
+            Text(bubbleText(item))
               .maxLines(200)
               .fontSize(15)
               .lineHeight(23)
@@ -958,12 +985,47 @@ function visibleText(text: string): string {
   return kept.join('\n').trim()
 }
 
+/**
+ * The text one bubble shows. Labels are hidden only when the media that replaces them is
+ * really there: hiding them without a photo to draw leaves an empty, unexplained gap.
+ */
+function bubbleText(item: MobileBlock): string {
+  const hasMedia = item.attachments !== undefined && item.attachments.length > 0
+  return hasMedia ? visibleText(item.text) : item.text
+}
+
 /** Fixed width, height follows the real aspect ratio so a portrait photo is not cropped. */
 function photoHeightOf(att: BlockAttachment): number {
   const width = att.width === undefined ? 0 : att.width
   const height = att.height === undefined ? 0 : att.height
   if (width <= 0 || height <= 0) return 150
   return Math.max(110, Math.min(300, Math.round(200 * (height / width))))
+}
+
+/**
+ * The readable name of an attachment. The store keeps a percent-encoded leaf on disk and
+ * some older messages quote it verbatim, so decode until it stops changing.
+ */
+function attachmentName(att: BlockAttachment): string {
+  const raw = att.name === undefined ? '' : att.name
+  if (raw === '') return '文件'
+  if (!/%[0-9A-Fa-f]{2}/.test(raw)) return raw
+  let value = raw
+  for (let round = 0; round < 3; round++) {
+    if (!/%[0-9A-Fa-f]{2}/.test(value)) break
+    // The store truncates a long name at 120 characters, which can cut a %XX escape in
+    // half; a dangling escape makes decodeURIComponent throw for the whole string.
+    const cleaned = value.replace(/%[0-9A-Fa-f]{0,1}$/, '')
+    let next = cleaned
+    try {
+      next = decodeURIComponent(cleaned)
+    } catch (_) {
+      break
+    }
+    if (next === value) break
+    value = next
+  }
+  return value
 }
 
 function extensionOf(name: string): string {

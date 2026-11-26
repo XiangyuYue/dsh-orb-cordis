@@ -25,6 +25,10 @@ export const inject = [
   'workspaceController',
   'sessions',
   'agentDefaultModel',
+  // Needed by the phone channel: it stores an upload to learn its durable id before the
+  // message is built. Injected (not just fetched) because cordis only exposes injected
+  // services on `ctx`.
+  'attachments',
 ]
 
 export type { OrbContext }
