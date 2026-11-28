@@ -49,6 +49,11 @@
   - 验证：`tsc`（computer-use + host）干净；`raster/observe/tools/windows` 四个 spec 71 通过；新增 `clampedLongEdgeSize` 4 组用例。装机后 grep 产物确认 `clampedLongEdgeSize`、`SetStretchBltMode`、`?? 1280` 都在。
   - **已知既有失败**：`preset.spec.ts` 断言 `packages/bundle/cordis.patch.yml` 含 `one short sentence of normal reply text`，我们分支早就换掉了那句提示词（该文件受跟踪、本次未改、`Reply first` 命中 0 次）→ 与本改动无关，要修得连测试一起改。
 
+- **文件真的能读（2026-11-28 实测，宿主 `0.2.0-dsh.120` 起）**：`prepareAttachments` 不再往 prompt 里塞 `file` 块（那句"本环境读不到"会把她引偏），改成另存一份到 `D:\dsh-home\dsh_orb\inbox\` 再在文字里给真实路径。真机验证：用户手机发 `.xlsx`（19 KB）→ 落进 `inbox` → 她**自己**用 Python 3 + `openpyxl`（`data_only=False`、逐格读 `A1:AG68`）读完整张表，写出 299 行结构化摘要。
+  - 抽查过不是编的：源表 1 张 `Pinout`、`A1:AG68`、915 个非空单元格（834 文本 + 81 数字）、10 处合并单元格，与她摘要里的数字**逐个吻合**。
+  - 同一批还验了 `.pdf`（5.5 MB）→ 她自己转出 `.txt` / `.md`。**结论：不需要在宿主加 office 文本抽取**，她有 python 就够了。
+  - 教训：判定"她能不能看文件"只认一条——**她能不能说出文件里的内容**；气泡里出现卡片只说明元数据通了。
+
 - **手机端界面重做 + 发图发文件（2026-11-26，宿主 `0.2.0-dsh.119` / 应用 1.0.10，协议 1 → 3）**：
   - 界面按 Kimi 那套重排：白底、黑色主按钮、灰底圆角输入卡，卡里左边圆形「+」右边圆形「↑」；助手消息不套气泡、只有 26px 渐变头像；空状态是「你好，我是阿岚」加两个建议胶囊；附件以缩略图横排在输入框上方。图标由用户给的原图派生（`tools/make-icon.py`：把自带圆角用背景渐变拟合填平，再缩到 512），真机上主屏已确认。
   - 发图：`PhotoViewPicker` 相册最多 9 张、`cameraPicker` 拍照（`saveUri` 指沙箱，不进系统相册）。图片统一 ImageKit 解码 → 长边 1600 → JPEG q88，顺带把 HEIC 转掉；气泡里按真实宽高比画缩略图。
@@ -182,11 +187,10 @@
 2. **Computer Use 视口守卫 + pixel 模式**（上游 `3a89f1f` 的另一半）：动作前比对 `boundsStillMatch`（容差 4pt），视口变了就返回 `VIEWPORT_CHANGED` 而不是按旧坐标点；守卫落地后才可以考虑把 `defaultMillifraction()` 从 `platform === 'win32'` 改成 `false`。**顺序不能颠倒**——先切 pixel 再补守卫等于拿错位换问题。
 3. **球占桌面时别连坐主窗**（上游 `716edd1`，约 +35 行）：`ScreenOwnerState` 加 `ballSessions`，先按成员集合判断、absent 时退回旧的 preset 规则。我们的 preset 就是 `computer-use`，主窗和球同 preset，这个坑迟早撞。
 4. **DSH 升到路由默认 `auth: 'required'` 时放行 helper 令牌**（上游 `54b3beb`）：`/.dsh-orb` 前缀下的头像、附件、快照、手机端 `/upload`、`/audio/<seq>.wav` 全在一条 prefix 上，升级当天不放行就是白屏 + 401。判据和改法见 `docs/11-upstream-triage.md` §4.2。
-5. **手机发来的 office 文件要有正文**：现在文件落到 `inbox\` 只给了路径，`.docx/.xlsx/.pptx` 是压缩包，普通读取工具解不出字。真出现「打不开/乱码」就在宿主加一层文本抽取（`word/document.xml`、`xl/sharedStrings.xml`、`ppt/slides/*.xml`）后塞进 prompt。
-6. （可选）**声音复刻**：把肥鱼音色搬到百炼 CosyVoice，需要生成 ≥10 s 素材 + 改 qwen 后端协议。仅当肥鱼重新上场才提。
-7. （可选）**句间预取**：若日后用肥鱼做对话，把「播完再合成下一句」改成「边播边合成下一句」，句间静默 ~5 s → ~2 s；受 rtf≈1.5 限制，仍无法完全无缝。
-8. （可选）流式端点 `/v1/speech/stream` 已实现未接线，等引擎 rtf < 1 再接。
-9. **后续再议：把阿岚本体从 Windows 迁到服务器**（用户 2026-11-22 明确暂缓）。届时要整体迁移人设、记忆、会话、模型/语音密钥和工具运行环境，不是只搬插件；服务器只调云端模型/TTS，仍不做本地模型推理，也不碰现有 `new-api` 容器。当前公网中继仍以电脑为本体，不为此预留额外服务。
+5. （可选）**声音复刻**：把肥鱼音色搬到百炼 CosyVoice，需要生成 ≥10 s 素材 + 改 qwen 后端协议。仅当肥鱼重新上场才提。
+6. （可选）**句间预取**：若日后用肥鱼做对话，把「播完再合成下一句」改成「边播边合成下一句」，句间静默 ~5 s → ~2 s；受 rtf≈1.5 限制，仍无法完全无缝。
+7. （可选）流式端点 `/v1/speech/stream` 已实现未接线，等引擎 rtf < 1 再接。
+8. **后续再议：把阿岚本体从 Windows 迁到服务器**（用户 2026-11-22 明确暂缓）。届时要整体迁移人设、记忆、会话、模型/语音密钥和工具运行环境，不是只搬插件；服务器只调云端模型/TTS，仍不做本地模型推理，也不碰现有 `new-api` 容器。当前公网中继仍以电脑为本体，不为此预留额外服务。
 
 **已清掉的（核实过，不用再做）**
 
@@ -196,6 +200,7 @@
 | 设置页「插件更新」卡片移除 | `packages/client-settings/src` 里 grep「更新」零命中，界面上早就没有；剩下的是被 `update.ts` 关掉的宿主机制 |
 | 版本号改 `0.2.0-dsh.N` | 已是 `dsh.121` |
 | 迁私有仓库 | 2026-11-28 推到 `private` = `github.com/XiangyuYue/dsh-orb`（此前是空仓库） |
+| 手机发来的 office 文件由宿主抽正文 | **不需要**：2026-11-28 实测她拿 `inbox` 里的 `.xlsx` 自己跑 openpyxl 读完整表，`.pdf` 也能自己转 txt/md，见上方「文件真的能读」 |
 
 ## 5. 环境坑（都踩过）
 
