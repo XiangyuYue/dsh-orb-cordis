@@ -41,6 +41,14 @@
 
 ### 已完成
 
+- **Computer Use 观察图压到 1280（2026-11-28，宿主 `0.2.0-dsh.121`，移植上游 `3a89f1f` 的一半）**：
+  - 动机：屏幕物理 2560×1600，`capturePng` 原来全尺寸 BitBlt + 全尺寸 PNG 编码，而视觉编码器会把长边悄悄缩到约 1666——多出来的像素既费编码、费 IPC、费字节，模型也没真看到。
+  - 改法：`raster.ts::clampedLongEdgeSize()`（等比、只缩不放、最小 1px）→ `backend.ts` 的 `CaptureOptions.maxLongEdge` → `windows.ts::capturePng(bounds, options)` → `windows-native.ts` 用 `SetStretchBltMode(HALFTONE)` + `StretchBlt` **在 blit 期间**缩放（不是编码后缩），光标按 `target/源` 比例重定位；`observe.ts::OBSERVATION_MAX_LONG_EDGE = 1280`，传 `maxLongEdge: null` 可回全尺寸。
+  - **坐标不受影响**：Windows 上 `defaultMillifraction()` 为真，点击坐标是按逻辑屏幕的比例，与栅格像素无关。**没有**跟着上游把默认改成 pixel 模式（那必须先有视口守卫，见待办）。
+  - 差点漏掉的坑：`index.ts` 与 `overlay-guard.ts` 两层后端包装原来只转发 `(screen, signal)`，第三参会被吃掉——而悬浮球正常路径正好经过 overlay guard，不补的话压缩静默失效。
+  - 验证：`tsc`（computer-use + host）干净；`raster/observe/tools/windows` 四个 spec 71 通过；新增 `clampedLongEdgeSize` 4 组用例。装机后 grep 产物确认 `clampedLongEdgeSize`、`SetStretchBltMode`、`?? 1280` 都在。
+  - **已知既有失败**：`preset.spec.ts` 断言 `packages/bundle/cordis.patch.yml` 含 `one short sentence of normal reply text`，我们分支早就换掉了那句提示词（该文件受跟踪、本次未改、`Reply first` 命中 0 次）→ 与本改动无关，要修得连测试一起改。
+
 - **手机端界面重做 + 发图发文件（2026-11-26，宿主 `0.2.0-dsh.119` / 应用 1.0.10，协议 1 → 3）**：
   - 界面按 Kimi 那套重排：白底、黑色主按钮、灰底圆角输入卡，卡里左边圆形「+」右边圆形「↑」；助手消息不套气泡、只有 26px 渐变头像；空状态是「你好，我是阿岚」加两个建议胶囊；附件以缩略图横排在输入框上方。图标由用户给的原图派生（`tools/make-icon.py`：把自带圆角用背景渐变拟合填平，再缩到 512），真机上主屏已确认。
   - 发图：`PhotoViewPicker` 相册最多 9 张、`cameraPicker` 拍照（`saveUri` 指沙箱，不进系统相册）。图片统一 ImageKit 解码 → 长边 1600 → JPEG q88，顺带把 HEIC 转掉；气泡里按真实宽高比画缩略图。
@@ -163,15 +171,31 @@
 
 ### 待办
 
-1. 端到端试听：确认通义（`qwen` / Bella）真能出声、首字延迟符合预期；肥鱼切回后用于朗读。DSH 需重启或设置页重存一次才吃新配置。
-2. **语音输入换成 DSH 同款 ASR**：现在识别在语音子进程里用 sherpa 跑 DSH 那份 SenseVoice 文件；待用户确认是「只换模型」还是「改调 `ctx.speechToText`」。唤醒词必须留在子进程。
-3. 设置页「插件更新」卡片彻底移除（之前隐藏会挂两个用例，需先改用例）。
-4. 版本号改成 `0.2.0-dsh.N`，与自建包对齐。
-5. 迁到私有仓库托管（MIT 允许私有 fork，但分发时仍受 MIT 约束）。
-6. （可选）**声音复刻**：把肥鱼音色搬到百炼 CosyVoice，需要生成 ≥10 s 素材 + 改 qwen 后端协议。
+> 2026-11-28 逐条对代码核过一遍，原来的 1/3/4 条其实早就做完了，撤下来记在下面「已清掉的」。
+
+**要人定的一条**
+
+1. **语音输入换成 DSH 同款 ASR**：`asrBackend` 现在默认 `cloud`（写 `local` 才回 sherpa 本地模型），所以「换不换」只在离线那一路有意义。待用户选：只换模型文件，还是改调 `ctx.speechToText`。唤醒词必须留在子进程。
+
+**按触发条件排队（有东西了再做）**
+
+2. **Computer Use 视口守卫 + pixel 模式**（上游 `3a89f1f` 的另一半）：动作前比对 `boundsStillMatch`（容差 4pt），视口变了就返回 `VIEWPORT_CHANGED` 而不是按旧坐标点；守卫落地后才可以考虑把 `defaultMillifraction()` 从 `platform === 'win32'` 改成 `false`。**顺序不能颠倒**——先切 pixel 再补守卫等于拿错位换问题。
+3. **球占桌面时别连坐主窗**（上游 `716edd1`，约 +35 行）：`ScreenOwnerState` 加 `ballSessions`，先按成员集合判断、absent 时退回旧的 preset 规则。我们的 preset 就是 `computer-use`，主窗和球同 preset，这个坑迟早撞。
+4. **DSH 升到路由默认 `auth: 'required'` 时放行 helper 令牌**（上游 `54b3beb`）：`/.dsh-orb` 前缀下的头像、附件、快照、手机端 `/upload`、`/audio/<seq>.wav` 全在一条 prefix 上，升级当天不放行就是白屏 + 401。判据和改法见 `docs/11-upstream-triage.md` §4.2。
+5. **手机发来的 office 文件要有正文**：现在文件落到 `inbox\` 只给了路径，`.docx/.xlsx/.pptx` 是压缩包，普通读取工具解不出字。真出现「打不开/乱码」就在宿主加一层文本抽取（`word/document.xml`、`xl/sharedStrings.xml`、`ppt/slides/*.xml`）后塞进 prompt。
+6. （可选）**声音复刻**：把肥鱼音色搬到百炼 CosyVoice，需要生成 ≥10 s 素材 + 改 qwen 后端协议。仅当肥鱼重新上场才提。
 7. （可选）**句间预取**：若日后用肥鱼做对话，把「播完再合成下一句」改成「边播边合成下一句」，句间静默 ~5 s → ~2 s；受 rtf≈1.5 限制，仍无法完全无缝。
 8. （可选）流式端点 `/v1/speech/stream` 已实现未接线，等引擎 rtf < 1 再接。
 9. **后续再议：把阿岚本体从 Windows 迁到服务器**（用户 2026-11-22 明确暂缓）。届时要整体迁移人设、记忆、会话、模型/语音密钥和工具运行环境，不是只搬插件；服务器只调云端模型/TTS，仍不做本地模型推理，也不碰现有 `new-api` 容器。当前公网中继仍以电脑为本体，不为此预留额外服务。
+
+**已清掉的（核实过，不用再做）**
+
+| 原条目 | 核实结果 |
+| --- | --- |
+| 端到端试听通义 | `orb-voice.json` 就是 `ttsBackend=qwen`，dsh.112 起手机播报镜像的就是它的 PCM，真机出过声 |
+| 设置页「插件更新」卡片移除 | `packages/client-settings/src` 里 grep「更新」零命中，界面上早就没有；剩下的是被 `update.ts` 关掉的宿主机制 |
+| 版本号改 `0.2.0-dsh.N` | 已是 `dsh.121` |
+| 迁私有仓库 | 2026-11-28 推到 `private` = `github.com/XiangyuYue/dsh-orb`（此前是空仓库） |
 
 ## 5. 环境坑（都踩过）
 

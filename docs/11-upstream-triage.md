@@ -56,6 +56,7 @@
 | --- | --- | --- | --- |
 | TTS 模型钉到 Hub commit（`resolve/main` → `resolve/<commit>`） | `packages/voice/src/manifest.ts`（`TTS_*_REVISION`）、`packages/host/src/voice-download.ts`（`hubResolveUrl`） | `docs/13-tts-revision-pin-plan.md` | `0.2.0-dsh.113` |
 | **显示框自动跟随最新内容**（`followBottom` 状态机、ResizeObserver 重贴底、回到底部胶囊、切会话回底） | `packages/helper/assets/shell.js`、`floating.html`、`floating.css`、`tests/shell-render.test.ts`；提交 `60c499a` | `docs/04-addenda.md` §37 | `0.2.0-dsh.114` |
+| **Computer Use 观察图长边压到 1280**（`OBSERVATION_MAX_LONG_EDGE` / `clampedLongEdgeSize` / Windows `HALFTONE StretchBlt` 在 blit 期间缩放 / 光标按比例重定位） | `packages/computer-use/src/{raster,backend,windows,windows-native,observe,index,overlay-guard}.ts`；提交 `3a89f1f` 的前半 | `docs/10-project-map.md` §4 已完成 | `0.2.0-dsh.121` |
 
 ### 4.2 记录在案、暂不落地
 
@@ -74,4 +75,26 @@
 ### 4.3 一句话总结
 
 0.3.x 真正的两条新主线（Mesh 托管互联、后台桌面 CU）都不适合我们；对我们有价值的是**工程习惯**而不是功能——把可变引用钉死（TTS commit）、把"非对话任务"和"对话任务"在状态机里分开、以及升 DSH 时先检查路由 auth 默认值。
+
+### 4.4 性能专项扫描（2026-11-28）
+
+> 问题：上游对**已有组件和库**做过哪些性能/工程优化，能不能抄。扫法：`0655743..origin/main` 91 个提交逐个看改动文件与 diff，不只看标题。
+
+**先给结论**：`git log --grep=perf` 全库只有 **1 个**提交；`git diff 0655743 origin/main -- '*package.json'` 显示**依赖库没有任何升级或替换**（只新增了 `@dsh-orb/desktop` 这个新包的 koffi，我们不用）。所以"上游优化了已有的库"这件事基本不成立——他们还留在同一套依赖上。
+
+真正落在既有代码上的性能改动，只有下面这些：
+
+| 上游提交 | 内容 | 我们做的 |
+| --- | --- | --- |
+| `3a89f1f` | CU 观察图长边钳到 1280（避免 VLM 静默二次缩放）；同时带视口守卫、pixel 默认、assembly 防崩 | **只取限幅**，见 §4.1。守卫/pixel 默认进待办（顺序不能颠倒） |
+| `a56caa2` + `3c57657` | Windows 划词读取改常驻 PowerShell（每次省约 1.5 s）+ 超时与中文编码修复 | **不取**：`readSelection()` 从 0.2.0 起就硬编码 `enabled: false`，profile 里也没有 selection 配置，这条路径根本没被加载。将来若复活划词，两个提交必须一起拿 |
+| `716edd1` | 球占桌面时按 `ballSessions` 判成员，别连坐主窗同 preset 的 chat | 进待办（约 +35 行，低风险） |
+| `54b3beb` | Harness 0.2.3+ 路由默认 `auth:'required'` 时放行 helper 令牌 | 进待办（等 DSH 升级触发） |
+| `9bf3a30` | 划词时 macOS Dock 多个鲸鱼图标 | 不取（macOS 专属） |
+| `1edb187` | 精简小卫星球开关（−96 行） | 不取（我们没有卫星球） |
+| `70807cb`、`e3c41d9`、`59caa66`、`4c30c27`、`e7e9fd4` 等十余个 | 后台桌面的"一步一轮""图为主路径""settle 缩短""Windows 动作提速" | 不取（全在 `packages/desktop`，我们没有这个包） |
+| `b357ee8` | 把后台桌面能力从前景提示词里撤掉 | 不取（省几十 token，收益近似噪声） |
+| `1c795ab`、`ba95020` | 旁路翻译链路的状态机与路由 | 不取（没有翻译入口，§4.2 已判） |
+
+**教训（比这几条改动更值钱）**：上游那些"性能提交"多数是**新功能自己的配套优化**——先有划词重新上线（`00b387c`）、先有后台桌面工作线程（2000+ 行），才有对应的提速。脱离功能去看 `perf(` 标题会得出"没东西可抄"的错误结论，反之只看标题也会把 retired 路径当成机会。判断标准只有一条：**这条代码我们的进程会不会跑到**。
 

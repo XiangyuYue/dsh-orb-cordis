@@ -82,7 +82,12 @@ export function clipboardRestoreIncomplete(snapshot: ClipboardSnapshot, restored
 export interface WindowsDesktopOps {
   /** Z-order snapshot in physical pixels, including the foreground hwnd. */
   listWindows(): WindowsDesktopSnapshot
-  capturePng(bounds: WindowsRect): Uint8Array
+  /**
+   * Capture `bounds` as a PNG.
+   * @param bounds - region in physical pixels.
+   * @param options - optional longer-edge cap; the raster is scaled during the blit.
+   */
+  capturePng(bounds: WindowsRect, options?: { readonly maxLongEdge?: number }): Uint8Array
   /**
    * True when the window `hwnd` is elevated above this process (UIPI), so posted input
    * would be dropped. `0` and windows that are no longer on screen are never blocked;
@@ -520,10 +525,10 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
       return [screenFromObservation(selected)]
     },
 
-    async capture(screen, signal): Promise<CapturedScreen> {
+    async capture(screen, signal, options): Promise<CapturedScreen> {
       signal?.throwIfAborted()
       try {
-        const data = (await use()).capturePng(screen.bounds)
+        const data = (await use()).capturePng(screen.bounds, options)
         return { data, mediaType: 'image/png' }
       } catch (error: unknown) {
         if (error instanceof Error && error.message.startsWith('computer-use:')) throw error

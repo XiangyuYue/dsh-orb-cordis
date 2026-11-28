@@ -77,7 +77,7 @@ function desktopBackend(ctx: Context, inner: ReturnType<typeof createPlatformBac
   return {
     withGuiTurn: (run, signal) => resolve().withGuiTurn(run, signal),
     listScreens: signal => resolve().listScreens(signal),
-    capture: (screen, signal) => resolve().capture(screen, signal),
+    capture: (screen, signal, options) => resolve().capture(screen, signal, options),
     inspectForeground: signal => resolve().inspectForeground(signal),
     listApps: signal => resolve().listApps(signal),
     openApp: (input, signal) => resolve().openApp(input, signal),

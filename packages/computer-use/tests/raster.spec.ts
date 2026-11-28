@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { FAKE_DESKTOP_PNG, FAKE_WINDOW_PNG } from '../src/fake.ts'
 import {
+  clampedLongEdgeSize,
   isUsableObservationRaster,
   MIN_USABLE_OBSERVATION_EDGE,
   observationRasterSize,
@@ -111,5 +112,32 @@ describe('observation raster headers', () => {
     expect(observationRasterSize(Uint8Array.of(0xff, 0x00, 0xff, 0xc0))).toBeUndefined()
     expect(observationRasterSize(Uint8Array.of(0xff, 0xd8))).toBeUndefined()
     expect(observationRasterSize(Uint8Array.of(0xff, 0xd8, 0xff, 0x02, 0x00, 0x04, 0x00, 0x00))).toBeUndefined()
+  })
+})
+
+describe('observation raster clamp', () => {
+  it('scales the longer edge down to the cap and keeps the aspect ratio', () => {
+    // A 2560×1600 desktop is the case that made the vision encoder downscale silently.
+    expect(clampedLongEdgeSize(2560, 1600, 1280)).toEqual({ width: 1280, height: 800 })
+    expect(clampedLongEdgeSize(1600, 2560, 1280)).toEqual({ width: 800, height: 1280 })
+  })
+
+  it('never upsamples a raster already inside the cap', () => {
+    expect(clampedLongEdgeSize(800, 600, 1280)).toEqual({ width: 800, height: 600 })
+    expect(clampedLongEdgeSize(1280, 720, 1280)).toEqual({ width: 1280, height: 720 })
+  })
+
+  it('keeps the source size when no usable cap is given', () => {
+    expect(clampedLongEdgeSize(2560, 1600, undefined)).toEqual({ width: 2560, height: 1600 })
+    expect(clampedLongEdgeSize(2560, 1600, 0)).toEqual({ width: 2560, height: 1600 })
+    expect(clampedLongEdgeSize(2560, 1600, -5)).toEqual({ width: 2560, height: 1600 })
+    expect(clampedLongEdgeSize(2560, 1600, Number.NaN)).toEqual({ width: 2560, height: 1600 })
+  })
+
+  it('rounds fractional edges and never produces a zero-length edge', () => {
+    expect(clampedLongEdgeSize(2560.6, 1600.4, 1280)).toEqual({ width: 1280, height: 800 })
+    // A 1-px-wide source clamped to 0 would be an invalid raster, so it floors at 1.
+    expect(clampedLongEdgeSize(10000, 1, 100)).toEqual({ width: 100, height: 1 })
+    expect(clampedLongEdgeSize(0, 0, 1280)).toEqual({ width: 1, height: 1 })
   })
 })

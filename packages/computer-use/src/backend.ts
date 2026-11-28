@@ -45,6 +45,17 @@ export interface CapturedScreen {
   readonly mediaType: ImageMediaType
 }
 
+/** Optional per-capture controls. */
+export interface CaptureOptions {
+  /**
+   * Maximum length in pixels for the longer edge of the captured raster.
+   * Observations pass `OBSERVATION_MAX_LONG_EDGE` (1280) so the vision encoder is handed
+   * pixels it will actually see, instead of a larger raster it silently downscales.
+   * Omit to capture at native size.
+   */
+  readonly maxLongEdge?: number
+}
+
 /**
  * OS metadata attached once per observation, after skipping overlay window ids.
  * `windowTitle` is present when the remaining window has a nonempty title.
@@ -188,9 +199,10 @@ export interface DesktopBackend {
    * Capture the observation rectangle as a display crop.
    * @param screen - surface selected from {@link listScreens}.
    * @param signal - cooperative cancellation.
+   * @param options - optional raster controls, such as the longer-edge cap.
    * @returns encoded image bytes and media type.
    */
-  capture(screen: ScreenInfo, signal?: AbortSignal): Promise<CapturedScreen>
+  capture(screen: ScreenInfo, signal?: AbortSignal, options?: CaptureOptions): Promise<CapturedScreen>
   /**
    * Report the frontmost app after skipping overlay window ids, plus Finder's
    * folder when that app is Finder. Query failures return {@link FOCUS_FALLBACK_FOREGROUND}.

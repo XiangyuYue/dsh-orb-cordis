@@ -52,6 +52,13 @@ export interface DesktopObservation {
 
 const IMAGE_NAME_PREFIX = 'desktop-screen'
 
+/**
+ * Cap observation rasters to 1280 px on the longer edge so the vision encoder receives pixels
+ * it will actually see, instead of silently downscaling a larger capture (e.g. 2698 -> 1666).
+ * Smaller rasters also cost less to encode and fewer image tokens per turn.
+ */
+export const OBSERVATION_MAX_LONG_EDGE = 1280
+
 function isObservationAbort(error: unknown, signal: AbortSignal): boolean {
   if (signal.aborted) return true
   return error instanceof Error && error.name === 'AbortError'
@@ -192,6 +199,13 @@ export interface ObserveDesktopOptions {
   /** Session click encoding for screen envelopes. Default: millifraction. */
   readonly coordinateMode?: CoordinateMode
   /**
+   * Maximum longer-edge pixels for the observation capture.
+   * Defaults to {@link OBSERVATION_MAX_LONG_EDGE} (1280). Pass `null` to keep native pixels.
+   * Click encoding is unaffected: millifraction coordinates are fractions of the logical
+   * screen, so a smaller raster changes what the model sees, not where a click lands.
+   */
+  readonly maxLongEdge?: number | null
+  /**
    * Whether to persist one capture to the attachment store.
    * Default persists every capture. Returning false keeps bytes on {@link DesktopObservation.captures} only.
    * @param captured - encoded screen bytes from {@link DesktopBackend.capture}.
@@ -229,9 +243,16 @@ export async function observeDesktop(
   const screens: ObservedScreen[] = []
   const captures: CapturedScreen[] = []
   const persistCapture = options.persistCapture
+  const maxLongEdge = options.maxLongEdge === null
+    ? undefined
+    : (options.maxLongEdge ?? OBSERVATION_MAX_LONG_EDGE)
   for (const screen of selected) {
     signal.throwIfAborted()
-    const captured = await backend.capture(screen, signal)
+    const captured = await backend.capture(
+      screen,
+      signal,
+      maxLongEdge === undefined ? undefined : { maxLongEdge },
+    )
     captures.push(captured)
     if (persistCapture !== undefined && !persistCapture(captured)) continue
     const saved = await ctx.attachments.saveImage({

@@ -84,3 +84,31 @@ export function isUsableObservationRaster(data: Uint8Array): boolean {
     && size.width >= MIN_USABLE_OBSERVATION_EDGE
     && size.height >= MIN_USABLE_OBSERVATION_EDGE
 }
+
+/**
+ * Clamp width and height proportionally so neither edge exceeds `maxLongEdge`.
+ * Never upsamples an image whose longer edge is already `<= maxLongEdge`.
+ * @param width - source edge, in pixels.
+ * @param height - source edge, in pixels.
+ * @param maxLongEdge - cap for the longer edge; `undefined` or below 1 keeps the source size.
+ * @returns the size to capture at.
+ */
+export function clampedLongEdgeSize(
+  width: number,
+  height: number,
+  maxLongEdge: number | undefined,
+): ObservationRasterSize {
+  const safeWidth = Math.max(1, Math.round(width))
+  const safeHeight = Math.max(1, Math.round(height))
+  if (maxLongEdge === undefined || !Number.isFinite(maxLongEdge) || maxLongEdge < 1) {
+    return { width: safeWidth, height: safeHeight }
+  }
+  const cap = Math.floor(maxLongEdge)
+  const longer = Math.max(safeWidth, safeHeight)
+  if (longer <= cap) return { width: safeWidth, height: safeHeight }
+  const ratio = cap / longer
+  return {
+    width: Math.max(1, Math.round(safeWidth * ratio)),
+    height: Math.max(1, Math.round(safeHeight * ratio)),
+  }
+}
