@@ -32,6 +32,8 @@ export interface ObservedScreen {
   logicalWidth: number
   logicalHeight: number
   scale: number
+  /** Captured logical screen rectangle at observation time, for pre-click viewport validation. */
+  bounds?: ScreenInfo['bounds']
   /** Owner window of this surface; Windows hands focus back to it for a hotkey. HWND/CGWindowID. */
   windowId?: number
   /** Extra window ids the surface included (menus and other family windows). */
@@ -265,6 +267,7 @@ export async function observeDesktop(
       logicalWidth: screen.bounds.width,
       logicalHeight: screen.bounds.height,
       scale: screen.scale,
+      bounds: { ...screen.bounds },
       // The window the surface belongs to rides along so a later hotkey can focus it.
       ...screen.windowId === undefined ? {} : { windowId: screen.windowId },
       ...screen.transientWindowIds === undefined ? {} : { transientWindowIds: [...screen.transientWindowIds] },

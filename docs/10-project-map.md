@@ -41,6 +41,14 @@
 
 ### 已完成
 
+- **视口守卫 + 球占桌面按成员判定（2026-11-28，宿主 `0.2.0-dsh.122`，移植上游 `3a89f1f` 守卫半 + `716edd1`）**：
+  - **视口守卫**：`coordinate-mode.ts` 的观察缓存多记一列 `bounds`（拍照时的逻辑屏幕矩形），新增 `lastObservedBounds()` 与容差 4pt 的 `boundsStillMatch()`；`plugin.ts` 在 `click` / `input_text` / `scroll` / `long_press` / `drag` 五个动作**真正发出去之前**比对，窗口挪了/缩了就直接返回 `VIEWPORT_CHANGED` + 重拍一张，而不是拿旧坐标点空。`observe.ts` 的 `ObservedScreen` 带 `bounds`，回给模型的字段里用 `stripScreenBounds()` 去掉它（别让模型看见内部矩形）。
+  - **球占桌面**：判定"这是不是球在用的会话"从**看 preset** 改成**看成员集合**——`ScreenOwnerState` 加 `ballSessions`，宿主 `publishScreenOwner()` 每次认领就登记一个；读不到集合（旧宿主）才退回原来的 preset 规则。原来的毛病是：主窗开一个同样跑 `computer-use` preset 的 chat，球一占桌面，那个 chat 会**同时丢掉 `pwsh` 和 GUI 工具**，而且看起来像"某个模型不行"。
+  - 顺手补了上游同提交里的 `system-prompt/assemble` 防崩（`!Array.isArray(nextAssembly.tools)` 直接返回）——我们现在的 `plugin.ts` 只靠"Windows 永远是 millifraction"才没炸。
+  - **没有**动的：`defaultMillifraction()` 仍是 `platform === 'win32'`（不切 pixel 模式），`registerModeTool()` 在 millifraction 下是空操作。
+  - 冲突只有一处：上游把「圈选首帧」塞进了 `agent/pre-step`，我们没这条功能，取我方。
+  - 验证：`computer-use` 331 通过 / 1 失败（既有 `preset.spec.ts`），比 dsh.121 多 5 例；`host` typecheck 干净、`screen-owner` 用例 2/2；装机后 `dist` 里 `VIEWPORT_CHANGED` / `boundsStillMatch` / `ballSessions` 共 11 处命中。
+
 - **Computer Use 观察图压到 1280（2026-11-28，宿主 `0.2.0-dsh.121`，移植上游 `3a89f1f` 的一半）**：
   - 动机：屏幕物理 2560×1600，`capturePng` 原来全尺寸 BitBlt + 全尺寸 PNG 编码，而视觉编码器会把长边悄悄缩到约 1666——多出来的像素既费编码、费 IPC、费字节，模型也没真看到。
   - 改法：`raster.ts::clampedLongEdgeSize()`（等比、只缩不放、最小 1px）→ `backend.ts` 的 `CaptureOptions.maxLongEdge` → `windows.ts::capturePng(bounds, options)` → `windows-native.ts` 用 `SetStretchBltMode(HALFTONE)` + `StretchBlt` **在 blit 期间**缩放（不是编码后缩），光标按 `target/源` 比例重定位；`observe.ts::OBSERVATION_MAX_LONG_EDGE = 1280`，传 `maxLongEdge: null` 可回全尺寸。
@@ -193,13 +201,12 @@
 
 **按触发条件排队（有东西了再做）**
 
-2. **Computer Use 视口守卫 + pixel 模式**（上游 `3a89f1f` 的另一半）：动作前比对 `boundsStillMatch`（容差 4pt），视口变了就返回 `VIEWPORT_CHANGED` 而不是按旧坐标点；守卫落地后才可以考虑把 `defaultMillifraction()` 从 `platform === 'win32'` 改成 `false`。**顺序不能颠倒**——先切 pixel 再补守卫等于拿错位换问题。
-3. **球占桌面时别连坐主窗**（上游 `716edd1`，约 +35 行）：`ScreenOwnerState` 加 `ballSessions`，先按成员集合判断、absent 时退回旧的 preset 规则。我们的 preset 就是 `computer-use`，主窗和球同 preset，这个坑迟早撞。
-4. **DSH 升到路由默认 `auth: 'required'` 时放行 helper 令牌**（上游 `54b3beb`）：`/.dsh-orb` 前缀下的头像、附件、快照、手机端 `/upload`、`/audio/<seq>.wav` 全在一条 prefix 上，升级当天不放行就是白屏 + 401。判据和改法见 `docs/11-upstream-triage.md` §4.2。
-5. （可选）**声音复刻**：把肥鱼音色搬到百炼 CosyVoice，需要生成 ≥10 s 素材 + 改 qwen 后端协议。仅当肥鱼重新上场才提。
-6. （可选）**句间预取**：若日后用肥鱼做对话，把「播完再合成下一句」改成「边播边合成下一句」，句间静默 ~5 s → ~2 s；受 rtf≈1.5 限制，仍无法完全无缝。
-7. （可选）流式端点 `/v1/speech/stream` 已实现未接线，等引擎 rtf < 1 再接。
-8. **后续再议：把阿岚本体从 Windows 迁到服务器**（用户 2026-11-22 明确暂缓）。届时要整体迁移人设、记忆、会话、模型/语音密钥和工具运行环境，不是只搬插件；服务器只调云端模型/TTS，仍不做本地模型推理，也不碰现有 `new-api` 容器。当前公网中继仍以电脑为本体，不为此预留额外服务。
+2. **pixel 坐标模式**：守卫已经落地（`dsh.122`），理论上可以试着把 `defaultMillifraction()` 从 `platform === 'win32'` 改成 `false`。但**没有证据说明像素模式对我们更好**——我们现在是 millifraction，坐标按比例，和截图尺寸无关。真要切，先拿一天的实际操作比对命中率，别凭上游"全平台改 false"就跟着改。
+3. **DSH 升到路由默认 `auth: 'required'` 时放行 helper 令牌**（上游 `54b3beb`）：`/.dsh-orb` 前缀下的头像、附件、快照、手机端 `/upload`、`/audio/<seq>.wav` 全在一条 prefix 上，升级当天不放行就是白屏 + 401。判据和改法见 `docs/11-upstream-triage.md` §4.2。
+4. （可选）**声音复刻**：把肥鱼音色搬到百炼 CosyVoice，需要生成 ≥10 s 素材 + 改 qwen 后端协议。仅当肥鱼重新上场才提。
+5. （可选）**句间预取**：若日后用肥鱼做对话，把「播完再合成下一句」改成「边播边合成下一句」，句间静默 ~5 s → ~2 s；受 rtf≈1.5 限制，仍无法完全无缝。
+6. （可选）流式端点 `/v1/speech/stream` 已实现未接线，等引擎 rtf < 1 再接。
+7. **后续再议：把阿岚本体从 Windows 迁到服务器**（用户 2026-11-22 明确暂缓）。届时要整体迁移人设、记忆、会话、模型/语音密钥和工具运行环境，不是只搬插件；服务器只调云端模型/TTS，仍不做本地模型推理，也不碰现有 `new-api` 容器。当前公网中继仍以电脑为本体，不为此预留额外服务。
 
 **已清掉的（核实过，不用再做）**
 

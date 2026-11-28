@@ -57,6 +57,8 @@
 | TTS 模型钉到 Hub commit（`resolve/main` → `resolve/<commit>`） | `packages/voice/src/manifest.ts`（`TTS_*_REVISION`）、`packages/host/src/voice-download.ts`（`hubResolveUrl`） | `docs/13-tts-revision-pin-plan.md` | `0.2.0-dsh.113` |
 | **显示框自动跟随最新内容**（`followBottom` 状态机、ResizeObserver 重贴底、回到底部胶囊、切会话回底） | `packages/helper/assets/shell.js`、`floating.html`、`floating.css`、`tests/shell-render.test.ts`；提交 `60c499a` | `docs/04-addenda.md` §37 | `0.2.0-dsh.114` |
 | **Computer Use 观察图长边压到 1280**（`OBSERVATION_MAX_LONG_EDGE` / `clampedLongEdgeSize` / Windows `HALFTONE StretchBlt` 在 blit 期间缩放 / 光标按比例重定位） | `packages/computer-use/src/{raster,backend,windows,windows-native,observe,index,overlay-guard}.ts`；提交 `3a89f1f` 的前半 | `docs/10-project-map.md` §4 已完成 | `0.2.0-dsh.121` |
+| **动作前视口守卫**（`ObservedScreen.bounds` / `lastObservedBounds` / 容差 4pt 的 `boundsStillMatch` / 五个工具返回 `VIEWPORT_CHANGED` + 重拍） | `packages/computer-use/src/{coordinate-mode,plugin,observe}.ts`；提交 `3a89f1f` 的守卫半 | `docs/10-project-map.md` §4 已完成 | `0.2.0-dsh.122` |
+| **球占桌面按成员判定**（`ScreenOwnerState.ballSessions`，宿主认领即登记，absent 时退回 preset 规则） | `packages/computer-use/src/screen-owner.ts`、`packages/host/src/screen-owner.ts`；提交 `716edd1` | 同上 | `0.2.0-dsh.122` |
 
 ### 4.2 记录在案、暂不落地
 
@@ -86,9 +88,9 @@
 
 | 上游提交 | 内容 | 我们做的 |
 | --- | --- | --- |
-| `3a89f1f` | CU 观察图长边钳到 1280（避免 VLM 静默二次缩放）；同时带视口守卫、pixel 默认、assembly 防崩 | **只取限幅**，见 §4.1。守卫/pixel 默认进待办（顺序不能颠倒） |
+| `3a89f1f` | CU 观察图长边钳到 1280（避免 VLM 静默二次缩放）；同时带视口守卫、pixel 默认、assembly 防崩 | **限幅取在 `dsh.121`，守卫 + 防崩取在 `dsh.122`**，见 §4.1。pixel 默认**没取**——没有证据说明它比 millifraction 好 |
 | `a56caa2` + `3c57657` | Windows 划词读取改常驻 PowerShell（每次省约 1.5 s）+ 超时与中文编码修复 | **不取**：`readSelection()` 从 0.2.0 起就硬编码 `enabled: false`，profile 里也没有 selection 配置，这条路径根本没被加载。将来若复活划词，两个提交必须一起拿 |
-| `716edd1` | 球占桌面时按 `ballSessions` 判成员，别连坐主窗同 preset 的 chat | 进待办（约 +35 行，低风险） |
+| `716edd1` | 球占桌面时按 `ballSessions` 判成员，别连坐主窗同 preset 的 chat | **已落地 `dsh.122`**（三方合并零冲突） |
 | `54b3beb` | Harness 0.2.3+ 路由默认 `auth:'required'` 时放行 helper 令牌 | 进待办（等 DSH 升级触发） |
 | `9bf3a30` | 划词时 macOS Dock 多个鲸鱼图标 | 不取（macOS 专属） |
 | `1edb187` | 精简小卫星球开关（−96 行） | 不取（我们没有卫星球） |
