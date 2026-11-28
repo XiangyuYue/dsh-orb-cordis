@@ -47,6 +47,15 @@
   - **坐标不受影响**：Windows 上 `defaultMillifraction()` 为真，点击坐标是按逻辑屏幕的比例，与栅格像素无关。**没有**跟着上游把默认改成 pixel 模式（那必须先有视口守卫，见待办）。
   - 差点漏掉的坑：`index.ts` 与 `overlay-guard.ts` 两层后端包装原来只转发 `(screen, signal)`，第三参会被吃掉——而悬浮球正常路径正好经过 overlay guard，不补的话压缩静默失效。
   - 验证：`tsc`（computer-use + host）干净；`raster/observe/tools/windows` 四个 spec 71 通过；新增 `clampedLongEdgeSize` 4 组用例。装机后 grep 产物确认 `clampedLongEdgeSize`、`SetStretchBltMode`、`?? 1280` 都在。
+  - 真机实测（复位后 23:19 起 `dsh-orb: version 0.2.0-dsh.121`；直接调产物里的 `createProductionWindowsOps().capturePng` 抓整屏 2560×1600）：
+
+    | 参数 | 栅格 | PNG | 耗时 |
+    | --- | --- | --- | --- |
+    | 不传（原生） | 2560×1600 | 272 KB | 174 ms |
+    | `maxLongEdge: 1280`（默认） | 1280×800 | 101 KB | 73 ms |
+    | `maxLongEdge: 640` | 640×400 | 32 KB | 51 ms |
+
+    即默认档位像素降到 1/4、字节降到 37%、编码时间降到 42%。
   - **已知既有失败**：`preset.spec.ts` 断言 `packages/bundle/cordis.patch.yml` 含 `one short sentence of normal reply text`，我们分支早就换掉了那句提示词（该文件受跟踪、本次未改、`Reply first` 命中 0 次）→ 与本改动无关，要修得连测试一起改。
 
 - **文件真的能读（2026-11-28 实测，宿主 `0.2.0-dsh.120` 起）**：`prepareAttachments` 不再往 prompt 里塞 `file` 块（那句"本环境读不到"会把她引偏），改成另存一份到 `D:\dsh-home\dsh_orb\inbox\` 再在文字里给真实路径。真机验证：用户手机发 `.xlsx`（19 KB）→ 落进 `inbox` → 她**自己**用 Python 3 + `openpyxl`（`data_only=False`、逐格读 `A1:AG68`）读完整张表，写出 299 行结构化摘要。
