@@ -13,7 +13,7 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { Appearance, ThemePreference } from './appearance.ts'
 import { avatarPresetSrc } from './avatar-presets.ts'
 import type { ModelCatalog } from './catalog.ts'
-import { chatModeWorkspace, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
+import { appendDiaryEntry, chatModeWorkspace, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
 import { cancelRuntimeDownload, isRuntimeDownloadCancelled, purgeRuntimeArtifacts, resolveElectronBinary } from './electron-runtime.ts'
 import { helperMain } from './helper-path.ts'
 import {
@@ -377,6 +377,10 @@ export class OrbRuntime {
   private lastEventAt = 0
   private stallRetried = false
   private lastPromptText = ''
+  /** 这一轮他说的原话；回合结束时补进 `diary.md`。被插话顶掉就换成最新的那句。 */
+  private diaryPending = ''
+  /** 上一条已经写进日记的话，防止同一轮重试时写两遍。 */
+  private diaryLogged = ''
   /** 进展看门狗：一轮里的工具画像，用来认出「有动作但没进展」。 */
   private spinReads = new Set<string>()
   private spinWrites = 0
@@ -1160,6 +1164,8 @@ export class OrbRuntime {
     if (!trimmed.includes(SPIN_MARK)) {
       this.spinBasePrompt = trimmed
       this.spinNudges = 0
+      // 记下这一轮他说的原话，回合结束时补一行日记（见 flushDiary）。
+      this.diaryPending = trimmed
     }
     this.voice.activity()
     this.turnInterrupted = false
@@ -2082,7 +2088,31 @@ export class OrbRuntime {
     }
     const reply = [...this.blockOrder].reverse().map((key) => this.blocks.get(key)).find((item) => item?.kind === 'assistant')
     console.error(`dsh-orb: turn done reply=${reply?.text.length ?? 0}`)
+    this.flushDiary()
     this.voice.endTurn()
+  }
+
+  /**
+   * 回合结束时，把这一轮他说的话补进 `memory/diary.md`。
+   *
+   * 原来只有**换会话**时才写日记，一段对话连开几天就等于几天没记；夜间整理读不到新流水，
+   * 长期记忆跟着冻住（2026-11-26～11-28 实测：三天没长一行，整理任务只能回「没有新记录」）。
+   * 这里每轮补一行，笨，但断不了。
+   *
+   * 不 await：日记写不进去不该拖住回合收口，失败只在日志里留一行。
+   */
+  private flushDiary(): void {
+    const text = this.diaryPending
+    this.diaryPending = ''
+    if (text === '' || text === this.diaryLogged) return
+    const mode = this.store.chatMode()
+    if (!mode.enabled || !mode.memory) return
+    const workspace = chatModeWorkspace(mode)
+    if (workspace === '') return
+    this.diaryLogged = text
+    void appendDiaryEntry(workspace, text).catch((error: unknown) => {
+      console.error(`dsh-orb: diary append failed: ${(error as Error).message}`)
+    })
   }
 
   /** Flip one leftover running block to settled, bypassing the empty-text guard in {@link block}. */

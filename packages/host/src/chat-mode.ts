@@ -752,7 +752,8 @@ async function archiveShortMemory(workspace: string): Promise<void> {
   const mine = candidates.find((line) => line.startsWith('我：')) ?? candidates[0]
   const clue = (mine ?? '').replace(/^我：/, '').trim().slice(0, 36)
   if (clue === '') return
-  const day = new Date().toISOString().slice(0, 10)
+  // 必须用本机日期：`toISOString()` 是 UTC，凌晨 4 点写进去会算成前一天。
+  const day = localDate()
   const diary = join(workspace, 'memory', 'diary.md')
   let text = ''
   try {
@@ -767,4 +768,92 @@ async function archiveShortMemory(workspace: string): Promise<void> {
   } catch {
     // 日记写不进去也不该让轮换失败。
   }
+}
+
+/**
+ * 日记的一条有多长（不含日期的正文上限）。
+ *
+ * `diary.md` 自己的规矩是「每条 ≤40 字」——它是流水，不是记录；真正要留下的结论
+ * 由夜间整理蒸进 `MEMORY.md`，日记只负责别让那一步「看不见当天发生过什么」。
+ */
+export const DIARY_TEXT_MAX = 32
+
+/** 一天由插件自动补的行数上限。聊天稠的时候不该把日记淹掉，超了就等下一轮整理。 */
+export const DIARY_AUTO_PER_DAY_MAX = 12
+
+/** 短于这个字数的发言不进日记（「嗯」「好」「在吗」没有信息量）。 */
+export const DIARY_MIN_TEXT = 6
+
+/**
+ * 本机日期（YYYY-MM-DD）。
+ *
+ * 不能用 `toISOString().slice(0, 10)`：那是 UTC，东八区凌晨 4 点写进去会算成前一天，
+ * 而夜间整理正好在 04:19 跑——它自己补的流水行会挂到昨天头上。
+ */
+export function localDate(now: Date = new Date()): string {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+/** 这些是我们自己塞进会话的字符串，不是他说的，别记成日记。 */
+const DIARY_SKIP_PREFIXES = [
+  'You have made a run of tool calls',
+  'You are repeating the exact same tool call',
+  'Background Code agent session',
+  '[SCHEDULE REMINDER',
+]
+
+/**
+ * 一句话 → 一条日记行；不值得记就返回空串。
+ *
+ * 只做确定性变换：压空白、去掉我们自己的注入、截断。**不总结、不改写**——
+ * 总结是夜间整理的事，这里一旦开始「理解」，日记里就会出现不是他说过的话。
+ */
+export function diaryLineFor(raw: string, now: Date = new Date()): string {
+  const text = raw.replace(/\s+/g, ' ').trim()
+  if (text.length < DIARY_MIN_TEXT) return ''
+  if (text.includes(MEMORY_MARK_BEGIN)) return ''
+  for (const prefix of DIARY_SKIP_PREFIXES) {
+    if (text.startsWith(prefix)) return ''
+  }
+  const trimmed = text.length > DIARY_TEXT_MAX ? `${text.slice(0, DIARY_TEXT_MAX).trimEnd()}…` : text
+  return `${localDate(now)} 他：${trimmed}`
+}
+
+/** 写入结果。返回原因是为了让测试和调用方都能分辨「没写」是不是正常。 */
+export type DiaryAppendResult = 'written' | 'skipped' | 'duplicate' | 'capped'
+
+/**
+ * 把这一轮用户说的话追加进 `memory/diary.md`。
+ *
+ * 为什么要有这一步：写日记原来只在**换会话**时发生（见 {@link archiveShortMemory}），
+ * 而实际上一段对话可以连开好几天——11-26 到 11-28 那条会话就是这样，三天里
+ * `diary.md` 一行没长，夜间整理只能如实回一句「没有新记录」，长期记忆就冻住了。
+ *
+ * 这里刻意做得很笨：只记他说的原话（截断），不猜他想干什么。
+ */
+export async function appendDiaryEntry(
+  workspace: string,
+  raw: string,
+  now: Date = new Date(),
+): Promise<DiaryAppendResult> {
+  const line = diaryLineFor(raw, now)
+  if (line === '') return 'skipped'
+  const day = localDate(now)
+  const dir = join(workspace, 'memory')
+  const target = join(dir, 'diary.md')
+  let text = ''
+  try {
+    text = existsSync(target) ? readFileSync(target, 'utf8') : '# 日记\n'
+  } catch {
+    text = '# 日记\n'
+  }
+  const content = line.slice(line.indexOf('：') + 1)
+  const today = text.split('\n').filter((item) => item.startsWith(`${day} `))
+  // 同一天里已经出现过同一句话就不再记：他连着说两遍「在吗」不产生两条流水。
+  if (today.some((item) => item.includes(content))) return 'duplicate'
+  if (today.length >= DIARY_AUTO_PER_DAY_MAX) return 'capped'
+  await mkdir(dir, { recursive: true })
+  await writeFile(target, `${text.replace(/\s+$/, '')}\n${line}\n`, 'utf8')
+  return 'written'
 }

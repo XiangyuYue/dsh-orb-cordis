@@ -1,7 +1,9 @@
 import { defineConfig } from 'tsdown'
 
 export default defineConfig({
-  entry: ['src/index.ts'],
+  // 第二个入口是记忆体检的 CLI：夜间整理任务直接 `node dist/host/memory-lint.js <工作区>`，
+  // 不经过插件加载器，所以它必须能独立运行（只依赖 node:fs / node:path）。
+  entry: ['src/index.ts', 'src/memory-lint.ts'],
   outDir: 'lib',
   format: ['esm'],
   platform: 'node',

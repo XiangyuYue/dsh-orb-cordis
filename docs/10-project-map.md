@@ -41,6 +41,14 @@
 
 ### 已完成
 
+- **记忆写入不断档 + 记忆体检（2026-11-28，宿主 `0.2.0-dsh.123`；思路取自 `FuRongJun-1999/dsh-memory` 的回合提醒与「编译者不得自证」，**没有**引入它的 MCP / Python 依赖）**：
+  - **病根**：`diary.md` 只在**换会话**时被 `archiveShortMemory()` 追一行。11-26～11-28 那段会话连开三天没换过（`floating-session.json` 一直是同一条），日记一行没长，04:19 的夜间整理只能如实回一句「11-27 没有任何新记录」——注入端、整理端都是好的，**断的是写入端**，长期记忆因此冻在 11-26。
+  - **写入**：`chat-mode.ts` 新增 `appendDiaryEntry()` / `diaryLineFor()` / `localDate()`；`orb.ts` 在 `submitPrompt()` 记下这一轮的原话，`finishTurn()` → `flushDiary()` 补一行 `YYYY-MM-DD 他：…`。只做确定性变换（压空白、剥掉我们自己的注入、截断到 32 字），**不总结、不改写**——总结是夜间整理的事，这里一旦开始「理解」就会把不是他说的话写进日记。同日同句去重，每天上限 12 行；不 await，写不进去只留一行日志。
+  - 顺手修的 bug：轮换时那行日记原来用 `toISOString().slice(0, 10)`（UTC），东八区凌晨写进去会挂到前一天，改成 `localDate()`。
+  - **体检**：新增 `memory-lint.ts`（tsdown 第二个入口 → `dist/host/memory-lint.js`，9.5 KB、零依赖，可脱离插件直接 `node` 跑）。七类确定性判据：缺文件 / 超预算（`MEMORY.md` 2600 字、50 行；`state.md` 900 字）/ 注入标记混入正文 / 手机号·身份证·密钥·银行卡 / 两条几乎同义（2-gram Jaccard ≥ 0.75）/ 新条目里的版本号与提交号在 `diary`+`archive` 里查不到（「名实门」的轻量版）/ 写着「未发·已备好」且已过 7 天。有 ERROR 时退出码 1。
+  - 夜间任务提示词同步改：先跑体检；带 🔒 的条目只准合并改写、不准删；删任何条目之前先整份归档；新条目带版本号/提交号的必须在日记里有出处；回复里要原样贴出体检结论行。
+  - 验证：`tsc`（host）干净；新增 16 例全过（`diary-append` 7 + `memory-lint` 9），`chat-mode` 原有 10 例仍全过。`runtime.test.ts` 在本机本来就跑不完（把改动 stash 掉再跑同样卡住，与本次无关）。装机后 `dist/host/` 多了 `memory-lint.js`；用**装好的** CLI 跑真实工作区，得到 `0 ERROR / 2 WARN`——`MEMORY.md` 51 行超 50、11-10 那条「0.6.3 已备好未发」已过期 19 天（两条都是真问题）。
+
 - **视口守卫 + 球占桌面按成员判定（2026-11-28，宿主 `0.2.0-dsh.122`，移植上游 `3a89f1f` 守卫半 + `716edd1`）**：
   - **视口守卫**：`coordinate-mode.ts` 的观察缓存多记一列 `bounds`（拍照时的逻辑屏幕矩形），新增 `lastObservedBounds()` 与容差 4pt 的 `boundsStillMatch()`；`plugin.ts` 在 `click` / `input_text` / `scroll` / `long_press` / `drag` 五个动作**真正发出去之前**比对，窗口挪了/缩了就直接返回 `VIEWPORT_CHANGED` + 重拍一张，而不是拿旧坐标点空。`observe.ts` 的 `ObservedScreen` 带 `bounds`，回给模型的字段里用 `stripScreenBounds()` 去掉它（别让模型看见内部矩形）。
   - **球占桌面**：判定"这是不是球在用的会话"从**看 preset** 改成**看成员集合**——`ScreenOwnerState` 加 `ballSessions`，宿主 `publishScreenOwner()` 每次认领就登记一个；读不到集合（旧宿主）才退回原来的 preset 规则。原来的毛病是：主窗开一个同样跑 `computer-use` preset 的 chat，球一占桌面，那个 chat 会**同时丢掉 `pwsh` 和 GUI 工具**，而且看起来像"某个模型不行"。
@@ -214,7 +222,7 @@
 | --- | --- |
 | 端到端试听通义 | `orb-voice.json` 就是 `ttsBackend=qwen`，dsh.112 起手机播报镜像的就是它的 PCM，真机出过声 |
 | 设置页「插件更新」卡片移除 | `packages/client-settings/src` 里 grep「更新」零命中，界面上早就没有；剩下的是被 `update.ts` 关掉的宿主机制 |
-| 版本号改 `0.2.0-dsh.N` | 已是 `dsh.121` |
+| 版本号改 `0.2.0-dsh.N` | 已是 `dsh.123` |
 | 迁私有仓库 | 2026-11-28 推到 `private` = `github.com/XiangyuYue/dsh-orb`（此前是空仓库） |
 | 手机发来的 office 文件由宿主抽正文 | **不需要**：2026-11-28 实测她拿 `inbox` 里的 `.xlsx` 自己跑 openpyxl 读完整表，`.pdf` 也能自己转 txt/md，见上方「文件真的能读」 |
 
