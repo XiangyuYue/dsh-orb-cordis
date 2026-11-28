@@ -1313,7 +1313,17 @@ export class OrbRuntime {
       }
       if (store === undefined) throw new Error('宿主没有附件存储，暂时收不了文件。')
       const saved = await store.saveFile({ data: item.data, name: item.name })
-      parts.push({ type: 'file', attachment: saved })
+      // A `file` block never reaches the model as content: DSH projects it into "read this
+      // path with your tools", and resolves that path inside the agent's own filesystem
+      // world — which does not mount the attachment store, so she would only learn the
+      // limitation. Hand her a copy inside her workspace and name it in plain text.
+      const copy = await this.saveInboxCopy(item.data, item.name)
+      parts.push({
+        type: 'text',
+        text: copy === undefined
+          ? `[文件] ${item.name}（${saved.bytes} 字节）收到了，但没能落到可读目录，读不到内容。`
+          : `[文件] ${item.name}（${saved.bytes} 字节）已存到 ${copy}，需要时直接用文件工具读它。`,
+      })
       view.push({
         kind: 'file',
         attachmentId: String(saved.attachmentId),
@@ -1325,6 +1335,30 @@ export class OrbRuntime {
       })
     }
     return { view, parts }
+  }
+
+  /**
+   * Write a readable copy of one phone upload into her workspace and return its path.
+   * Collisions keep both files (`name-2.docx`), so sending the same name twice never
+   * silently overwrites what she was looking at.
+   */
+  private async saveInboxCopy(data: Buffer, name: string): Promise<string | undefined> {
+    const workspace = this.store.workspaceDirectory()
+    const root = join(workspace, 'inbox')
+    try {
+      await mkdir(root, { recursive: true })
+      const safe = safeFileName(name)
+      const dot = safe.lastIndexOf('.')
+      const stem = dot > 0 ? safe.slice(0, dot) : safe
+      const tail = dot > 0 ? safe.slice(dot) : ''
+      let target = join(root, safe)
+      for (let n = 2; existsSync(target) && n < 100; n++) target = join(root, `${stem}-${String(n)}${tail}`)
+      await writeFile(target, data)
+      return target
+    } catch (error) {
+      console.error(`dsh-orb: inbox copy failed: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
   }
 
   /** The durable attachment service, present on every Host that can take an image. */
@@ -3232,6 +3266,17 @@ function attachmentsOf(content: unknown): MobileBlockAttachment[] {
     }
   }
   return items
+}
+
+/** A filename that is safe on Windows and still recognisable: no separators, no reserved chars. */
+function safeFileName(raw: string): string {
+  const cleaned = raw
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .replace(/^\.+/, '')
+  const limited = cleaned.length > 90 ? cleaned.slice(0, 90) : cleaned
+  return limited === '' || limited === '.' ? 'file' : limited
 }
 
 /** Content type from the leading bytes; the stored object carries no metadata of its own. */

@@ -184,6 +184,15 @@ WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支
 
 已知边界：图片要模型本身支持看图（`inputModalities` 里得有 `image`），纯文本模型会被拒；文件目前只是「存进去并引用」，没有做解析或摘要。
 
+**文件为什么不能走 `file` 块（2026-11-28 定案）**：DSH 永远不会把文件内容喂给模型。`dsh-llm` 里 `fileHandleText()` 把 `file` 块换成一句文字：
+
+- 路径能解析：`[File "x.docx" (N bytes, sha256:…): verbatim read-only copy saved at "PATH". Read that path with your file tools …]`
+- 路径解析不了：`[… was uploaded, but the current execution environment cannot access a readable path. Report that limitation …]`
+
+而那个 PATH 是 `attachments.fileHostPath()` 再经 `ctx.get('fs')?.processPathFromHostPath()` 映射出来的「执行世界路径」。附件库不在会话的 fs 世界里，所以映射不到，模型拿到的就是第二句——表现就是「她收不到文件」。
+
+所以手机发来的文件改走这条：宿主另写一份到 `join(store.workspaceDirectory(), 'inbox')`（同名自动 `-2`，不覆盖），这一轮的文字里加一行 `[文件] 名字（N 字节）已存到 <真实路径>，需要时直接用文件工具读它。`。**不再把 `file` 块放进 prompt**——它只会让她回一句「我这个环境读不到」。
+
 ## 8. 边界
 
 - DSH 必须运行；电脑关机或睡眠后，手机不能继续聊。
@@ -237,3 +246,5 @@ API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHa
 - **`Image()` 要 `file://` URI**：给它裸沙箱路径 `/data/storage/...` 不报错，只是永远画不出来（我们看到的是一块灰占位）。`fileUri.getUriFromPath(path)` 一行解决。
 - **选择器的文件名是百分号编码的，而且可能编两层**：直接拿 uri 最后一段当文件名，再 `encodeURIComponent` 拼进 `/upload?name=`，宿主 `searchParams` 只解一层，看到的就是 `%E5%8A%9F…`。要在手机端先解码（缺失时容错），宿主再兜一层。
 - **存储层会把长名字截到 120 字符**：截断点可能落在一个 `%XX` 中间，`decodeURIComponent` 于是整串抛异常、解码全线放弃。修法两条：削掉悬空的 `%` 再解；以及宿主直接用上传时的原名，不要回读存储层的编码文件名。
+- **`file` 内容块对模型等于「一句话」**：DSH 的 `fileHandleText()` 只给路径和「你自己去读」，而且路径要先映射进会话的 fs 世界；附件库不在那个世界里，映射失败就变成「本环境读不到，去告诉用户这个限制」。这就是「发文件她收不到」的真正来源——**不要依赖这个块**，另存一份到她的工作区、把真实路径写进文字里。
+- **判断依据别只看 UI**：文件和图片一样，UI 上显示得出来只说明元数据通了；内容有没有到模型是两件事。验文件要让她说出文件里的字。
