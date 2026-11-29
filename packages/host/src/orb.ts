@@ -2318,6 +2318,10 @@ export class OrbRuntime {
     const quiet = this.turnSource === 'mobile'
       && typeof record?.type === 'string'
       && QUIET_TO_HELPER.has(record.type)
+    // 临时诊断（dsh.126）：手机回合到底往悬浮球发了什么。查完就删。
+    if (this.turnSource === 'mobile') {
+      console.error(`dsh-orb: mobile frame ${String(record?.type ?? '?')} suppressed=${quiet}`)
+    }
     if (!quiet) for (const socket of this.sockets) this.send(socket, message)
     if (!this.mobile) return
     // 后台 agent 的完成回执是给电脑看的（他派活的地方），手机只留跟她的对话。
@@ -3566,7 +3570,7 @@ function userText(data: unknown): string {
  * 这里列**要挡的**，不列要放的：控制帧（overlay / cloak / voice-*）种类多，而且每种
  * 都等着助手回执，漏一个就是整轮失败；视觉帧就这几种，漏了顶多多弹一次面板。
  */
-const QUIET_TO_HELPER = new Set(['block', 'block-drop', 'turn', 'status'])
+const QUIET_TO_HELPER = new Set(['block', 'block-drop', 'turn', 'status', 'agents', 'question'])
 
 /**
  * Model-facing tails the code_agent completion notices append; the ball shows

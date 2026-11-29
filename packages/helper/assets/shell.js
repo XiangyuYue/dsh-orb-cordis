@@ -471,6 +471,8 @@ function main() {
   }
 
   function setRunning(next, interrupted = false) {
+    // 临时诊断（dsh.126）：谁把球叫醒的。查完删。
+    try { api.diag?.(`setRunning=${next} interrupted=${interrupted} expanded=${expanded} pinned=${pinned}`) } catch {}
     running = next
     if (pageClosed()) return
     document.body.classList.toggle('running', running)
