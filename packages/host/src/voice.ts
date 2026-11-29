@@ -126,6 +126,12 @@ export class VoiceController {
   private mode: ListenMode = 'off'
   /** 子进程最近一次采集带不带回声消除。还没收到 mic 时按没有算。 */
   private echoCancel = false
+  /**
+   * 只合成不响：手机发起的回合由手机出声，电脑这边不能跟着喊。
+   *
+   * 不能直接关掉 TTS——手机播的是宿主镜像出去的那份 PCM，关掉合成等于把手机关一起哑了。
+   */
+  private silent = false
   /** 上次发给子进程的设备占用。提问卡关掉后重新打开时用来把种子清零。 */
   private device = false
   /** 停止或退下之后，被停的那一轮剩下的正文都不播，直到下一轮开始。 */
@@ -294,6 +300,16 @@ export class VoiceController {
     if (this.live) this.link?.send({ type: 'stop-speak', id: 'new-turn' })
     this.pushListen(false)
     this.poll()
+  }
+
+  /**
+   * 这一轮只合成、不响。
+   *
+   * 由 orb 按回合来源设置：手机发起的回合设 true，电脑这边保持安静，但 PCM 照旧
+   * 镜像进手机出箱；桌面发起的回合设 false，两边都出声。每轮重置，不跨回合遗留。
+   */
+  setSilent(silent: boolean): void {
+    this.silent = silent
   }
 
   /**
@@ -774,7 +790,7 @@ export class VoiceController {
       debug(`dispatch ${effect.type} id=${effect.id}${effect.type === 'play' ? ` text=${effect.text.length}` : ''} link=${this.link !== undefined} live=${this.live}`)
       if (effect.type === 'play') {
         this.audioItems.set(effect.id, { key: this.assistantKey, text: effect.text })
-        this.link?.send({ type: 'speak', id: effect.id, text: effect.text })
+        this.link?.send({ type: 'speak', id: effect.id, text: effect.text, ...(this.silent ? { silent: true } : {}) })
       } else {
         this.audioItems.clear()
         this.options.audioStop?.()

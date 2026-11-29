@@ -401,7 +401,16 @@ class Engine {
     this.syncMic()
   }
 
-  speak(id: string, text: string): void {
+  /**
+   * 只合成、不响（手机发起的回合用）。
+   *
+   * 音量置 0 而不是跳过播放：音频仍然要过 `mirrorAudio` 送给出箱，手机那边才有声音；
+   * 跳过播放会让手机也一起哑掉——那不是解耦，是把两边都关掉。
+   */
+  private speakSilent = false
+
+  speak(id: string, text: string, silent = false): void {
+    this.speakSilent = silent
     // The host normally serializes sentences, but a new command can arrive while an old
     // player is still draining. Make the new sentence the only audio before it starts.
     this.stopSpeak()
@@ -417,7 +426,7 @@ class Engine {
       return
     }
     const speed = this.settings?.ttsSpeed ?? 1.5
-    const volume = this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME
+    const volume = this.speakSilent ? 0 : (this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME)
     const worker = this.ensureTts()
     if (!worker) {
       debug(`local id=${id} no-worker`)
@@ -479,7 +488,7 @@ class Engine {
       emit({ type: 'playback', id, phase: 'end' })
       return
     }
-    const volume = settings?.ttsVolume ?? DEFAULT_TTS_VOLUME
+    const volume = this.speakSilent ? 0 : (settings?.ttsVolume ?? DEFAULT_TTS_VOLUME)
     this.armed = { id, token }
     void synthesizeCustom({
       baseUrl,
@@ -537,7 +546,7 @@ class Engine {
     }
     const voice = this.settings?.qwenVoice ?? DEFAULT_QWEN_VOICE
     const speed = this.settings?.qwenSpeed ?? DEFAULT_QWEN_SPEED
-    const volume = this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME
+    const volume = this.speakSilent ? 0 : (this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME)
     let player: StreamPlayer | undefined
     let line: { text: string, startedAt: number, endedAt: number | undefined } | undefined
     let job: QwenSpeech | undefined
@@ -1721,8 +1730,9 @@ function main(): void {
       }
       if (message.type === 'speak' && typeof message.id === 'string') {
         const spoken = typeof (message as { text?: unknown }).text === 'string' ? (message as { text: string }).text : ''
-        debug(`stdin speak id=${message.id} chars=${spoken.length}`)
-        if (engine) engine.speak(message.id, spoken)
+        const silent = (message as { silent?: unknown }).silent === true
+        debug(`stdin speak id=${message.id} chars=${spoken.length} silent=${silent}`)
+        if (engine) engine.speak(message.id, spoken, silent)
         else {
           emit({ type: 'playback', id: message.id, phase: 'start' })
           emit({ type: 'playback', id: message.id, phase: 'end' })

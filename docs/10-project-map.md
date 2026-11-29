@@ -41,6 +41,12 @@
 
 ### 已完成
 
+- **手机回合与桌面解耦（2026-11-29，宿主 `0.2.0-dsh.124`）**：
+  - **后台回执不上手机**：`code_agent` 干完会往她的会话里塞一条「Background Code agent session … finished this task」，主机把它渲染成 `notice` 卡片；手机协议原本接受 `notice`，于是他手机上全是派活回执。现在 `broadcast()` 和手机快照都跳过 `notice`——桌面照旧看得到，手机上只剩他跟她的对话。
+  - **回合带来源**：`onPrompt(text, attachments, source)` 多一个 `'ball' | 'mobile'`；手机网关传 `'mobile'`。`broadcast()` 对手机发起的回合不推悬浮球 socket，只回手机，所以用 APP 时面板不再弹（唯一的例外是 `turn` 状态帧，几百字节，用来把球从「忙」里放出来，否则被插话时会卡在忙）。
+  - **电脑静音、手机出声**：语音「只合成不响」——`speak` 命令带 `silent`，子进程把音量置 0 但**照样 `mirrorAudio`**。跳过播放会让手机一起哑掉，那不是解耦；音量置 0 才是。
+  - 验证：`host` / `voice` tsc 干净；`voice` 102 通过 / 6 跳过 / 0 失败；装机后 `turnSource`(4)、`setSilent`(2)、`speakSilent`(5) 命中。
+
 - **记忆写入不断档 + 记忆体检（2026-11-28，宿主 `0.2.0-dsh.123`；思路取自 `FuRongJun-1999/dsh-memory` 的回合提醒与「编译者不得自证」，**没有**引入它的 MCP / Python 依赖）**：
   - **病根**：`diary.md` 只在**换会话**时被 `archiveShortMemory()` 追一行。11-26～11-28 那段会话连开三天没换过（`floating-session.json` 一直是同一条），日记一行没长，04:19 的夜间整理只能如实回一句「11-27 没有任何新记录」——注入端、整理端都是好的，**断的是写入端**，长期记忆因此冻在 11-26。
   - **写入**：`chat-mode.ts` 新增 `appendDiaryEntry()` / `diaryLineFor()` / `localDate()`；`orb.ts` 在 `submitPrompt()` 记下这一轮的原话，`finishTurn()` → `flushDiary()` 补一行 `YYYY-MM-DD 他：…`。只做确定性变换（压空白、剥掉我们自己的注入、截断到 32 字），**不总结、不改写**——总结是夜间整理的事，这里一旦开始「理解」就会把不是他说的话写进日记。同日同句去重，每天上限 12 行；不 await，写不进去只留一行日志。

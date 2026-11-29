@@ -377,6 +377,8 @@ export class OrbRuntime {
   private lastEventAt = 0
   private stallRetried = false
   private lastPromptText = ''
+  /** 这一轮是他从悬浮球/桌面发起的，还是从手机 APP 发起的。 */
+  private turnSource: 'ball' | 'mobile' = 'ball'
   /** 这一轮他说的原话；回合结束时补进 `diary.md`。被插话顶掉就换成最新的那句。 */
   private diaryPending = ''
   /** 上一条已经写进日记的话，防止同一轮重试时写两遍。 */
@@ -955,9 +957,15 @@ export class OrbRuntime {
     this.pollAgents(true)
   }
 
-  private async onPrompt(text: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
+  private async onPrompt(
+    text: string,
+    attachments: readonly MobileAttachment[] = [],
+    source: 'ball' | 'mobile' = 'ball',
+  ): Promise<void> {
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return
+    // 从哪来的决定这一轮往哪说话：手机回合不推面板、不响电脑喇叭，见 broadcast()。
+    this.turnSource = source
     // Store the attachments first: the durable ids are what let the phone redraw the message as a
     // photo instead of the `[图片] 文件名` line, and they survive a reconnect.
     const prepared = await this.prepareAttachments(attachments)
@@ -1173,6 +1181,8 @@ export class OrbRuntime {
     await this.maybeRotateSession()
     // 不再换会话：前台留在原地，重活交给 code_agent 派出去的 Worker（文章第 2 节）。
     this.beginTurn()
+    // 手机发起的回合只让手机出声：电脑这边静音，音频照旧镜像进手机出箱。
+    this.voice.setSilent(this.turnSource === 'mobile')
     // 记忆必须先落进 AGENTS.md 再发这条消息：模型的指令是在回合开始时读的。
     await this.refreshMemory()
     this.pendingMemoryPrefix = this.memoryPrefix()
@@ -1568,7 +1578,7 @@ export class OrbRuntime {
           return name === '' ? '阿岚' : name
         },
         snapshot: () => this.mobileSnapshot(),
-        prompt: (text, attachments) => this.onPrompt(text, attachments),
+        prompt: (text, attachments) => this.onPrompt(text, attachments, 'mobile'),
         readAttachment: (attachmentId) => this.readAttachment(attachmentId),
         stop: async () => {
           if (this.sessionId && this.turnRunning) await this.stopTurn(this.turnEpoch)
@@ -1610,7 +1620,8 @@ export class OrbRuntime {
     const messages: MobileMessage[] = []
     for (const key of this.blockOrder) {
       const item = this.blocks.get(key)
-      if (!item || (item.kind !== 'user' && item.kind !== 'assistant' && item.kind !== 'notice')) continue
+      // 手机只读跟她的对话：后台 agent 的完成回执（notice）不上手机，桌面照旧显示。
+      if (!item || (item.kind !== 'user' && item.kind !== 'assistant')) continue
       const text = item.kind === 'user' ? this.stripMemoryPrefix(item.text) : item.text
       if (text.trim() === '') continue
       const attachments = item.kind === 'user' ? this.blockAttachments.get(item.key) : undefined
@@ -2297,9 +2308,15 @@ export class OrbRuntime {
   }
 
   private broadcast(message: unknown): void {
-    for (const socket of this.sockets) this.send(socket, message)
-    if (!this.mobile) return
     const record = asRecord(message)
+    // 手机发起的回合只回给手机：面板不推、悬浮球不弹，电脑这边保持安静。
+    // 桌面发起的回合照旧两边一起走——手机始终是"另一个屏幕"，不是另一个会话。
+    // `turn` 例外：几百字节的状态归一化必须送到，否则球可能停在"忙"上。
+    const quiet = this.turnSource === 'mobile' && record?.type !== 'turn'
+    if (!quiet) for (const socket of this.sockets) this.send(socket, message)
+    if (!this.mobile) return
+    // 后台 agent 的完成回执是给电脑看的（他派活的地方），手机只留跟她的对话。
+    if (record?.type === 'block' && record.kind === 'notice') return
     if (record?.type === 'block' && record.kind === 'user' && typeof record.text === 'string') {
       const text = this.stripMemoryPrefix(record.text)
       const attachments = typeof record.key === 'string' ? this.blockAttachments.get(record.key) : undefined
