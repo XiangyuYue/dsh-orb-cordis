@@ -2317,7 +2317,7 @@ export class OrbRuntime {
     // step 0 就失败，手机上表现成「发送失败」（2026-11-30 实测栽过一次）。
     const quiet = this.turnSource === 'mobile'
       && typeof record?.type === 'string'
-      && QUIET_TO_HELPER.has(record.type)
+      && (QUIET_TO_HELPER.has(record.type) || isVoiceFrame(record.type))
     // 临时诊断（dsh.126）：手机回合到底往悬浮球发了什么。查完就删。
     if (this.turnSource === 'mobile') {
       console.error(`dsh-orb: mobile frame ${String(record?.type ?? '?')} suppressed=${quiet}`)
@@ -3571,6 +3571,17 @@ function userText(data: unknown): string {
  * 都等着助手回执，漏一个就是整轮失败；视觉帧就这几种，漏了顶多多弹一次面板。
  */
 const QUIET_TO_HELPER = new Set(['block', 'block-drop', 'turn', 'status', 'agents', 'question'])
+
+/**
+ * `voice-*` 整族也不该在手机回合里发给悬浮球。
+ *
+ * `voice-hold` 是实锤：渲染端 `applyVoiceHold(true)` 里直接 `setExpanded(true)`，
+ * 于是「她在手机上回你」就变成了「电脑这边弹出聊天窗」（2026-11-30 用诊断日志抓到）。
+ * 整族一起挡：level 是电平条、mode 是听法、speech 是播报态，桌面都不该跟着动。
+ */
+function isVoiceFrame(type: string): boolean {
+  return type.startsWith('voice-')
+}
 
 /**
  * Model-facing tails the code_agent completion notices append; the ball shows

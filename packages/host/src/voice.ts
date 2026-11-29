@@ -309,6 +309,7 @@ export class VoiceController {
    * 镜像进手机出箱；桌面发起的回合设 false，两边都出声。每轮重置，不跨回合遗留。
    */
   setSilent(silent: boolean): void {
+    if (silent !== this.silent) console.error(`dsh-orb: voice silent=${silent}`)
     this.silent = silent
   }
 
@@ -790,6 +791,8 @@ export class VoiceController {
       debug(`dispatch ${effect.type} id=${effect.id}${effect.type === 'play' ? ` text=${effect.text.length}` : ''} link=${this.link !== undefined} live=${this.live}`)
       if (effect.type === 'play') {
         this.audioItems.set(effect.id, { key: this.assistantKey, text: effect.text })
+        // 临时诊断（dsh.127）：确认 silent 真的发下去了。查完删。
+        if (this.silent) console.error(`dsh-orb: speak sent silent id=${effect.id}`)
         this.link?.send({ type: 'speak', id: effect.id, text: effect.text, ...(this.silent ? { silent: true } : {}) })
       } else {
         this.audioItems.clear()
