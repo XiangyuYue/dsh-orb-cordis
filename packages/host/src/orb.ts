@@ -2311,8 +2311,13 @@ export class OrbRuntime {
     const record = asRecord(message)
     // 手机发起的回合只回给手机：面板不推、悬浮球不弹，电脑这边保持安静。
     // 桌面发起的回合照旧两边一起走——手机始终是"另一个屏幕"，不是另一个会话。
-    // `turn` 例外：几百字节的状态归一化必须送到，否则球可能停在"忙"上。
-    const quiet = this.turnSource === 'mobile' && record?.type !== 'turn'
+    //
+    // 只挡**看得见的那几种**帧。overlay/cloak 这类控制帧必须照常送到：它们是
+    // 遮罩守卫跟助手要回执用的，挡掉的下场是 `overlay ack timed out`——回合在
+    // step 0 就失败，手机上表现成「发送失败」（2026-11-30 实测栽过一次）。
+    const quiet = this.turnSource === 'mobile'
+      && typeof record?.type === 'string'
+      && QUIET_TO_HELPER.has(record.type)
     if (!quiet) for (const socket of this.sockets) this.send(socket, message)
     if (!this.mobile) return
     // 后台 agent 的完成回执是给电脑看的（他派活的地方），手机只留跟她的对话。
@@ -3554,6 +3559,14 @@ function userText(data: unknown): string {
   if (source && source.kind !== undefined && source.kind !== 'user') return ''
   return textOf(record.content)
 }
+
+/**
+ * 手机回合里不回给悬浮球的帧：都是「看得见」的那几种。
+ *
+ * 这里列**要挡的**，不列要放的：控制帧（overlay / cloak / voice-*）种类多，而且每种
+ * 都等着助手回执，漏一个就是整轮失败；视觉帧就这几种，漏了顶多多弹一次面板。
+ */
+const QUIET_TO_HELPER = new Set(['block', 'block-drop', 'turn', 'status'])
 
 /**
  * Model-facing tails the code_agent completion notices append; the ball shows
