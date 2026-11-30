@@ -14,6 +14,14 @@ import type { Appearance, ThemePreference } from './appearance.ts'
 import { avatarPresetSrc } from './avatar-presets.ts'
 import type { ModelCatalog } from './catalog.ts'
 import { appendDiaryEntry, chatModeWorkspace, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
+import {
+  dueWindow,
+  isSilentReply,
+  localDay,
+  readProactiveSettings,
+  renderProactivePrompt,
+  type ProactiveSettings,
+} from './proactive.ts'
 import { cancelRuntimeDownload, isRuntimeDownloadCancelled, purgeRuntimeArtifacts, resolveElectronBinary } from './electron-runtime.ts'
 import { helperMain } from './helper-path.ts'
 import {
@@ -467,6 +475,14 @@ export class OrbRuntime {
   private updater: UpdateChecker | undefined
   /** Optional LAN/WSS phone view. It shares this runtime instead of creating a second agent. */
   private mobile: MobileGateway | undefined
+  /** 自处时间：到点把她叫醒，让她自己决定要不要找他。 */
+  private proactive: ProactiveSettings | undefined
+  private proactiveTimer: ReturnType<typeof setInterval> | undefined
+  private proactiveDay = ''
+  private proactiveSpoken = 0
+  private proactiveFired = new Set<string>()
+  /** 这一轮是她自己醒的，不是他发的：沉默标记要能吞掉。 */
+  private proactiveTurn = false
   private mobileAudio: MobileAudioOutbox | undefined
   private mobileStarting: Promise<void> | undefined
   private mobileStopped = false
@@ -1615,6 +1631,55 @@ export class OrbRuntime {
     if (gateway) void gateway.stop()
   }
 
+  /**
+   * 自处时间：让她在没人叫的时候也能自己醒过来。
+   *
+   * 宿主只负责到点叫醒她、告诉她几点了、今天已经主动过几次；**说不说、说什么由她自己定**。
+   * 配置在 profile 的 `orb-proactive.json`；文件不存在或 enabled 不为 true 就什么都不做。
+   */
+  startProactive(): void {
+    this.stopProactive()
+    const settings = readProactiveSettings(this.store.dir)
+    if (!settings.enabled || settings.windows.length === 0 || settings.maxPerDay <= 0) return
+    this.proactive = settings
+    this.proactiveDay = localDay(new Date())
+    this.proactiveSpoken = 0
+    this.proactiveFired.clear()
+    this.proactiveTimer = setInterval(() => { this.tickProactive() }, 30_000)
+    this.proactiveTimer.unref?.()
+  }
+
+  stopProactive(): void {
+    if (this.proactiveTimer !== undefined) clearInterval(this.proactiveTimer)
+    this.proactiveTimer = undefined
+    this.proactive = undefined
+    this.proactiveTurn = false
+  }
+
+  private tickProactive(): void {
+    const settings = this.proactive
+    if (settings === undefined) return
+    const now = new Date()
+    const day = localDay(now)
+    if (day !== this.proactiveDay) {
+      this.proactiveDay = day
+      this.proactiveSpoken = 0
+      this.proactiveFired.clear()
+    }
+    // 正在干活就别插话；到点的窗口错过就错过，不补发。
+    if (this.turnRunning || this.proactiveSpoken >= settings.maxPerDay) return
+    const window = dueWindow(now, settings.windows, this.proactiveFired)
+    if (window === undefined) return
+    this.proactiveFired.add(`${day} ${window}`)
+    this.proactiveSpoken += 1
+    this.proactiveTurn = true
+    const text = renderProactivePrompt(settings, now, this.proactiveSpoken - 1)
+    void this.submitPrompt(text).catch((error: unknown) => {
+      this.proactiveTurn = false
+      console.error(`dsh-orb: proactive prompt failed: ${(error as Error).message}`)
+    })
+  }
+
   /** A fresh phone connection gets whole messages, never a token-by-token reconstruction task. */
   private mobileSnapshot(): { sessionId: string | null; running: boolean; messages: MobileMessage[]; audio: MobileAudioClip[] } {
     const messages: MobileMessage[] = []
@@ -2100,6 +2165,7 @@ export class OrbRuntime {
     const reply = [...this.blockOrder].reverse().map((key) => this.blocks.get(key)).find((item) => item?.kind === 'assistant')
     console.error(`dsh-orb: turn done reply=${reply?.text.length ?? 0}`)
     this.flushDiary()
+    this.proactiveTurn = false
     this.voice.endTurn()
   }
 
@@ -2153,6 +2219,16 @@ export class OrbRuntime {
     const previousText = previous?.text ?? ''
     const next = clip(mode === 'append' ? `${previousText}${text}` : text, 20_000)
     if (!next.trim() && kind !== 'tool') return
+    // 自处时间里她只回了那句沉默标记：整条吞掉——不上面板、不上手机、不出声。
+    if (
+      kind === 'assistant'
+      && this.proactiveTurn
+      && this.proactive !== undefined
+      && isSilentReply(next, this.proactive.silentMarker)
+    ) {
+      if (this.blocks.has(key)) this.dropBlock(key)
+      return
+    }
     const mergedDetail = detail === undefined ? previous?.detail : {
       args: detail.args ?? previous?.detail?.args ?? '',
       result: detail.result ?? previous?.detail?.result ?? '',

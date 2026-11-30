@@ -89,6 +89,8 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
     void runtime.startMobile().catch((error: unknown) => {
       console.error(`dsh-orb: mobile gateway failed: ${error instanceof Error ? error.message : String(error)}`)
     })
+    // 自处时间：到点把她叫醒，让她自己决定要不要找他说话（配置见 orb-proactive.json）。
+    runtime.startProactive()
     // Theme and locale follow the official settings document; a missing
     // settings service leaves the ball on its system defaults.
     const detachAppearance = watchAppearance(ctx, (appearance) => { runtime.setAppearance(appearance) })
@@ -129,6 +131,7 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
       detachAppearance()
       detachUpdates()
       detachHistory()
+      runtime.stopProactive()
       runtime.stopMobile()
       runtime.halt()
     }
