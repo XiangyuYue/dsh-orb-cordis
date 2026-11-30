@@ -45,8 +45,15 @@ function Ensure-Dsh {
 }
 
 function Test-MobileGateway {
-    & curl.exe --noproxy '*' --silent --show-error --fail --max-time 3 'http://127.0.0.1:17381/health' 2>$null | Out-Null
-    return $LASTEXITCODE -eq 0
+    # 必须吞掉异常：网关还没起来时 curl 会失败，而 $ErrorActionPreference='Stop' 会把
+    # 一次「正常的失败探测」升级成未捕获异常——整个 supervisor 直接退出（2026-11-29 就是这样
+    # 在冷启动时静默死掉，公网 502 了一整天）。
+    try {
+        & curl.exe --noproxy '*' --silent --show-error --fail --max-time 3 'http://127.0.0.1:17381/health' 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
 }
 
 if ($CheckOnly) {
@@ -77,7 +84,13 @@ $lastState = ''
 try {
     Write-Log 'Local supervisor started.'
     while ($true) {
-        Ensure-Dsh
+        try {
+            Ensure-Dsh
+        } catch {
+            Write-Log ('Ensure-Dsh failed: ' + $_.Exception.Message)
+            Start-Sleep -Seconds 15
+            continue
+        }
         if (-not (Test-MobileGateway)) {
             if ($lastState -ne 'waiting-gateway') {
                 Write-Log 'Waiting for the DSH mobile gateway on 127.0.0.1:17381.'

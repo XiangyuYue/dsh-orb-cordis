@@ -248,3 +248,7 @@ API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHa
 - **存储层会把长名字截到 120 字符**：截断点可能落在一个 `%XX` 中间，`decodeURIComponent` 于是整串抛异常、解码全线放弃。修法两条：削掉悬空的 `%` 再解；以及宿主直接用上传时的原名，不要回读存储层的编码文件名。
 - **`file` 内容块对模型等于「一句话」**：DSH 的 `fileHandleText()` 只给路径和「你自己去读」，而且路径要先映射进会话的 fs 世界；附件库不在那个世界里，映射失败就变成「本环境读不到，去告诉用户这个限制」。这就是「发文件她收不到」的真正来源——**不要依赖这个块**，另存一份到她的工作区、把真实路径写进文字里。
 - **判断依据别只看 UI**：文件和图片一样，UI 上显示得出来只说明元数据通了；内容有没有到模型是两件事。验文件要让她说出文件里的字。
+- **人在外面连不上，公网 502（2026-11-30）**：`alan.evanyuepersonalagent.site` 解析正常、返回 502，本机网关 `127.0.0.1:17381/health` 却是 200——断的是**反向隧道**，不是 DSH 也不是 Cloudflare。
+  - 根因：`Start-AlanLocal.ps1` 的 supervisor 在「DSH 没在跑、要先拉起它」的冷启动路径上，3 秒后就去探测网关；`Test-MobileGateway` 里的 `curl.exe` 失败，配上脚本顶上的 `$ErrorActionPreference = 'Stop'`，一次**正常的失败探测**被升级成未捕获异常，`finally` 打出「Local supervisor stopped」，进程直接退出。而计划任务只有「登录时」一个触发器，于是隧道再也没人拉起来——从 11-29 10:53 一直 502 到次日中午。
+  - 判断依据：`local-service.log` 里 10:53:47 启动、10:53:48「DSH is not running; starting it」、10:53:51「Local supervisor stopped」，中间没有任何「Waiting for the DSH mobile gateway」；而历史上这行一次都没出现过——说明 `Test-MobileGateway` 从来没机会返回 false，一失败就抛。
+  - 修法：`Test-MobileGateway` 用 try/catch 吞掉异常返回 `$false`；`Ensure-Dsh` 也包一层，失败只记日志等下一轮；计划任务再加一个**每 5 分钟**的重复触发器（脚本本来就有互斥量，`MultipleInstances=IgnoreNew` 兜底）。部署脚本在 `D:\dsh-home\dsh-orb\mobile-deploy\`，仓库副本在 `deploy/alan-relay/windows/`，两边要一起改。
