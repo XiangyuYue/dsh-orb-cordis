@@ -8,6 +8,7 @@ import {
   DEFAULT_CHAT_MODE,
   parseChatMode,
   renderChatModeBlock,
+  renderClockLine,
   renderMemoryBlock,
   syncChatMode,
   syncMemory,
@@ -191,4 +192,15 @@ test('topic memory keeps the entries written first when the budget runs out', as
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('时间感这一行说清现在几点，也说清他多久没说话', () => {
+  const now = new Date(2026, 11, 6, 0, 33, 0)
+  // 重启后没有上一轮的记录：只给时刻，不编一个「刚刚」出来。
+  assert.equal(renderClockLine(now, undefined), '现在是 12月6日 周日 00:33。')
+  assert.equal(renderClockLine(now, Number.NaN), '现在是 12月6日 周日 00:33。')
+  assert.match(renderClockLine(now, now.getTime() - 30_000), /你上一句刚说完没多久/)
+  assert.match(renderClockLine(now, now.getTime() - 20 * 60_000), /20 分钟前/)
+  assert.match(renderClockLine(now, now.getTime() - 3 * 3_600_000), /3 小时前/)
+  assert.match(renderClockLine(now, now.getTime() - 2 * 24 * 3_600_000), /2 天前/)
 })

@@ -13,7 +13,7 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { Appearance, ThemePreference } from './appearance.ts'
 import { avatarPresetSrc } from './avatar-presets.ts'
 import type { ModelCatalog } from './catalog.ts'
-import { appendDiaryEntry, chatModeWorkspace, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
+import { appendDiaryEntry, chatModeWorkspace, renderClockLine, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
 import {
   dueWindow,
   isSilentReply,
@@ -412,6 +412,8 @@ export class OrbRuntime {
   private lastMemoryInjected = ''
   /** 本段对话里投过几次记忆快照；用来周期性续投，防止上下文被压缩后记忆凭空消失。 */
   private memoryTurns = 0
+  /** 他上一次真正开口的墙钟毫秒：每轮随快照投一行「隔了多久」，她才有时间感。 */
+  private lastUserTurnAt: number | undefined
   /** Bumped every time a turn starts; stopTurn uses it to spot a turn that replaced its own. */
   private turnEpoch = 0
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
@@ -1156,6 +1158,9 @@ export class OrbRuntime {
       // 它只有几行，重复投的成本可以忽略。
       const style = renderStyleBlock(workspace)
       if (block === '' && style === '') return ''
+      // 时间感：她要知道这一轮和他上一轮隔了多久，否则「这么晚还不睡」永远说不出口。
+      // 一行字，每轮都投——它比记忆块便宜得多，而且正是每轮都会变的那部分。
+      const clock = renderClockLine(new Date(), this.lastUserTurnAt)
       this.memoryTurns++
       const tail = style === '' ? '' : `${style}\n\n`
       // 同一段对话里整块只投一次，之后每 8 轮续投一次。
@@ -1171,9 +1176,9 @@ export class OrbRuntime {
       const stamp = `${this.sessionId ?? ''}|${createHash('sha1').update(fingerprint).digest('hex')}`
       if (stamp !== this.lastMemoryInjected || this.memoryTurns % 8 === 0) {
         this.lastMemoryInjected = stamp
-        return `[dsh-orb 记忆快照 · 插件注入，不是用户刚说的话]\n${block}\n\n${tail}[用户刚刚说]\n`
+        return `[dsh-orb 记忆快照 · 插件注入，不是用户刚说的话]\n${clock}\n${block}\n\n${tail}[用户刚刚说]\n`
       }
-      return `[dsh-orb 记忆快照 · 本次对话前面已经给过，内容没变]\n\n${tail}[用户刚刚说]\n`
+      return `[dsh-orb 记忆快照 · 本次对话前面已经给过，内容没变]\n${clock}\n\n${tail}[用户刚刚说]\n`
     } catch {
       return ''
     }
@@ -1215,6 +1220,9 @@ export class OrbRuntime {
     // 记忆必须先落进 AGENTS.md 再发这条消息：模型的指令是在回合开始时读的。
     await this.refreshMemory()
     this.pendingMemoryPrefix = this.memoryPrefix()
+    // 上一轮的时间点已经用完了，现在才更新：这一行要给的是「到他这次开口为止隔了多久」。
+    // 自己醒的那一轮不算他说话，否则时间感会被她的自言自语冲掉。
+    if (!this.proactiveTurn) this.lastUserTurnAt = Date.now()
     if (this.sessionError && !this.sessionId) {
       // beginTurn already told voice the agent is busy. Ending the turn here
       // is what opens the microphone again; clearing the flag alone leaves it shut.

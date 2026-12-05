@@ -24,7 +24,7 @@
 | 肥鱼语音服务 | `D:\feiyu_voice\astrbot_plugin_feiyu_voice-main\server` |
 | 肥鱼模型 | 同上 `models\FeiyuVoice-CosyVoice3`（6.94 GiB，32 文件） |
 | 肥鱼 TTS 环境 | `D:\feiyu_voice\xpu\tts`（`source/` + `venv/`） |
-| 设计文档 | `docs\01-analysis.md` … `docs\09-voice-tts.md`；手机端见 `docs\12-mobile.md` |
+| 设计文档 | `docs\01-analysis.md` … `docs\09-voice-tts.md`；手机端见 `docs\12-mobile.md`；**拟人化工程见 `docs\14-humanize.md`** |
 | HarmonyOS 手机工程 | `apps\alan-mobile`（DevEco 打开这个目录本身） |
 
 ## 3. 分支
@@ -40,6 +40,14 @@
 ## 4. 任务地图
 
 ### 已完成
+
+- **拟人化工程开工：她开始有时间感（2026-12-06，宿主 `0.2.0-dsh.132`）**：
+  - 工程本身（四批、判据、明确不做什么）写在 `docs/14-humanize.md`，这一条只记第一批。
+  - 病根：她本来知道当下时刻，但**不知道两次对话隔了多久**——凌晨两点和中午十二点在上下文里长得一样，「这么晚还不睡」「两天没找我了」这类话永远说不出口。
+  - 改法：`chat-mode.ts::renderClockLine()` 生成一行「现在是 12月6日 周日 00:33；你们上一次说话是 3 小时前。」，`orb.ts::memoryPrefix()` 把它拼进每轮快照（整块或指针两个分支都拼）。`submitPrompt()` 在**算完这一行之后**才更新 `lastUserTurnAt`，且自己醒的那一轮不更新——否则她的自言自语会把时间感冲掉。
+  - 只给事实不给用法：写成「凌晨了要关心用户」就又变成提示词表演。
+  - 验证：`tsc` 干净；`chat-mode` 11 例全过（新增 1 例覆盖未知/刚刚/分钟/小时/天五档）；装机后 `renderClockLine` 命中 2、文案命中 1。
+  - 卡住的地方也记在 §4：`session.v4.jsonl.zstd` 是分帧压缩，Node 只解得出第一帧，**拿不到她真实原话**，所以第 2 批（对话质感）在拿到语料前不动手。
 
 - **附件按 id 读回：两个桶都要找（2026-12-06，宿主 `0.2.0-dsh.131`）**：
   - 现象：她在手机上收到文件卡，点开弹「HTTP 404」；图片一直正常。

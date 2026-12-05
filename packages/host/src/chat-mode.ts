@@ -801,6 +801,33 @@ export function localDate(now: Date = new Date()): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
 }
 
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
+
+/**
+ * 每轮随快照塞进去的一行：现在几点、他上一次说话是多久以前。
+ *
+ * 她本来就知道当下时刻（DSH 会带时区），但**不知道两次对话隔了多久**——凌晨两点和中午
+ * 十二点在上下文里长得一样，于是「这么晚还不睡」「两天没找我了」这类话永远说不出口。
+ * 这里只补事实，怎么用由她自己定：时间感是拟人的一半，另一半是不把它念成打卡。
+ *
+ * @param now - 这一轮的时刻。
+ * @param lastTalkedAt - 他上一次开口的墙钟毫秒；重启后没有记录就只给时刻。
+ */
+export function renderClockLine(now: Date, lastTalkedAt: number | undefined): string {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  const clock = `${now.getMonth() + 1}月${now.getDate()}日 ${WEEKDAYS[now.getDay()]} ${pad(now.getHours())}:${pad(now.getMinutes())}`
+  if (lastTalkedAt === undefined || !Number.isFinite(lastTalkedAt)) return `现在是 ${clock}。`
+  const minutes = Math.max(0, Math.round((now.getTime() - lastTalkedAt) / 60_000))
+  const gap = minutes < 2
+    ? '你上一句刚说完没多久'
+    : minutes < 60
+      ? `你们上一次说话是 ${minutes} 分钟前`
+      : minutes < 24 * 60
+        ? `你们上一次说话是 ${Math.round(minutes / 60)} 小时前`
+        : `你们上一次说话是 ${Math.round(minutes / (24 * 60))} 天前`
+  return `现在是 ${clock}；${gap}。`
+}
+
 /** 这些是我们自己塞进会话的字符串，不是他说的，别记成日记。 */
 const DIARY_SKIP_PREFIXES = [
   'You have made a run of tool calls',
