@@ -275,3 +275,36 @@ Select-String -Path 'D:\dsh-home\logs\desktop-next.log' -Pattern 'dsh-orb: mobil
 ```
 
 **判定**：连一条 `refused` 都没有 = 请求根本没到电脑（手机网络 / Cloudflare / 隧道），跟 DSH 无关；有 `refused … no token` = 到了网关但鉴权没过；有 `connected` 却没有 `prompt` = 连上了、消息没发出去。`X-Forwarded-For` 有就一起记（`from 127.0.0.1 via 203.0.113.7`），分别是本机回环和转发链上的来源。令牌本身永远不进日志——只记「带了 / 没带 / 不对」。
+
+## 12. 她主动发到手机（dsh.130）
+
+以前附件只能**他 → 她**。她要递一张截图或一份成品，只能指望他自己去 `D:\dsh-home\dsh_orb\inbox` 里翻。dsh.130 起宿主多一个 `send_to_phone` 工具，她可以主动把电脑上的文件/图片递到他手机上，手机画成附件卡。
+
+**工具长什么样**（`packages/host/src/tool-send-to-phone.ts`）：
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `path` | 是 | 绝对路径，或相对她工作区（`inbox/周报.xlsx`） |
+| `caption` | 否 | 一句说明，和附件一起出现 |
+
+返回给模型的只有结论，不回吐文件内容：`{ok:true, sent:true}` / `{ok:false, error:'中文原因'}`。文件不存在、是目录、超过 24 MiB、附件库拒收都会如实返回；描述里明确写了「别自己改口说已经发了」。`send_to_phone` 注册在官方 `tools` 服务的全局层（`index.ts` 的 `inject` 里因此多了 `'tools'`），球会话和主窗口会话都看得到——它只是把一个文件递到他的手机，跟哪个会话无关。
+
+**消息形状**：和用户消息**共用一套**字段，只是方向反了。手机收到的仍是一个 `block` 帧：
+
+```json
+{ "type": "block", "kind": "assistant", "text": "这是截图",
+  "attachments": [{ "kind": "image", "attachmentId": "sha256:…", "mediaType": "image/png",
+                    "width": 1440, "height": 900, "name": "截图.png", "bytes": 273118 }] }
+```
+
+- `kind` 由后缀决定：png / jpg / jpeg / webp / gif → `image`，其余 → `file`。后缀像图片但附件库存不进去（改过后缀的文本、截断的 png）时退回文件卡，不让整次发送失败。
+- 字节存的地方**就是**手机上传用的那一处：`ctx.get('attachments')` 的 `saveImage` / `saveFile` → `D:\dsh-home\attachments\v1\objects\<前两位>/<sha256>`，`attachmentId` 即内容的 sha256。没有第二套存储；`GET /attachment/<id>` 照旧按同一枚 Bearer 令牌把它们取回去。
+- 没有 `caption` 时块文本是 `[图片] 截图.png` / `[文件] 报表.xlsx` 这种标签行——`block()` 会丢掉空文本块，而重连后的历史全靠这条块还原卡片。手机画卡片时会把这类标签行隐藏（`visibleText`），桌面上照旧看得到。
+- 这种只有标签的块**不进语音**（`block()` 的 `silent` 参数），否则她会把「[图片] 截图.png」念出来。
+
+**卡片怎么画**：助手分支以前只画文字，`ForEach(item.attachments, …)` 只写在 `kind === 'user'` 分支里，所以助手带的附件在手机上是隐形的。现在两个分支共用 `PhotoCard` / `FileCard`：助手消息不套气泡、不右对齐，卡片排在文字**上方**（`Column({space:6})`），点击与缩略图加载复用原组件。
+
+**手机没连的时候**：照样算成功。块和附件元数据先落进 `mobileSnapshot()`，手机下次连上（`hello`）或发 `sync` 时补看到这条；`sent:true` 只表示「已经发进对话」，不表示「手机此刻在线」。这也是为什么不能拿连接数当成功判据。
+
+**已知边界**：工具只管递文件，不解释内容；手机端要重编 HAP 才会画助手附件卡（旧安装会收到 `attachments` 字段但不渲染，文字仍在）。协议版本仍是 3，没有新增消息类型。
+

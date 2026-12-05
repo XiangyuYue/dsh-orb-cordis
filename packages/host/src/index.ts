@@ -9,6 +9,7 @@ import { registerOrbRoutes } from './routes.ts'
 import { installOrbServices, watchOrbPermissions } from './services.ts'
 import { watchAppearance } from './appearance.ts'
 import { OrbRuntime, type OrbContext } from './orb.ts'
+import { createSendToPhoneTool } from './tool-send-to-phone.ts'
 import { exemptReleaseAge, ownPackage, UpdateChecker } from './update.ts'
 import { DEFERRED_INSTALL_CEILING_MS, deferredInstallInProgress } from './deferred-install.ts'
 import { KOFFI_DIR_ENV, ownPackageRoot, removeStaleStages, stageKoffi } from './native-images.ts'
@@ -29,6 +30,9 @@ export const inject = [
   // message is built. Injected (not just fetched) because cordis only exposes injected
   // services on `ctx`.
   'attachments',
+  // 她主动往手机发附件要往官方工具表里挂一个 `send_to_phone`；不注入就等于等一个可能
+  // 还没挂上的服务，apply 跑得比它早时工具会静默缺失。
+  'tools',
 ]
 
 export type { OrbContext }
@@ -83,6 +87,9 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
   console.error(`dsh-orb: profile ${store.dir}`)
   console.error(`dsh-orb: version ${updater.state().currentVersion || 'unknown'}`)
   ctx.effect(() => {
+    // 她自己的手机通道：工具挂在全局层，球会话和主窗口会话都看得到——它只是把一个文件递到
+    // 他手机上，跟哪个会话无关。注册交给 effect，插件重载时这个工具必须跟着从表里摘掉。
+    const detachSendToPhone = registerSendToPhone(ctx, runtime)
     const detachQuestions = runtime.attachQuestions()
     const detachPermissions = watchOrbPermissions(ctx, store)
     const detachRoutes = registerOrbRoutes({ ctx, store, tcc, control: runtime })
@@ -125,6 +132,7 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
     }
     return () => {
       cancelled = true
+      detachSendToPhone?.()
       detachQuestions()
       detachPermissions()
       detachRoutes()
@@ -136,6 +144,29 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
       runtime.halt()
     }
   })
+}
+
+/**
+ * 把 `send_to_phone` 挂进官方工具表，返回摘除它的函数。
+ *
+ * 注册失败（旧宿主没有 `tools` 服务、或同名工具已经存在）只记一行日志：球本身要照常起来，
+ * 少一个工具远没有整个悬浮球起不来严重。
+ * @param ctx - host services named in {@link inject}.
+ * @param runtime - 真正把文件递到手机的那一半。
+ * @returns 摘除注册的函数；没注册成功时是 undefined。
+ */
+function registerSendToPhone(ctx: OrbContext, runtime: OrbRuntime): (() => void) | undefined {
+  const tools = ctx.get('tools') as { register(definition: unknown): () => void } | undefined
+  if (tools === undefined) {
+    console.error('dsh-orb: tools service is missing; send_to_phone stays unregistered')
+    return undefined
+  }
+  try {
+    return tools.register(createSendToPhoneTool(runtime))
+  } catch (error) {
+    console.error(`dsh-orb: send_to_phone not registered: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
 }
 
 /**

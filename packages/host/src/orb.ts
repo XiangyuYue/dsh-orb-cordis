@@ -5,9 +5,9 @@
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, type Server, type Socket } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { Appearance, ThemePreference } from './appearance.ts'
@@ -70,6 +70,7 @@ import { createForegroundMemory } from './windows-foreground.ts'
 import { EMPTY_UPDATE_STATE, type UpdateChecker, type UpdateState } from './update.ts'
 import {
   MobileGateway,
+  MOBILE_MAX_UPLOAD_BYTES,
   readMobileSettings,
   type MobileAttachment,
   type MobileBlockAttachment,
@@ -1644,6 +1645,93 @@ export class OrbRuntime {
   }
 
   /**
+   * 她主动把电脑上的一个文件/图片发到他手机。
+   *
+   * 走的还是「块 + 附件 id」这条老路：字节交给官方附件库（手机用 `readAttachment` 的同一个 id
+   * 取回去），块由 {@link block} 记进历史，所以重连、重启后的快照里还是这张卡，不是一句文字。
+   * 手机不在线也算成功——块已经记下了，手机下次连上补看；「发没发出去」不能拿在线人数当判据。
+   */
+  async sendToPhone(input: { path: string; caption?: string }): Promise<{ ok: boolean; error?: string; sent?: boolean }> {
+    const raw = input.path.trim()
+    if (raw === '') return { ok: false, error: '要发哪个文件？路径是空的。' }
+    // 相对路径按她的工作区解析：她嘴里的 `inbox/报表.xlsx` 和工作区里的那个文件是同一个。
+    const target = isAbsolute(raw) ? resolve(raw) : resolve(this.store.workspaceDirectory(), raw)
+    let info
+    try {
+      info = await stat(target)
+    } catch {
+      return { ok: false, error: `找不到这个文件：${target}` }
+    }
+    if (info.isDirectory()) return { ok: false, error: `${target} 是个目录，只能发单个文件。` }
+    if (!info.isFile()) return { ok: false, error: `${target} 不是普通文件。` }
+    if (info.size > MOBILE_MAX_UPLOAD_BYTES) {
+      return { ok: false, error: `文件太大（${megabytesLabel(info.size)}），手机最多收 ${megabytesLabel(MOBILE_MAX_UPLOAD_BYTES)}。` }
+    }
+    const name = basename(target)
+    let data: Buffer
+    try {
+      data = await readFile(target)
+    } catch (error) {
+      return { ok: false, error: `读不了这个文件：${error instanceof Error ? error.message : String(error)}` }
+    }
+    const view = await this.storePhoneAttachment(data, name, imageMediaTypeOf(name))
+    if (view === undefined) return { ok: false, error: `附件库没收下这个文件：${name}` }
+    const caption = (input.caption ?? '').trim()
+    const key = `assistant:${randomUUID()}`
+    // 和 user 块同一条规矩：块只发布一次，元数据必须在发布之前登记，否则已经连着的手机只看到一条空消息。
+    this.blockAttachments.set(key, [view])
+    // 没有说明也得有一个非空文本：block() 会丢掉空块，而重连后的历史全靠这条块还原卡片。
+    // 这时文本只是 `[图片] 名字` 这种标签，手机画卡片时会把它藏掉，所以也不该念出来。
+    const text = caption === '' ? attachmentLabelOf('', [view]) : caption
+    this.block(key, 'assistant', text, false, 'set', undefined, undefined, caption === '')
+    return { ok: true, sent: true }
+  }
+
+  /**
+   * 把一份字节写进官方附件库，返回手机画卡片要的元数据。
+   *
+   * 和收手机文件时是同一个库、同一套 id：这里不另存一份，`readAttachment` 按 id 取回的就是这份。
+   * 后缀像图片但存不进去（改过后缀的文本、截断的 png）时退回文件卡，至少别让整次发送失败。
+   */
+  private async storePhoneAttachment(
+    data: Buffer,
+    name: string,
+    mediaType: string | undefined,
+  ): Promise<MobileBlockAttachment | undefined> {
+    const store = this.attachmentStore()
+    if (store === undefined) return undefined
+    if (mediaType !== undefined) {
+      try {
+        const saved = await store.saveImage({ data, mediaType, name })
+        return {
+          kind: 'image',
+          attachmentId: String(saved.attachmentId),
+          mediaType: saved.mediaType,
+          width: saved.width,
+          height: saved.height,
+          name,
+          bytes: saved.bytes,
+        }
+      } catch (error) {
+        console.error(`dsh-orb: phone image save failed, sending it as a file: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    try {
+      const saved = await store.saveFile({ data, name })
+      return {
+        kind: 'file',
+        attachmentId: String(saved.attachmentId),
+        ...(mediaType === undefined ? {} : { mediaType }),
+        name,
+        bytes: saved.bytes,
+      }
+    } catch (error) {
+      console.error(`dsh-orb: phone file save failed: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
+  }
+
+  /**
    * 自处时间：让她在没人叫的时候也能自己醒过来。
    *
    * 宿主只负责到点叫醒她、告诉她几点了、今天已经主动过几次；**说不说、说什么由她自己定**。
@@ -1765,7 +1853,8 @@ export class OrbRuntime {
       if (!item || (item.kind !== 'user' && item.kind !== 'assistant')) continue
       const text = item.kind === 'user' ? this.stripMemoryPrefix(item.text) : item.text
       if (text.trim() === '') continue
-      const attachments = item.kind === 'user' ? this.blockAttachments.get(item.key) : undefined
+      // 附件不止用户那头有：她自己发过来的文件和图，手机上也得以卡片画出来。
+      const attachments = this.blockAttachments.get(item.key)
       messages.push({
         key: item.key,
         kind: item.kind,
@@ -2293,6 +2382,8 @@ export class OrbRuntime {
     mode: 'set' | 'append',
     detail?: Partial<ToolDetail>,
     usage?: BlockUsage,
+    /** 只为占位而写的文本（比如附件标签）不送语音，别让她把「[图片] a.png」念出来。 */
+    silent = false,
   ): void {
     const previous = this.blocks.get(key)
     const previousText = previous?.text ?? ''
@@ -2350,7 +2441,7 @@ export class OrbRuntime {
       }
     }
     this.blocks.set(key, message)
-    if (!this.replaying && kind === 'assistant') this.voice.noteAssistant(key, next)
+    if (!this.replaying && kind === 'assistant' && !silent) this.voice.noteAssistant(key, next)
     if (!this.replaying && kind === 'tool' && previous?.kind !== 'tool') this.voice.tool()
     if (running) {
       this.dirty.add(key)
@@ -2478,11 +2569,12 @@ export class OrbRuntime {
     if (!this.mobile) return
     // 后台 agent 的完成回执是给电脑看的（他派活的地方），手机只留跟她的对话。
     if (record?.type === 'block' && record.kind === 'notice') return
-    if (record?.type === 'block' && record.kind === 'user' && typeof record.text === 'string') {
-      const text = this.stripMemoryPrefix(record.text)
+    if (record?.type === 'block' && (record.kind === 'user' || record.kind === 'assistant')) {
+      const own = record.kind === 'user' && typeof record.text === 'string' ? this.stripMemoryPrefix(record.text) : record.text
+      // 两个方向都要带附件：她发来的图/文件如果这里掉了，手机只剩一行文字，重连也补不回来。
       const attachments = typeof record.key === 'string' ? this.blockAttachments.get(record.key) : undefined
-      const payload = attachments === undefined ? { ...record, text } : { ...record, text, attachments }
-      if (text.trim() !== '') this.mobile.publish(payload)
+      const payload = attachments === undefined ? { ...record, text: own } : { ...record, text: own, attachments }
+      if (typeof own === 'string' && own.trim() !== '') this.mobile.publish(payload)
       return
     }
     this.mobile.publish(message)
@@ -3442,6 +3534,25 @@ function attachmentLabelOf(text: string, attachments: readonly { kind: string; n
   if (attachments.length === 0) return text
   const labels = attachments.map((item) => `${item.kind === 'image' ? '[图片]' : '[文件]'} ${item.name ?? '附件'}`)
   return text === '' ? labels.join('\n') : `${text}\n${labels.join('\n')}`
+}
+
+/**
+ * 后缀决定手机怎么画这张卡：图片走缩略图，其余走文件卡。
+ *
+ * 只看后缀、不信内容，是因为她给的往往就是一张真图；内容对不上时 {@link OrbRuntime.storePhoneAttachment}
+ * 会退回文件卡，那条路不需要这里再判断一次。
+ */
+function imageMediaTypeOf(name: string): string | undefined {
+  const extension = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
+  const known: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+  }
+  return known[extension]
+}
+
+/** MiB 读起来比字节数好懂；单文件限制就是按 24 MiB 定的。 */
+function megabytesLabel(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 /** Attachments one stored user message cites, so a replay can draw them again. */

@@ -690,13 +690,26 @@ struct Index {
           .borderRadius(9)
           .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
           .margin({ top: 2 })
-        Column({ space: 4 }) {
-          Text(item.text === '' && item.running ? '……' : item.text)
-            .maxLines(2000)
-            .fontSize(15)
-            .lineHeight(24)
-            .fontColor(INK)
-            .copyOption(CopyOptions.LocalDevice)
+        Column({ space: 6 }) {
+          // 她自己也会发附件过来：图和文件画成和「他发的」一样的卡，只是排在文字上面，
+          // 不套气泡、不右对齐——助手消息本来就没有气泡，加个气泡会把现有版式撑歪。
+          if (item.attachments !== undefined && item.attachments.length > 0) {
+            ForEach(item.attachments, (att: BlockAttachment) => {
+              if (att.kind === 'image') {
+                this.PhotoCard(att)
+              } else {
+                this.FileCard(att)
+              }
+            }, (att: BlockAttachment) => att.attachmentId)
+          }
+          if (bubbleText(item) !== '' || item.running === true) {
+            Text(bubbleText(item) === '' && item.running ? '……' : bubbleText(item))
+              .maxLines(2000)
+              .fontSize(15)
+              .lineHeight(24)
+              .fontColor(INK)
+              .copyOption(CopyOptions.LocalDevice)
+          }
           if (item.interrupted === true) {
             Text('已停止')
               .fontSize(11)

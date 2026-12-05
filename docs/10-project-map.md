@@ -41,6 +41,14 @@
 
 ### 已完成
 
+- **她主动往手机发文件/图片（2026-12-05，宿主 `0.2.0-dsh.130`）**：
+  - **动机**：附件一直是单向的——他能发给她，她只能把东西写进工作区等他去翻。要递一张截图、一份报表，手机那头没有入口。
+  - **宿主**：`orb.ts` 新增 `sendToPhone({path, caption?})`——读文件（不存在/目录/超 24 MiB 一律 `{ok:false,error}`，不抛）→ 字节交给官方 `attachments` 服务的 `saveImage`/`saveFile`（和收手机文件同一个库、同一套 `sha256:` id，`GET /attachment/<id>` 不用改）→ `blockAttachments` 先登记再发一条 `kind:'assistant'` 的块。`broadcast()` 和 `mobileSnapshot()` 原来只给 `user` 块补附件，现在两个方向都带，否则手机只看到一行文字、重连也补不回来。
+  - **工具**：新文件 `packages/host/src/tool-send-to-phone.ts`（`defineTool`，照 `tavily-search.ts`），`index.ts` 的 `inject` 加了 `'tools'` 并在 `ctx.effect` 里注册/摘除。注意：任务书说 `inject` 里本来就有 `'tools'`，**实际没有**，也没有任何工具注册——这一条是这次补上的。`packages/host` 因此多了 `@deepseek-ai/dsh-tools` 的 peer/dev 依赖（`pnpm-lock.yaml` 跟着变），`tsdown.config.ts` 把它列进 `neverBundle`，免得宿主里多出一份互不相认的注册表。
+  - **空说明的坑**：`block()` 会丢空文本块，所以没有 `caption` 时用 `[图片] 名字` 标签行占位；这种块**不进语音**（`block()` 新增 `silent` 参数），否则她念得出「[图片] a.png」。手机端本来就隐藏这类标签行。
+  - **手机端**：`Index.ets` 的 assistant 分支补上和 user 分支一样的 `ForEach(item.attachments, …)` → `PhotoCard`/`FileCard`，排在文字上方、不套气泡不右对齐。目录里只有 `Index.ets`（没有同名 `.ts` 副本，只有 `entry/build/` 缓存），所以只改了一份。
+  - 验证：`tsc -p packages/host` 干净；新增 `send-to-phone` 5 例全过（不存在/目录、超限、真网关 live 帧 + `GET /attachment/<id>` 字节逐字节相同、手机没连时从 `hello` 快照补看、相对工作区路径的文件卡）；`chat-mode` 10、`proactive` 13、`mobile` 6 仍全过（`--test-isolation=none`）。**没有构建/打包/装机**：手机端要用户自己重编 HAP，宿主侧 `0.2.0-dsh.130` 等下次出包。
+
 - **自处时间调优 + 网关可观测 + 诊断收尾（2026-12-05，宿主 `0.2.0-dsh.129`）**：
   - **沉默不再预支额度**：`proactive.ts` 的注释一直写着「到点但不想说，不占这个额度」，代码却在**叫醒时**就 `proactiveSpoken += 1`——等于逼她要么说话要么浪费一次机会。现在只在出现非沉默的 assistant 块时置 `proactiveSpoke`，到 `finishTurn()` 才落账。
   - **被冷落降频**：她说了话、他一直没回（`lastSpokenAt` 晚于 `lastUserAt`）→ 窗口收成当天最后一个、额度收到 1 次；他连续 ≥3 天不出声 → 再降到隔天、隔两天（按 `localDayIndex % every`），他一句话回来立刻恢复。降的是**叫醒频率**，不是她的发言权：`mode` 只作为事实写进提示词，说不说仍归她定。
