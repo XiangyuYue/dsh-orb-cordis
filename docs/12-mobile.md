@@ -184,6 +184,20 @@ WebSocket 路径：`/ws`。鉴权优先 `Authorization: Bearer <token>`；也支
 
 已知边界：图片要模型本身支持看图（`inputModalities` 里得有 `image`），纯文本模型会被拒；文件目前只是「存进去并引用」，没有做解析或摘要。
 
+**附件卡点开之后（1.0.11 起）**：以前 `PhotoCard` / `FileCard` 都没有 `onClick`，卡片只是画出来的，点了没有任何反应。现在点任意一张卡都会下载字节（同一个 `GET /attachment/<id>`，同一枚令牌）再开一层应用内浮层：
+
+| 附件 | 点开后 |
+| --- | --- |
+| 图片 | 黑底整块，`ImageFit.Contain` 按原比例铺满，不裁切 |
+| 文本类后缀 | 直接显示正文，可滚动；`log txt md json csv tsv xml yml yaml ini conf ts js py sh ps1 html css` |
+| 其它（pdf / docx / xlsx / zip / m4a …） | 一句说明「这种格式手机里没有内置预览，文件已经下载到本机缓存」+ 文件大小 |
+
+- 下载落盘仍走 `ThumbCache`，但新增了 `ensureFile(attachmentId, mediaType, name)`：磁盘后缀取**文件名**的（`jpeg` 归一成 `jpg`，与缩略图共用同一个文件），取不到按 `mediaType` 兜底（pdf/txt/zip/docx…），再取不到用 `bin`；返回**裸路径**（`fileIo` 用），不是 `file://` URI。原来的 `ensure()` 行为没变，图片仍返回 URI 给 `Image`。
+- 文本只读**前 60000 字节**并以 UTF-8 解码，末尾注明「文件较大，这里只显示前 60000 字节」。日志动辄几 MB，手机屏幕也放不下。
+- 浮层先画一帧「正在取回文件…」并带上文件名，避免点了两秒没反应像卡死；失败时**关掉浮层**并在页面提示行说中文原因，不静默失败。
+- 退出方式：点卡片外的暗色边缘，或点「关闭」。卡片内部刻意不响应点击，读长文本时不会误关。
+- **非图片为什么不就地渲染**：ArkUI 没有能直接塞进布局的 pdf / office / zip 查看器组件，要「就地看」就得自带 PDF 和 OOXML 渲染器，那是另一个量级的工程。系统预览（`@ohos.file.preview`）那条路本次没有验证，也不能保证停在本应用内，所以这次只保证「字节确实到手 + 如实说明」，不假装能看。
+
 **文件为什么不能走 `file` 块（2026-11-28 定案）**：DSH 永远不会把文件内容喂给模型。`dsh-llm` 里 `fileHandleText()` 把 `file` 块换成一句文字：
 
 - 路径能解析：`[File "x.docx" (N bytes, sha256:…): verbatim read-only copy saved at "PATH". Read that path with your file tools …]`

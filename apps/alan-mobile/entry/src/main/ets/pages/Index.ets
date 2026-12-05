@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit'
 import { KeyboardAvoidMode as UiKeyboardAvoidMode } from '@kit.ArkUI'
+import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
+import { fileIo, fileUri } from '@kit.CoreFileKit'
 import { ConnectionStore } from '../mobile/ConnectionStore'
 import { BlockAttachment, MobileBlock, OrbClient, ServerEvent, VoiceAudioClip } from '../mobile/OrbClient'
 import { VoicePlayer } from '../mobile/VoicePlayer'
@@ -37,6 +39,32 @@ const ACCENT_SOFT = '#EEEEFD'
 const DANGER = '#C2564A'
 const ONLINE = '#3EA46B'
 
+/**
+ * What the attachment overlay is showing right now. `kind` is the whole state machine: `none`
+ * means nothing is open, `loading` is the frame drawn before the bytes arrive, and the other
+ * three are the finished states. Kept a plain object with a separate `previewOpen` flag rather
+ * than `PreviewItem | undefined`, because an `@Builder` cannot declare locals and narrowing an
+ * optional state field inside one is not something ArkTS will do.
+ */
+interface PreviewItem {
+  kind: 'none' | 'loading' | 'image' | 'text' | 'other'
+  title: string
+  meta: string
+  uri: string
+  text: string
+}
+
+const EMPTY_PREVIEW: PreviewItem = { kind: 'none', title: '', meta: '', uri: '', text: '' }
+
+/** Suffixes we can show as text. Everything else is only described, never half-rendered. */
+const TEXT_SUFFIXES: string[] = [
+  'log', 'txt', 'md', 'json', 'csv', 'tsv', 'xml', 'yml', 'yaml', 'ini', 'conf',
+  'ts', 'js', 'py', 'sh', 'ps1', 'html', 'css'
+]
+
+/** How much of a text file the overlay reads; the head is enough to recognise a file. */
+const TEXT_PREVIEW_LIMIT = 60000
+
 @Entry
 @Component
 struct Index {
@@ -63,6 +91,9 @@ struct Index {
   @State private thumbs: Map<string, string> = new Map()
   /** Attachment id → why its preview could not be fetched, so the bubble shows a reason. */
   @State private thumbErrors: Map<string, string> = new Map()
+  /** Whether the attachment overlay is on screen; the flag and `preview` move together. */
+  @State private previewOpen: boolean = false
+  @State private preview: PreviewItem = EMPTY_PREVIEW
   @StorageLink('appForeground') appForeground: boolean = true
   private readonly scroller: Scroller = new Scroller()
   private connectionStore: ConnectionStore | null = null
@@ -581,6 +612,8 @@ struct Index {
       }
     }
       .onAppear(() => { void this.loadThumb(att) })
+      // The thumbnail loads on its own; this is what makes the card a way to open the picture.
+      .onClick(() => { void this.openAttachment(att) })
   }
 
   /** A sent document: name, extension and size. Nothing to preview, so it stays a chip. */
@@ -612,6 +645,8 @@ struct Index {
       .backgroundColor(SURFACE)
       .borderRadius(14)
       .constraintSize({ maxWidth: 240 })
+      // A file card has nothing to render inline, so tapping it is the only way in.
+      .onClick(() => { void this.openAttachment(att) })
   }
 
   private thumbPath(attachmentId: string): string {
@@ -636,6 +671,156 @@ struct Index {
       this.thumbErrors = next
       this.notice = `图片预览没取回来：${message}`
     }
+  }
+
+  /**
+   * Open one attachment in the overlay. The bytes live on the computer, so the frame is drawn
+   * as `loading` with the file's own name before the request starts — a tap that shows nothing
+   * for two seconds reads as a broken card, not a slow one.
+   *
+   * A failure closes the overlay and says why in the page's own notice line. Swallowing it
+   * would leave the user tapping a card that never explains itself.
+   */
+  private async openAttachment(att: BlockAttachment): Promise<void> {
+    const title = attachmentName(att)
+    const meta = sizeLabel(att.bytes === undefined ? 0 : att.bytes)
+    this.preview = { kind: 'loading', title: title, meta: meta, uri: '', text: '' }
+    this.previewOpen = true
+    const cache = this.thumbCache
+    if (cache === null) {
+      this.closePreview()
+      this.notice = '附件缓存还没准备好，稍后再点一次'
+      return
+    }
+    try {
+      const path = await cache.ensureFile(
+        att.attachmentId,
+        att.mediaType === undefined ? '' : att.mediaType,
+        title
+      )
+      const uri = fileUri.getUriFromPath(path)
+      if (att.kind === 'image') {
+        this.preview = { kind: 'image', title: title, meta: meta, uri: uri, text: '' }
+        return
+      }
+      if (isTextLike(title)) {
+        this.preview = { kind: 'text', title: title, meta: meta, uri: uri, text: readTextHead(path, TEXT_PREVIEW_LIMIT) }
+        return
+      }
+      // Honest degradation: the file IS here, the phone simply has no viewer for this format.
+      this.preview = {
+        kind: 'other',
+        title: title,
+        meta: meta,
+        uri: uri,
+        text: '这种格式手机里没有内置预览，文件已经下载到本机缓存'
+      }
+    } catch (error) {
+      this.closePreview()
+      const message = error instanceof Error ? error.message : String(error)
+      this.notice = `打不开这个附件：${message}`
+    }
+  }
+
+  private closePreview(): void {
+    this.previewOpen = false
+    // Reset the content too, so a stale image cannot flash behind the next `loading` frame.
+    this.preview = { kind: 'none', title: '', meta: '', uri: '', text: '' }
+  }
+
+  /** The one overlay for all three kinds; `preview.kind` picks the body. */
+  @Builder
+  PreviewOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      // The scrim is a sibling of the card on purpose: only the dark ring around the card
+      // closes the preview, so a tap while reading a long text does not dismiss it.
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#E6000000')
+        .onClick(() => { this.closePreview() })
+      Column({ space: 10 }) {
+        Row() {
+          Column({ space: 2 }) {
+            Text(this.preview.title)
+              .fontSize(14)
+              .fontColor(Color.White)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.preview.meta !== '') {
+              Text(this.preview.meta)
+                .fontSize(10)
+                .fontColor('#AAFFFFFF')
+            }
+          }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          Text('关闭')
+            .fontSize(12)
+            .fontColor(Color.White)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .backgroundColor('#33FFFFFF')
+            .borderRadius(14)
+            .onClick(() => { this.closePreview() })
+        }
+          .width('100%')
+
+        if (this.preview.kind === 'image') {
+          Image(this.preview.uri)
+            .width('100%')
+            .layoutWeight(1)
+            .objectFit(ImageFit.Contain)
+            .borderRadius(10)
+        } else if (this.preview.kind === 'text') {
+          // Scroll, not Text alone: a 60 KB log is taller than the screen.
+          Scroll() {
+            Text(this.preview.text)
+              .width('100%')
+              .fontSize(12)
+              .lineHeight(18)
+              .fontColor('#EEEEF0')
+              .textAlign(TextAlign.Start)
+          }
+            .width('100%')
+            .layoutWeight(1)
+            .scrollBar(BarState.Auto)
+        } else if (this.preview.kind === 'other') {
+          Column({ space: 10 }) {
+            Text(this.preview.text)
+              .fontSize(13)
+              .lineHeight(20)
+              .fontColor('#DDDDE0')
+              .textAlign(TextAlign.Center)
+            Text(this.preview.meta)
+              .fontSize(11)
+              .fontColor(SUB)
+          }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+        } else {
+          Column({ space: 10 }) {
+            LoadingProgress()
+              .width(24)
+              .height(24)
+              .color('#C0C0C8')
+            Text('正在取回文件…')
+              .fontSize(12)
+              .fontColor('#AAAAAA')
+          }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+        }
+      }
+        .width('92%')
+        .height('86%')
+        .padding(16)
+        .borderRadius(18)
+        .backgroundColor('#141418')
+    }
+      .width('100%')
+      .height('100%')
   }
 
   @Builder
@@ -975,16 +1160,25 @@ struct Index {
   }
 
   build() {
-    Column() {
-      if (this.configured) {
-        this.ChatPage()
-      } else {
-        this.SetupPage()
+    // The overlay has to cover the whole page (input bar included), so the page itself becomes
+    // the first child of a Stack instead of its root layout.
+    Stack() {
+      Column() {
+        if (this.configured) {
+          this.ChatPage()
+        } else {
+          this.SetupPage()
+        }
+      }
+        .width('100%')
+        .height('100%')
+        .backgroundColor(Color.White)
+      if (this.previewOpen) {
+        this.PreviewOverlay()
       }
     }
       .width('100%')
       .height('100%')
-      .backgroundColor(Color.White)
   }
 }
 
@@ -1046,6 +1240,37 @@ function extensionOf(name: string): string {
   if (dot < 0 || dot === name.length - 1) return 'FILE'
   const extension = name.substring(dot + 1).toUpperCase()
   return extension.length > 5 ? 'FILE' : extension
+}
+
+/** Whether the overlay may show this file as text. Unknown suffixes are not guessed at. */
+function isTextLike(name: string): boolean {
+  const dot = name.lastIndexOf('.')
+  if (dot < 0 || dot === name.length - 1) return false
+  return TEXT_SUFFIXES.includes(name.substring(dot + 1).toLowerCase())
+}
+
+/**
+ * The first `limit` bytes of a file as UTF-8 text. Deliberately capped: a log can be megabytes
+ * and a phone screen shows a few thousand characters, so reading it all would cost memory and
+ * time for nothing. A multi-byte character split by the cap degrades to one replacement glyph.
+ */
+function readTextHead(path: string, limit: number): string {
+  const head = new ArrayBuffer(limit)
+  let read = 0
+  let truncated = false
+  const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY)
+  try {
+    const size = fileIo.statSync(file.fd).size
+    truncated = size > limit
+    if (size > 0) read = fileIo.readSync(file.fd, head)
+  } finally {
+    fileIo.closeSync(file)
+  }
+  const decoder = util.TextDecoder.create('utf-8')
+  const text = decoder.decodeToString(new Uint8Array(head, 0, read))
+  // A cut file ends mid-sentence; say why instead of letting it look like the whole thing.
+  if (truncated) return `${text}\n\n…（文件较大，这里只显示前 ${limit} 字节）`
+  return text
 }
 
 function sizeLabel(bytes: number): string {

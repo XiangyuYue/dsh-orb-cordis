@@ -15,6 +15,12 @@ export class ThumbCache {
   private endpoint: string = ''
   private token: string = ''
   private readonly ready: Map<string, string> = new Map()
+  /**
+   * Bare paths, keyed the same way but kept apart from `ready` on purpose: `ready` answers
+   * `ensure()` with a `file://` URI for Image, while an opened attachment needs the bare path
+   * for fileIo. One map would have to remember which of the two it holds.
+   */
+  private readonly files: Map<string, string> = new Map()
 
   constructor(context: common.UIAbilityContext) {
     this.dir = `${context.filesDir}/attachments`
@@ -49,6 +55,38 @@ export class ThumbCache {
       this.ready.set(attachmentId, uri)
       return uri
     }
+    await this.fetchTo(attachmentId, path)
+    const uri = fileUri.getUriFromPath(path)
+    this.ready.set(attachmentId, uri)
+    return uri
+  }
+
+  /**
+   * Same bytes as `ensure()`, but the file keeps the attachment's **real** suffix and the
+   * caller gets the bare sandbox path instead of a `file://` URI.
+   *
+   * Why the suffix matters: `ensure()` always writes `.jpg`, which is harmless for an Image but
+   * useless for anything that opens a file by extension (the system viewer, and our own text
+   * preview, which decides between "show it" and "just say where it is" by suffix).
+   */
+  async ensureFile(attachmentId: string, mediaType: string, name: string): Promise<string> {
+    const hit = this.files.get(attachmentId)
+    if (hit !== undefined) return hit
+    const extension = extensionFor(name, mediaType)
+    const path = `${this.dir}/${attachmentId.replace('sha256:', '')}.${extension}`
+    // The name never enters the path itself — only the checked suffix does — so a name with
+    // slashes or `..` cannot escape the attachments directory.
+    if (fileSize(path) > 0) {
+      this.files.set(attachmentId, path)
+      return path
+    }
+    await this.fetchTo(attachmentId, path)
+    this.files.set(attachmentId, path)
+    return path
+  }
+
+  /** The one authenticated GET: download `attachmentId` straight to `path`. */
+  private async fetchTo(attachmentId: string, path: string): Promise<void> {
     const request = http.createHttp()
     try {
       const response = await request.request(
@@ -69,13 +107,47 @@ export class ThumbCache {
       } finally {
         fileIo.closeSync(file)
       }
-      const uri = fileUri.getUriFromPath(path)
-      this.ready.set(attachmentId, uri)
-      return uri
     } finally {
       request.destroy()
     }
   }
+}
+
+/**
+ * Disk suffix for one attachment: the name wins, the media type is the fallback, `bin` is the
+ * last resort. A name is only trusted when its suffix is plain `[a-z0-9]{1,8}` — anything else
+ * (a dot in the middle of a Chinese name, `..`, an empty tail) falls through to the media type.
+ */
+function extensionFor(name: string, mediaType: string): string {
+  const dot = name.lastIndexOf('.')
+  if (dot >= 0 && dot < name.length - 1) {
+    const suffix = name.substring(dot + 1).toLowerCase()
+    if (/^[a-z0-9]{1,8}$/.test(suffix)) {
+      // `jpeg` is stored as `jpg` so a photo opened from the card and the same photo drawn as a
+      // thumbnail resolve to one file instead of downloading the bytes twice.
+      return suffix === 'jpeg' ? 'jpg' : suffix
+    }
+  }
+  return extensionForMediaType(mediaType)
+}
+
+/** Enough of a hint to keep common documents openable; unknown types get `bin`. */
+function extensionForMediaType(mediaType: string): string {
+  const value = mediaType.toLowerCase()
+  if (value === 'image/jpeg') return 'jpg'
+  if (value === 'image/png') return 'png'
+  if (value === 'image/webp') return 'webp'
+  if (value === 'image/gif') return 'gif'
+  if (value === 'application/pdf') return 'pdf'
+  if (value === 'text/plain') return 'txt'
+  if (value === 'text/markdown') return 'md'
+  if (value === 'text/csv') return 'csv'
+  if (value === 'application/json') return 'json'
+  if (value === 'application/zip') return 'zip'
+  if (value.indexOf('wordprocessingml') >= 0) return 'docx'
+  if (value.indexOf('spreadsheetml') >= 0) return 'xlsx'
+  if (value.indexOf('presentationml') >= 0) return 'pptx'
+  return 'bin'
 }
 
 function fileSize(path: string): number {
