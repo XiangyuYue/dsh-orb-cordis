@@ -1,8 +1,8 @@
-import { common } from '@kit.AbilityKit'
+import { common, wantConstant } from '@kit.AbilityKit'
 import { KeyboardAvoidMode as UiKeyboardAvoidMode } from '@kit.ArkUI'
 import { util } from '@kit.ArkTS'
 import { BusinessError } from '@kit.BasicServicesKit'
-import { fileIo, fileUri } from '@kit.CoreFileKit'
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit'
 import { ConnectionStore } from '../mobile/ConnectionStore'
 import { BlockAttachment, MobileBlock, OrbClient, ServerEvent, VoiceAudioClip } from '../mobile/OrbClient'
 import { VoicePlayer } from '../mobile/VoicePlayer'
@@ -50,11 +50,14 @@ interface PreviewItem {
   kind: 'none' | 'loading' | 'image' | 'text' | 'other'
   title: string
   meta: string
+  /** `file://` URI — the only thing Image() accepts. */
   uri: string
+  /** Bare sandbox path. Saving and handing the file to another app both need this, not the URI. */
+  path: string
   text: string
 }
 
-const EMPTY_PREVIEW: PreviewItem = { kind: 'none', title: '', meta: '', uri: '', text: '' }
+const EMPTY_PREVIEW: PreviewItem = { kind: 'none', title: '', meta: '', uri: '', path: '', text: '' }
 
 /** Suffixes we can show as text. Everything else is only described, never half-rendered. */
 const TEXT_SUFFIXES: string[] = [
@@ -684,7 +687,7 @@ struct Index {
   private async openAttachment(att: BlockAttachment): Promise<void> {
     const title = attachmentName(att)
     const meta = sizeLabel(att.bytes === undefined ? 0 : att.bytes)
-    this.preview = { kind: 'loading', title: title, meta: meta, uri: '', text: '' }
+    this.preview = { kind: 'loading', title: title, meta: meta, uri: '', path: '', text: '' }
     this.previewOpen = true
     const cache = this.thumbCache
     if (cache === null) {
@@ -700,19 +703,28 @@ struct Index {
       )
       const uri = fileUri.getUriFromPath(path)
       if (att.kind === 'image') {
-        this.preview = { kind: 'image', title: title, meta: meta, uri: uri, text: '' }
+        this.preview = { kind: 'image', title: title, meta: meta, uri: uri, path: path, text: '' }
         return
       }
       if (isTextLike(title)) {
-        this.preview = { kind: 'text', title: title, meta: meta, uri: uri, text: readTextHead(path, TEXT_PREVIEW_LIMIT) }
+        this.preview = {
+          kind: 'text',
+          title: title,
+          meta: meta,
+          uri: uri,
+          path: path,
+          text: readTextHead(path, TEXT_PREVIEW_LIMIT)
+        }
         return
       }
       // Honest degradation: the file IS here, the phone simply has no viewer for this format.
+      // Its bytes are on disk and the overlay offers both "save" and "open with another app".
       this.preview = {
         kind: 'other',
         title: title,
         meta: meta,
         uri: uri,
+        path: path,
         text: '这种格式手机里没有内置预览，文件已经下载到本机缓存'
       }
     } catch (error) {
@@ -722,10 +734,76 @@ struct Index {
     }
   }
 
+  /**
+   * Copy the open attachment wherever the system save dialog points. No `copyFile`: the target
+   * is a picker URI, not necessarily a path this process may hand to a path-based API, so the
+   * bytes are copied by hand in 64 KiB blocks.
+   *
+   * A cancelled dialog returns an empty array and is not an error — saying "保存失败" because
+   * the user changed their mind would be wrong.
+   */
+  private async savePreview(): Promise<void> {
+    const title = this.preview.title
+    const path = this.preview.path
+    if (path === '') {
+      this.notice = '文件还没取回来，稍后再试'
+      return
+    }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const documentPicker = new picker.DocumentViewPicker(context)
+      const targets = await documentPicker.save({ newFileNames: [title] })
+      if (targets.length === 0) return
+      copyTo(path, targets[0])
+      this.notice = `已保存到手机：${title}`
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.notice = `保存失败：${message}`
+    }
+  }
+
+  /**
+   * Hand the file to whatever app claims it. The sandbox URI is only readable by the receiver
+   * because of FLAG_AUTH_READ_URI_PERMISSION; without the flag the file opens as "not found".
+   *
+   * Failing here must not spoil the save path: a phone with no PDF reader is a normal phone,
+   * and it still gets a real message instead of a dead button.
+   */
+  private async openWithOther(): Promise<void> {
+    const path = this.preview.path
+    if (path === '') {
+      this.notice = '文件还没取回来，稍后再试'
+      return
+    }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      await context.startAbility({
+        action: 'ohos.want.action.viewData',
+        uri: fileUri.getUriFromPath(path),
+        type: mimeOf(this.preview.title),
+        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION
+      })
+    } catch (_) {
+      this.notice = '手机上没有能打开这种文件的应用，可以先保存'
+    }
+  }
+
   private closePreview(): void {
     this.previewOpen = false
     // Reset the content too, so a stale image cannot flash behind the next `loading` frame.
-    this.preview = { kind: 'none', title: '', meta: '', uri: '', text: '' }
+    this.preview = { kind: 'none', title: '', meta: '', uri: '', path: '', text: '' }
+  }
+
+  /** One capsule style for every overlay action, so the row never grows a second look. */
+  @Builder
+  PreviewAction(label: string, run: () => void) {
+    Text(label)
+      .fontSize(12)
+      .fontColor(Color.White)
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .backgroundColor('#33FFFFFF')
+      .borderRadius(14)
+      .onClick(run)
   }
 
   /** The one overlay for all three kinds; `preview.kind` picks the body. */
@@ -740,7 +818,7 @@ struct Index {
         .backgroundColor('#E6000000')
         .onClick(() => { this.closePreview() })
       Column({ space: 10 }) {
-        Row() {
+        Row({ space: 8 }) {
           Column({ space: 2 }) {
             Text(this.preview.title)
               .fontSize(14)
@@ -755,13 +833,13 @@ struct Index {
           }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
-          Text('关闭')
-            .fontSize(12)
-            .fontColor(Color.White)
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-            .backgroundColor('#33FFFFFF')
-            .borderRadius(14)
-            .onClick(() => { this.closePreview() })
+          // Saving works for every kind: a picture or a log is just as worth keeping as a pdf.
+          this.PreviewAction('保存', () => { void this.savePreview() })
+          // Only a format we cannot draw ourselves needs the escape hatch to another app.
+          if (this.preview.kind === 'other') {
+            this.PreviewAction('其他应用', () => { void this.openWithOther() })
+          }
+          this.PreviewAction('关闭', () => { this.closePreview() })
         }
           .width('100%')
 
@@ -1271,6 +1349,58 @@ function readTextHead(path: string, limit: number): string {
   // A cut file ends mid-sentence; say why instead of letting it look like the whole thing.
   if (truncated) return `${text}\n\n…（文件较大，这里只显示前 ${limit} 字节）`
   return text
+}
+
+/** Copy block size: big enough to keep the loop cheap, small enough to bound the buffer. */
+const COPY_CHUNK = 65536
+
+/**
+ * Bytes from `source` to `target`, both opened here.
+ *
+ * Why not `fileIo.copyFile`: the destination comes back from the system save dialog as a URI,
+ * and whether a path-based copy API accepts that URI is a per-platform detail. Reading and
+ * writing explicit blocks works for both a plain path and a picker URI.
+ */
+function copyTo(source: string, target: string): void {
+  const input = fileIo.openSync(source, fileIo.OpenMode.READ_ONLY)
+  try {
+    const output = fileIo.openSync(target, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)
+    try {
+      const chunk = new ArrayBuffer(COPY_CHUNK)
+      let read = fileIo.readSync(input.fd, chunk)
+      while (read > 0) {
+        // Only the bytes actually read: writing the whole buffer would append stale tail bytes.
+        fileIo.writeSync(output.fd, read === COPY_CHUNK ? chunk : chunk.slice(0, read))
+        read = fileIo.readSync(input.fd, chunk)
+      }
+    } finally {
+      fileIo.closeSync(output)
+    }
+  } finally {
+    fileIo.closeSync(input)
+  }
+}
+
+/** The mime a viewer app will match on; the wildcard type when we do not know the suffix. */
+function mimeOf(name: string): string {
+  const dot = name.lastIndexOf('.')
+  if (dot < 0 || dot === name.length - 1) return '*/*'
+  const suffix = name.substring(dot + 1).toLowerCase()
+  if (suffix === 'pdf') return 'application/pdf'
+  if (suffix === 'zip') return 'application/zip'
+  if (suffix === 'doc') return 'application/msword'
+  if (suffix === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  if (suffix === 'xls') return 'application/vnd.ms-excel'
+  if (suffix === 'xlsx') return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  if (suffix === 'ppt') return 'application/vnd.ms-powerpoint'
+  if (suffix === 'pptx') return 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  if (suffix === 'txt') return 'text/plain'
+  if (suffix === 'md') return 'text/markdown'
+  if (suffix === 'json') return 'application/json'
+  if (suffix === 'mp3') return 'audio/mpeg'
+  if (suffix === 'm4a') return 'audio/mp4'
+  if (suffix === 'mp4') return 'video/mp4'
+  return '*/*'
 }
 
 function sizeLabel(bytes: number): string {
