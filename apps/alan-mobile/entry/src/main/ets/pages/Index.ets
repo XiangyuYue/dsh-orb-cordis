@@ -1228,7 +1228,9 @@ struct Index {
           .maxLines(3)
           .fontSize(11)
           .lineHeight(17)
-          .fontColor(DANGER)
+          // 「已保存到手机：xx」这类成功提示不该是红的——那一行一直是告警色，用户会以为它失败了。
+          // 没有为它单独加状态：提示语只有这一种前缀是成功，用词是固定的。
+          .fontColor(this.notice.startsWith('已保存') ? SUB : DANGER)
           .padding({ left: 20, right: 20, top: 4, bottom: 6 })
       }
       this.Composer()
