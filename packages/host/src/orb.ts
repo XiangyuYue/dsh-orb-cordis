@@ -18,9 +18,14 @@ import {
   dueWindow,
   isSilentReply,
   localDay,
+  proactiveCadence,
+  readInterests,
   readProactiveSettings,
+  readProactiveState,
   renderProactivePrompt,
+  writeProactiveState,
   type ProactiveSettings,
+  type ProactiveState,
 } from './proactive.ts'
 import { cancelRuntimeDownload, isRuntimeDownloadCancelled, purgeRuntimeArtifacts, resolveElectronBinary } from './electron-runtime.ts'
 import { helperMain } from './helper-path.ts'
@@ -481,8 +486,13 @@ export class OrbRuntime {
   private proactiveDay = ''
   private proactiveSpoken = 0
   private proactiveFired = new Set<string>()
+  /** 她上次真的开口、他上次说话。降频只认这两个事实，跟当天的额度一起落盘。 */
+  private proactiveLastSpokenAt: string | undefined
+  private proactiveLastUserAt: string | undefined
   /** 这一轮是她自己醒的，不是他发的：沉默标记要能吞掉。 */
   private proactiveTurn = false
+  /** 这一轮她真的开口了（不是那句沉默标记）：额度只记这个。 */
+  private proactiveSpoke = false
   private mobileAudio: MobileAudioOutbox | undefined
   private mobileStarting: Promise<void> | undefined
   private mobileStopped = false
@@ -1190,6 +1200,8 @@ export class OrbRuntime {
       this.spinNudges = 0
       // 记下这一轮他说的原话，回合结束时补一行日记（见 flushDiary）。
       this.diaryPending = trimmed
+      // 他开口了，被冷落降频立刻恢复（自己醒的那一轮不算）。
+      if (!this.proactiveTurn) this.noteUserSpoke()
     }
     this.voice.activity()
     this.turnInterrupted = false
@@ -1642,9 +1654,16 @@ export class OrbRuntime {
     const settings = readProactiveSettings(this.store.dir)
     if (!settings.enabled || settings.windows.length === 0 || settings.maxPerDay <= 0) return
     this.proactive = settings
-    this.proactiveDay = localDay(new Date())
-    this.proactiveSpoken = 0
+    const now = new Date()
+    const state = readProactiveState(this.store.dir)
+    this.proactiveDay = localDay(now)
+    // 同一天重启：已经叫过哪个窗口、已经说过几次都还作数。
+    // 只放内存的话，每次重建都会把同一个「21:30」重放一遍，而那正好是她说的那句话。
+    this.proactiveSpoken = state.day === this.proactiveDay ? state.spoken : 0
     this.proactiveFired.clear()
+    if (state.day === this.proactiveDay) for (const at of state.fired) this.proactiveFired.add(at)
+    this.proactiveLastSpokenAt = state.lastSpokenAt
+    this.proactiveLastUserAt = state.lastUserAt
     this.proactiveTimer = setInterval(() => { this.tickProactive() }, 30_000)
     this.proactiveTimer.unref?.()
   }
@@ -1654,6 +1673,51 @@ export class OrbRuntime {
     this.proactiveTimer = undefined
     this.proactive = undefined
     this.proactiveTurn = false
+    this.proactiveSpoke = false
+  }
+
+  /** 当天的额度、叫过的窗口、两个人上次说话的时间，合成一份可落盘的状态。 */
+  private proactiveSnapshot(): ProactiveState {
+    return {
+      day: this.proactiveDay,
+      fired: [...this.proactiveFired],
+      spoken: this.proactiveSpoken,
+      ...(this.proactiveLastSpokenAt === undefined ? {} : { lastSpokenAt: this.proactiveLastSpokenAt }),
+      ...(this.proactiveLastUserAt === undefined ? {} : { lastUserAt: this.proactiveLastUserAt }),
+    }
+  }
+
+  /** 落盘失败只当没写：状态丢了最多少降一次频，不该让宿主报错。 */
+  private saveProactive(): void {
+    if (this.proactive === undefined) return
+    writeProactiveState(this.store.dir, this.proactiveSnapshot())
+  }
+
+  /** 她的兴趣清单；工作区没配或文件还没写就不提这一段。 */
+  private interestsBriefing(): { interests?: string } {
+    try {
+      const workspace = this.store.workspaceDirectory()
+      if (workspace.trim() === '') return {}
+      const text = readInterests(workspace)
+      return text === '' ? {} : { interests: text }
+    } catch {
+      return {}
+    }
+  }
+
+  /** 他开口了：降频立刻恢复，不用等下一次醒来才发现。 */
+  private noteUserSpoke(): void {
+    if (this.proactive === undefined) return
+    this.proactiveLastUserAt = new Date().toISOString()
+    this.saveProactive()
+  }
+
+  /** 她真的说了话：这才算一次额度，并记下「他还没回」的起点。 */
+  private noteProactiveSpoke(): void {
+    if (this.proactive === undefined) return
+    this.proactiveSpoken += 1
+    this.proactiveLastSpokenAt = new Date().toISOString()
+    this.saveProactive()
   }
 
   private tickProactive(): void {
@@ -1665,17 +1729,29 @@ export class OrbRuntime {
       this.proactiveDay = day
       this.proactiveSpoken = 0
       this.proactiveFired.clear()
+      this.saveProactive()
     }
     // 正在干活就别插话；到点的窗口错过就错过，不补发。
-    if (this.turnRunning || this.proactiveSpoken >= settings.maxPerDay) return
-    const window = dueWindow(now, settings.windows, this.proactiveFired)
+    if (this.turnRunning) return
+    const cadence = proactiveCadence(settings, this.proactiveSnapshot(), now)
+    if (cadence.skipToday || this.proactiveSpoken >= cadence.maxPerDay) return
+    const window = dueWindow(now, cadence.windows, this.proactiveFired)
     if (window === undefined) return
     this.proactiveFired.add(`${day} ${window}`)
-    this.proactiveSpoken += 1
     this.proactiveTurn = true
-    const text = renderProactivePrompt(settings, now, this.proactiveSpoken - 1)
+    this.proactiveSpoke = false
+    // 醒来**不**预支额度：只有她真开口才算一次。叫醒她就扣一次，等于逼她要么说话要么浪费机会。
+    this.saveProactive()
+    const text = renderProactivePrompt(settings, now, {
+      spokenToday: this.proactiveSpoken,
+      mode: cadence.mode,
+      ...(this.proactiveLastUserAt === undefined ? {} : { lastUserAt: this.proactiveLastUserAt }),
+      ...(this.proactiveLastSpokenAt === undefined ? {} : { lastSpokenAt: this.proactiveLastSpokenAt }),
+      ...this.interestsBriefing(),
+    })
     void this.submitPrompt(text).catch((error: unknown) => {
       this.proactiveTurn = false
+      this.proactiveSpoke = false
       console.error(`dsh-orb: proactive prompt failed: ${(error as Error).message}`)
     })
   }
@@ -2165,7 +2241,10 @@ export class OrbRuntime {
     const reply = [...this.blockOrder].reverse().map((key) => this.blocks.get(key)).find((item) => item?.kind === 'assistant')
     console.error(`dsh-orb: turn done reply=${reply?.text.length ?? 0}`)
     this.flushDiary()
+    // 自处时间里她真的开口了才记额度；沉默标记在 block() 里就被吞了，走不到这里。
+    if (this.proactiveTurn && this.proactiveSpoke) this.noteProactiveSpoke()
     this.proactiveTurn = false
+    this.proactiveSpoke = false
     this.voice.endTurn()
   }
 
@@ -2229,6 +2308,7 @@ export class OrbRuntime {
       if (this.blocks.has(key)) this.dropBlock(key)
       return
     }
+    if (kind === 'assistant' && this.proactiveTurn) this.proactiveSpoke = true
     const mergedDetail = detail === undefined ? previous?.detail : {
       args: detail.args ?? previous?.detail?.args ?? '',
       result: detail.result ?? previous?.detail?.result ?? '',
@@ -2394,10 +2474,6 @@ export class OrbRuntime {
     const quiet = this.turnSource === 'mobile'
       && typeof record?.type === 'string'
       && (QUIET_TO_HELPER.has(record.type) || isVoiceFrame(record.type))
-    // 临时诊断（dsh.126）：手机回合到底往悬浮球发了什么。查完就删。
-    if (this.turnSource === 'mobile') {
-      console.error(`dsh-orb: mobile frame ${String(record?.type ?? '?')} suppressed=${quiet}`)
-    }
     if (!quiet) for (const socket of this.sockets) this.send(socket, message)
     if (!this.mobile) return
     // 后台 agent 的完成回执是给电脑看的（他派活的地方），手机只留跟她的对话。

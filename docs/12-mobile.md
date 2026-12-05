@@ -251,4 +251,27 @@ API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHa
 - **人在外面连不上，公网 502（2026-11-30）**：`alan.evanyuepersonalagent.site` 解析正常、返回 502，本机网关 `127.0.0.1:17381/health` 却是 200——断的是**反向隧道**，不是 DSH 也不是 Cloudflare。
   - 根因：`Start-AlanLocal.ps1` 的 supervisor 在「DSH 没在跑、要先拉起它」的冷启动路径上，3 秒后就去探测网关；`Test-MobileGateway` 里的 `curl.exe` 失败，配上脚本顶上的 `$ErrorActionPreference = 'Stop'`，一次**正常的失败探测**被升级成未捕获异常，`finally` 打出「Local supervisor stopped」，进程直接退出。而计划任务只有「登录时」一个触发器，于是隧道再也没人拉起来——从 11-29 10:53 一直 502 到次日中午。
   - 判断依据：`local-service.log` 里 10:53:47 启动、10:53:48「DSH is not running; starting it」、10:53:51「Local supervisor stopped」，中间没有任何「Waiting for the DSH mobile gateway」；而历史上这行一次都没出现过——说明 `Test-MobileGateway` 从来没机会返回 false，一失败就抛。
-  - 修法：`Test-MobileGateway` 用 try/catch 吞掉异常返回 `$false`；`Ensure-Dsh` 也包一层，失败只记日志等下一轮；计划任务再加一个**每 5 分钟**的重复触发器（脚本本来就有互斥量，`MultipleInstances=IgnoreNew` 兜底）。部署脚本在 `D:\dsh-home\dsh-orb\mobile-deploy\`，仓库副本在 `deploy/alan-relay/windows/`，两边要一起改。
+  - 修法：`Test-MobileGateway` 用 try/catch 吞掉异常返回 `$false`；`Ensure-Dsh` 也包一层，失败只记日志等下一轮。当时顺手加过一个「每 5 分钟」的重复触发器，次日又撤掉了——它和「脚本被写成无 BOM 的 UTF-8」撞在一起，PowerShell 5.1 按 GBK 解析中文注释直接语法错误，于是每 5 分钟闪一次控制台、任务 `LastTaskResult=1`，隧道照样没人拉（见 §11）。部署脚本在 `D:\dsh-home\dsh-orb\mobile-deploy\`，仓库副本在 `deploy/alan-relay/windows/`，两边要一起改；**这个文件必须保持 UTF-8 with BOM**。
+
+## 11. 连不上时先看日志（dsh.129）
+
+以前网关是完全静默的：连上了没、被什么挡的，日志里一个字都没有，只能靠「外面架个探针看有没有连接进来」去猜。现在每条连接都留一行，前缀统一是 `dsh-orb: mobile`：
+
+| 日志行 | 意思 |
+| --- | --- |
+| `mobile connected from 127.0.0.1 clients=1` | 手机连上了（经 SSH 隧道时来源恒为 `127.0.0.1`） |
+| `mobile closed 127.0.0.1 after 812s clients=0` | 断了，带存活时长 |
+| `mobile refused ws from …: no token sent` | 请求到了网关，但没带令牌（多半是 App 里存的地址/令牌不对） |
+| `mobile refused ws from …: token mismatch` | 令牌不匹配（重新配对一次） |
+| `mobile refused ws from …: already 4 phones` | 并发已达上限 |
+| `mobile refused GET /attachment/… from …` | 同一种 401，但发生在 HTTP 路由上 |
+| `mobile upload 周报.xlsx 194KB …` | 文件真的到了电脑 |
+| `mobile prompt 42 chars, 1 attachments` | 她收到了一句话（只记长度，不记内容） |
+
+读法（日志时间戳是 **UTC**，比本地少 8 小时）：
+
+```powershell
+Select-String -Path 'D:\dsh-home\logs\desktop-next.log' -Pattern 'dsh-orb: mobile ' | Select-Object -Last 20
+```
+
+**判定**：连一条 `refused` 都没有 = 请求根本没到电脑（手机网络 / Cloudflare / 隧道），跟 DSH 无关；有 `refused … no token` = 到了网关但鉴权没过；有 `connected` 却没有 `prompt` = 连上了、消息没发出去。`X-Forwarded-For` 有就一起记（`from 127.0.0.1 via 203.0.113.7`），分别是本机回环和转发链上的来源。令牌本身永远不进日志——只记「带了 / 没带 / 不对」。

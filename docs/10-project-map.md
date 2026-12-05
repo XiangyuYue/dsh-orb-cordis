@@ -41,6 +41,15 @@
 
 ### 已完成
 
+- **自处时间调优 + 网关可观测 + 诊断收尾（2026-12-05，宿主 `0.2.0-dsh.129`）**：
+  - **沉默不再预支额度**：`proactive.ts` 的注释一直写着「到点但不想说，不占这个额度」，代码却在**叫醒时**就 `proactiveSpoken += 1`——等于逼她要么说话要么浪费一次机会。现在只在出现非沉默的 assistant 块时置 `proactiveSpoke`，到 `finishTurn()` 才落账。
+  - **被冷落降频**：她说了话、他一直没回（`lastSpokenAt` 晚于 `lastUserAt`）→ 窗口收成当天最后一个、额度收到 1 次；他连续 ≥3 天不出声 → 再降到隔天、隔两天（按 `localDayIndex % every`），他一句话回来立刻恢复。降的是**叫醒频率**，不是她的发言权：`mode` 只作为事实写进提示词，说不说仍归她定。
+  - **状态落盘** `D:\dsh-home\dsh-orb\orb-proactive-state.json`（原子写，坏文件当没有）：当天的 `fired`/`spoken` 和两人上次说话时间跨重启保留。以前只放内存，重启后同一个「21:30」会被重放一遍，而那正好是她刚说过的那句话。
+  - **兴趣清单** `memory/interests.md`：`readInterests()` 在叫醒时读一遍塞进提示词（≤700 字，滤掉标题/引用/占位行），`chat-mode.ts` 的记忆表与 `ensureMemory` 都加了这一项；现有工作区 `D:\dsh-home\dsh_orb\memory\interests.md` 已按种子建好。
+  - **网关终于会说话**：`mobile.ts` 每条连接、断开、拒绝各留一行 `dsh-orb: mobile …`，带 `X-Forwarded-For`，令牌只记「带了 / 没带 / 不对」。认路方法写进 `docs/12-mobile.md` §11——这次手机上不去，我们架探针猜了半天，日志里一个字都没有。
+  - **诊断收尾**：删掉 dsh.126/127 的临时日志（`mobile frame …`、`voice silent=`、`speak sent silent`、`setRunning=`）。
+  - 验证：`tsc`（host）干净；`proactive` 13 例、`chat-mode` 10 例、`mobile` 6 例全过；装机后 `node_modules/dsh-orb` 版本 `0.2.0-dsh.129`，产物里 `dsh-orb: mobile ` 命中 3、`interests.md` 命中 2，四处诊断串 0 命中。
+
 - **手机回合与桌面解耦（2026-11-29，宿主 `0.2.0-dsh.124`）**：
   - **后台回执不上手机**：`code_agent` 干完会往她的会话里塞一条「Background Code agent session … finished this task」，主机把它渲染成 `notice` 卡片；手机协议原本接受 `notice`，于是他手机上全是派活回执。现在 `broadcast()` 和手机快照都跳过 `notice`——桌面照旧看得到，手机上只剩他跟她的对话。
   - **回合带来源**：`onPrompt(text, attachments, source)` 多一个 `'ball' | 'mobile'`；手机网关传 `'mobile'`。`broadcast()` 对手机发起的回合不推悬浮球 socket，只回手机，所以用 APP 时面板不再弹（唯一的例外是 `turn` 状态帧，几百字节，用来把球从「忙」里放出来，否则被插话时会卡在忙）。

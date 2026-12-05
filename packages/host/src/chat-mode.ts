@@ -11,6 +11,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { INTERESTS_FILE } from './proactive.ts'
 
 export const CHAT_MODE_FILE = 'orb-chat-mode.json'
 
@@ -106,6 +107,7 @@ export function renderChatModeBlock(mode: ChatMode): string {
         '| `memory/state.md` | 当前的处境与交接：开头一句处境，下面可以列没做完的事、待我拍板的决定、下一步 |',
         '| `memory/people.md` | 人物印象（每人一段，≤120 字） |',
         '| `memory/diary.md` | 原始流水（按日期一条 ≤40 字，不进提示词，用来翻旧事） |',
+        '| `memory/interests.md` | 我的兴趣清单：想问他却还没问出口的、正在琢磨的 |',
         '',
         '怎么用：聊天时自然带出，别背诵、别罗列、别为了证明记得而硬提；记忆可能过时，',
         '和当前对话冲突时以当前对话为准，顺手改文件。',
@@ -114,6 +116,9 @@ export function renderChatModeBlock(mode: ChatMode): string {
         `满 ${TOPIC_MAX_LINES} 行就合并改写最旧的那条，别只追加）；对某人的了解变多 → 改写`,
         '`people.md` 那一段；处境变了 → 覆盖 `state.md`（它是工作台，不是一句心情：没做完的活、等我拍板的事、下一步，都写这里）；',
         '流水账丢 `diary.md`。我说「记一下」时必须写。没信息量就别动文件。',
+        '',
+        `想问他却一直没问出口的事、最近在琢磨什么 → 写 \`memory/${INTERESTS_FILE}\`（一条一行，问过就删）。`,
+        '没人叫我的时候，插件会在几个时间点把我叫醒：那时它会读这份清单，说什么、说不说由我定。',
         '',
         '**「怎么跟他说话」那一节**（`MEMORY.md` 里标题带「说话」的那一节）跟别的不一样：它**每轮**都会单独投给我，',
         '所以它才是真正能改我说话方式的地方。什么时候写：他说「别这么讲」「太正式了」「不用问我要不要」这类话，',
@@ -189,6 +194,7 @@ async function ensureMemory(workspace: string): Promise<void> {
     'state.md': '# 此刻的处境\n\n> 一句，≤60 字。处境变了就整段覆盖。超过一天没更新就当过期。\n\n（还没开始）\n',
     'people.md': '# 人物印象\n\n> 每人一段，≤120 字。写：怎么称呼、认识的场景、聊过什么、偏好和雷点。\n> 只写真正了解到的，不要脑补。没有就保持空。\n',
     'diary.md': '# 日记（原始流水）\n\n> 一条一行，开头写日期（YYYY-MM-DD），每条 ≤40 字。\n> 这份不进提示词，是留给日后翻的底账；要让她记住的，蒸进 `MEMORY.md` 的主题节。\n',
+    [INTERESTS_FILE]: '# 兴趣清单\n\n> 一条一行：想问他却还没问出口的、最近在琢磨的。没人在的时候，自处时间会把这份读给我。\n> 问过了、想明白了就删掉，别攒成收件箱。\n',
   }
   for (const [file, content] of Object.entries(seeds)) {
     const target = join(dir, file)

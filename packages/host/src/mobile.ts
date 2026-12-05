@@ -104,6 +104,24 @@ interface LiveSocket extends WebSocket {
   alive?: boolean
 }
 
+/** Who asked: the direct peer, plus the forwarding header when something in front sets one. */
+function callerOf(req: IncomingMessage): string {
+  const remote = req.socket.remoteAddress ?? '?'
+  const header = req.headers['x-forwarded-for']
+  const forwarded = (Array.isArray(header) ? header.join(',') : header ?? '').trim()
+  return forwarded === '' ? remote : `${remote} via ${forwarded}`
+}
+
+/**
+ * 一条能被 grep 到的连接记录。
+ *
+ * 这条链路上（公网域名 → Cloudflare → 服务器 → SSH 隧道 → 这台电脑）出问题时，
+ * 以前日志里一个字都没有：连上了没、被什么挡的，全靠猜。令牌本身永不进日志。
+ */
+function logMobile(message: string): void {
+  console.error(`dsh-orb: mobile ${message}`)
+}
+
 /** Read the opt-in file. Enabling without a token creates and saves one atomically. */
 export function readMobileSettings(dir: string): MobileSettings {
   const file = join(dir, MOBILE_SETTINGS_FILE)
@@ -161,7 +179,7 @@ export class MobileGateway {
     this.server = server
     this.sockets = sockets
     server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head))
-    sockets.on('connection', (socket: LiveSocket) => this.connect(socket))
+    sockets.on('connection', (socket: LiveSocket, request: IncomingMessage) => this.connect(socket, request))
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error): void => reject(error)
       server.once('error', onError)
@@ -227,7 +245,7 @@ export class MobileGateway {
     const audioMatch = /^\/audio\/(\d+)\.wav$/.exec(path)
     if (req.method === 'GET' && audioMatch) {
       if (!this.authorized(req, url)) {
-        res.writeHead(401).end()
+        this.refuse(req, res, url)
         return
       }
       const item = this.audio?.read(Number(audioMatch[1]))
@@ -247,7 +265,7 @@ export class MobileGateway {
     // Raw bytes in, id out: the phone never sees the attachment store, only this receipt.
     if (req.method === 'POST' && path === '/upload') {
       if (!this.authorized(req, url)) {
-        res.writeHead(401).end()
+        this.refuse(req, res, url)
         return
       }
       this.receiveUpload(req, res, url)
@@ -256,7 +274,7 @@ export class MobileGateway {
     // A photo's bytes, fetched by the id its block quotes; the phone caches it on disk.
     if (req.method === 'GET' && path.startsWith('/attachment/')) {
       if (!this.authorized(req, url)) {
-        res.writeHead(401).end()
+        this.refuse(req, res, url)
         return
       }
       const id = decodeURIComponent(path.slice('/attachment/'.length))
@@ -294,6 +312,14 @@ export class MobileGateway {
       ? authorization.slice('Bearer '.length)
       : url.searchParams.get('token') ?? ''
     return tokensMatch(given, this.settings?.token ?? '')
+  }
+
+  /** A 401 with no log is a silent dead end; every refusal leaves one line behind. */
+  private refuse(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    const given = req.headers.authorization ?? url.searchParams.get('token') ?? ''
+    const why = given === '' ? 'no token sent' : 'token mismatch'
+    logMobile(`refused ${req.method ?? '?'} ${url.pathname} from ${callerOf(req)}: ${why}`)
+    res.writeHead(401).end()
   }
 
   /** Buffer one upload, then answer with the id its prompt must name. */
@@ -353,6 +379,7 @@ export class MobileGateway {
         at: Date.now(),
       }
       this.uploads.set(receipt.id, receipt)
+      logMobile(`upload ${receipt.name} ${receipt.bytes}B ${receipt.mediaType} from ${callerOf(req)}`)
       this.reply(res, 200, {
         id: receipt.id, name: receipt.name, bytes: receipt.bytes,
         kind: receipt.kind, mediaType: receipt.mediaType,
@@ -404,7 +431,14 @@ export class MobileGateway {
       : url.searchParams.get('token') ?? ''
     const expected = this.settings?.token ?? ''
     if (url.pathname !== '/ws' || !tokensMatch(given, expected) || this.clients.size >= MOBILE_MAX_CLIENTS) {
-      const status = this.clients.size >= MOBILE_MAX_CLIENTS ? '503 Service Unavailable' : '401 Unauthorized'
+      const full = this.clients.size >= MOBILE_MAX_CLIENTS
+      const status = full ? '503 Service Unavailable' : '401 Unauthorized'
+      const why = url.pathname !== '/ws'
+        ? `wrong path ${url.pathname}`
+        : full
+          ? `already ${this.clients.size} phones`
+          : given === '' ? 'no token sent' : 'token mismatch'
+      logMobile(`refused ws from ${callerOf(req)}: ${why}`)
       socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
       socket.destroy()
       return
@@ -414,11 +448,18 @@ export class MobileGateway {
     })
   }
 
-  private connect(socket: LiveSocket): void {
+  private connect(socket: LiveSocket, req: IncomingMessage): void {
     socket.alive = true
     this.clients.add(socket)
+    const from = callerOf(req)
+    const openedAt = Date.now()
+    logMobile(`connected from ${from} clients=${this.clients.size}`)
+    const forget = (): void => {
+      this.clients.delete(socket)
+      logMobile(`closed ${from} after ${Math.round((Date.now() - openedAt) / 1000)}s clients=${this.clients.size}`)
+    }
     socket.on('pong', () => { socket.alive = true })
-    socket.on('close', () => { this.clients.delete(socket) })
+    socket.on('close', forget)
     socket.on('error', () => { this.clients.delete(socket); socket.terminate() })
     socket.on('message', (data: Buffer | string, isBinary: boolean) => {
       if (isBinary) {
@@ -479,6 +520,7 @@ export class MobileGateway {
       return
     }
     this.commitUploads(attachments)
+    logMobile(`prompt ${text.length} chars, ${attachments.length} attachments`)
     this.send(socket, JSON.stringify({
       type: 'accepted',
       ...(typeof message.clientId === 'string' ? { clientId: message.clientId.slice(0, 100) } : {}),
