@@ -29,6 +29,7 @@ export default defineConfig({
     'code-agent': 'src/code-agent.ts',
     'code-agent-registry': 'src/code-agent-registry.ts',
     'tavily-search': 'src/tavily-search.ts',
+    'read-feed': 'src/read-feed.ts',
     'screen-watch': 'src/screen-watch.ts',
   },
   outDir: 'lib',

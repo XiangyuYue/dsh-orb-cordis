@@ -1,6 +1,6 @@
 {
   "name": "dsh-orb",
-  "version": "0.2.0-dsh.133",
+  "version": "0.2.0-dsh.134",
   "type": "module",
   "description": "Installable Orb bundle. Inserts the Computer Use preset and the floating-ball host.",
   "keywords": [
@@ -47,6 +47,10 @@
     "./computer-use/tavily-search": {
       "types": "./dist/computer-use/tavily-search.d.ts",
       "default": "./dist/computer-use/tavily-search.js"
+    },
+    "./computer-use/read-feed": {
+      "types": "./dist/computer-use/read-feed.d.ts",
+      "default": "./dist/computer-use/read-feed.js"
     },
     "./computer-use/screen-watch": {
       "types": "./dist/computer-use/screen-watch.d.ts",

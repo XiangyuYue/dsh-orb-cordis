@@ -22,6 +22,10 @@
       "types": "./lib/tavily-search.d.ts",
       "default": "./lib/tavily-search.js"
     },
+    "./read-feed": {
+      "types": "./lib/read-feed.d.ts",
+      "default": "./lib/read-feed.js"
+    },
     "./screen-watch": {
       "types": "./lib/screen-watch.d.ts",
       "default": "./lib/screen-watch.js"

@@ -191,3 +191,15 @@ test('every window still fires on its own minute even when the day is long', () 
   }
   assert.equal(fired.size, 3)
 })
+
+test('自处时间给的是读东西的选项，不是打卡要求', () => {
+  const text = renderProactivePrompt(settings, new Date(2026, 11, 6, 15, 0, 0), {
+    spokenToday: 0,
+    mode: 'normal',
+  })
+  assert.match(text, /read_feed/)
+  assert.match(text, /web_fetch/)
+  assert.match(text, /memory\/reading\.md/)
+  assert.match(text, /不用汇报/)
+  assert.match(text, /更不要把新闻抄一遍/)
+})

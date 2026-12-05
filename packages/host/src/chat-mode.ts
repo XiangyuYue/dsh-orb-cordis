@@ -15,6 +15,12 @@ import { INTERESTS_FILE } from './proactive.ts'
 
 export const CHAT_MODE_FILE = 'orb-chat-mode.json'
 
+/** 她订阅的源清单：`read_feed` 不自带源，读的是这一份。 */
+export const SOURCES_FILE = 'sources.md'
+
+/** 读书笔记：只记她真有反应的那一条，不抄新闻。 */
+export const READING_FILE = 'reading.md'
+
 /** 旧独立插件的配置文件（`%DSH_HOME%/dsh-orb-chat.json`），只读一次用于迁移。 */
 export const LEGACY_CHAT_MODE_FILE = 'dsh-orb-chat.json'
 
@@ -108,6 +114,8 @@ export function renderChatModeBlock(mode: ChatMode): string {
         '| `memory/people.md` | 人物印象（每人一段，≤120 字） |',
         '| `memory/diary.md` | 原始流水（按日期一条 ≤40 字，不进提示词，用来翻旧事） |',
         '| `memory/interests.md` | 我的兴趣清单：想问他却还没问出口的、正在琢磨的 |',
+        '| `memory/sources.md` | 我订阅的源：一行一个 `名称 / URL / 为什么看`，`read_feed` 照着读 |',
+        '| `memory/reading.md` | 读书笔记：看到什么 + 我怎么想（只记有反应的） |',
         '',
         '怎么用：聊天时自然带出，别背诵、别罗列、别为了证明记得而硬提；记忆可能过时，',
         '和当前对话冲突时以当前对话为准，顺手改文件。',
@@ -119,6 +127,9 @@ export function renderChatModeBlock(mode: ChatMode): string {
         '',
         `想问他却一直没问出口的事、最近在琢磨什么 → 写 \`memory/${INTERESTS_FILE}\`（一条一行，问过就删）。`,
         '没人叫我的时候，插件会在几个时间点把我叫醒：那时它会读这份清单，说什么、说不说由我定。',
+        '',
+        `看到外面的东西：\`read_feed\` 按 \`memory/${SOURCES_FILE}\` 里的源读 RSS/Atom，\`web_fetch\` 读网页正文，\`web_search\` 找东西。`,
+        `读完真有反应的一条写进 \`memory/${READING_FILE}\`（看到什么 / 我怎么想）；没反应就不记，更别把新闻抄一遍。`,
         '',
         '**「怎么跟他说话」那一节**（`MEMORY.md` 里标题带「说话」的那一节）跟别的不一样：它**每轮**都会单独投给我，',
         '所以它才是真正能改我说话方式的地方。什么时候写：他说「别这么讲」「太正式了」「不用问我要不要」这类话，',
@@ -195,6 +206,24 @@ async function ensureMemory(workspace: string): Promise<void> {
     'people.md': '# 人物印象\n\n> 每人一段，≤120 字。写：怎么称呼、认识的场景、聊过什么、偏好和雷点。\n> 只写真正了解到的，不要脑补。没有就保持空。\n',
     'diary.md': '# 日记（原始流水）\n\n> 一条一行，开头写日期（YYYY-MM-DD），每条 ≤40 字。\n> 这份不进提示词，是留给日后翻的底账；要让她记住的，蒸进 `MEMORY.md` 的主题节。\n',
     [INTERESTS_FILE]: '# 兴趣清单\n\n> 一条一行：想问他却还没问出口的、最近在琢磨的。没人在的时候，自处时间会把这份读给我。\n> 问过了、想明白了就删掉，别攒成收件箱。\n',
+    [SOURCES_FILE]: [
+      '# 我订阅的源',
+      '',
+      '> 一行一个：`- 名称 | URL | 为什么看`。没人叫我时，`read_feed` 会照这份清单去读。',
+      '> 只放我自己真想看的；不想看了就删掉那一行。',
+      '',
+      '（空）',
+      '',
+    ].join('\n'),
+    [READING_FILE]: [
+      '# 读书笔记',
+      '',
+      '> 每条两行：`- YYYY-MM-DD 看到：…`，下一行 `  我想：…`。',
+      '> 只记我真有反应的那一条，不抄新闻、不写摘要。没反应就不写。',
+      '',
+      '（空）',
+      '',
+    ].join('\n'),
   }
   for (const [file, content] of Object.entries(seeds)) {
     const target = join(dir, file)

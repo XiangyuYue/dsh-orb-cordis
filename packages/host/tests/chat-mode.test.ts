@@ -204,3 +204,26 @@ test('时间感这一行说清现在几点，也说清他多久没说话', () =>
   assert.match(renderClockLine(now, now.getTime() - 3 * 3_600_000), /3 小时前/)
   assert.match(renderClockLine(now, now.getTime() - 2 * 24 * 3_600_000), /2 天前/)
 })
+
+test('seed 出 sources.md / reading.md，并让 AGENTS.md 知道它们和 read_feed', async () => {
+  const dir = workspace()
+  try {
+    await syncChatMode({ ...DEFAULT_CHAT_MODE, workspace: dir })
+    const sources = readFileSync(join(dir, 'memory', 'sources.md'), 'utf8')
+    const reading = readFileSync(join(dir, 'memory', 'reading.md'), 'utf8')
+    assert.match(sources, /一行一个/)
+    assert.match(sources, /URL/)
+    // 种子不替她编源。
+    assert.doesNotMatch(sources, /https?:\/\//)
+    assert.match(reading, /看到：/)
+    assert.match(reading, /我想：/)
+
+    const block = renderChatModeBlock(DEFAULT_CHAT_MODE)
+    assert.match(block, /memory\/sources\.md/)
+    assert.match(block, /memory\/reading\.md/)
+    assert.match(block, /read_feed/)
+    assert.match(block, /web_fetch/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

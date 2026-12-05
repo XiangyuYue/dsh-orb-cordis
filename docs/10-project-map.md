@@ -41,6 +41,15 @@
 
 ### 已完成
 
+- **她能自己读外面的东西了：官方 web 工具 + RSS 摘要（2026-12-06，宿主 `0.2.0-dsh.134`）**：
+  - 病根：她只有 `code_agent`，想查一句话也得派一个后台会话；`tavily-search.ts` 在仓库里但没挂进预设，而且要 API key。
+  - 联网：`packages/bundle/cordis.patch.yml` 的 `preset-computer-use` 挂上官方 `@deepseek-ai/dsh-tool-web`（`web_search` / `web_fetch`）。persona 里那句「没有命令行，也没有联网搜索，要查东西都走 code_agent」会让她自我否定，改成「没有命令行；查资料用 web_search / web_fetch，要跑命令、装东西、抓很多页才走 code_agent」。
+  - RSS：新增 `packages/computer-use/src/read-feed.ts` + `web-net.ts`。`read_feed` 只回「标题 — 摘要（≤120 字）— 链接」的短清单（≤2000 字），解析只认 RSS 的 `<item>` 与 Atom 的 `<entry>`；网页正文交给官方 `web_fetch`，不重复抽取。
+  - 安全：SSRF（localhost、127/8、::1、10/8、172.16–31、192.168、169.254、`.local`、`.internal`）**在发请求之前**拒绝，跳转逐跳重判；15 秒超时、最多 3 次跳转、2 MB 上限、同 URL 60 秒内存缓存；抓取函数可注入，测试不联网。日志只记 URL 与状态。
+  - 记忆：`chat-mode.ts::ensureMemory()` 新增 `memory/sources.md`（订阅源清单，一行一个「名称 / URL / 为什么看」）和 `memory/reading.md`（读书笔记，看到什么 / 我想什么），`renderChatModeBlock()` 的记忆表多两行；`proactive.ts` 的自处时间加一段「想读就读，只记真有反应的那一条，别抄新闻，不用汇报」。
+  - 验证：`tsc`（computer-use + host）干净；`read-feed` 19 例、`chat-mode` + `proactive` 24 例全过；**没有构建/打包/装机**。
+  - 已知边界：SSRF 只按主机名字面判定，不做 DNS 解析（域名解析到内网的 rebinding 挡不住）；feed 解析是正则，畸形 XML 只保证不抛异常，不保证条目完整。
+
 - **口头禅守卫：指出重复而不是禁词（2026-12-06，宿主 `0.2.0-dsh.133`）**：
   - 起因：他列了一串她的口头禅（「这句话稳」「比之前的都重」「我不拦」「你自己掂量」「很平」「认得实」…），原话是「听一两次还好，多了一股 AI 味」。这批词的共同点不是词，而是**她老在用同一套动作给他说的话称重、评级、签收**。
   - 为什么不改禁词表：禁了「稳」她会换「扎实」接着用，模板换皮还是模板；而且十五个词写进提示词，等于先把它们又强调一遍。

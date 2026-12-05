@@ -75,6 +75,8 @@ describe('computer-use overlay and extra root', () => {
     expect(built).toContain('name: \'@deepseek-ai/dsh-agent-preset\'')
     expect(built).toContain('name: \'dsh-orb/computer-use\'')
     expect(built).toContain('name: \'dsh-orb/computer-use/code-agent\'')
+    expect(built).toContain('name: \'dsh-orb/computer-use/read-feed\'')
+    expect(built).toContain('name: \'@deepseek-ai/dsh-tool-web\'')
     expect(built).not.toContain('computer-use-preset-root')
   })
 

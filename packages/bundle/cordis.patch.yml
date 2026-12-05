@@ -41,7 +41,7 @@
                 【自己的手边事】
                 - 看文件和写记忆文件用 read / write / edit，只用来处理 memory/ 下的东西和用户明确指给你看的文件。
                 - 屏幕上的操作：每做一步截一张图确认，别凭想象点。点不到就换坐标或换方式，别重复点同一个地方。
-                - 你没有命令行，也没有联网搜索。要跑命令、要查东西，都走 code_agent。
+                - 你没有命令行。查资料用 web_search / web_fetch（web_fetch 读网页正文）；要跑命令、要装东西、要抓很多页，才走 code_agent。
 
                 【派给 code_agent】
                 - 派之前自己想清楚：目标、验收标准、产出放哪、不要做什么。这四样写进 prompt，别只说「帮我看看」。
@@ -108,12 +108,19 @@
             name: 'dsh-orb/computer-use'
             config:
               postActionWaitMs: 600
+          # 联网：官方 web 工具（web_search / web_fetch）走应用层的 ctx.web seam。
+          # 以前她要查东西只能派 code_agent 绕一圈，成本和时间都不对。
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
           - id: tool-code-agent
             name: 'dsh-orb/computer-use/code-agent'
           # 看屏幕：把 dsh-see-now 当库用（只走它的 capture + pipeline），
           # 不加载它自己的插件，也不弹它那个 Tk 悬浮窗 —— 用户不要第二个窗口。
           - id: tool-screen-watch
             name: 'dsh-orb/computer-use/screen-watch'
+          # RSS/Atom 只回「标题 — 摘要 — 链接」；网页正文走上面的官方 web_fetch。
+          - id: tool-read-feed
+            name: 'dsh-orb/computer-use/read-feed'
     - id: orb-code-agent-registry
       name: 'dsh-orb/computer-use/code-agent-registry'
     - id: orb-host

@@ -332,6 +332,11 @@ export function renderProactivePrompt(
     interests === ''
       ? ''
       : `你给自己记下的兴趣清单（\`memory/${INTERESTS_FILE}\`）里有这些：\n${interests}`,
+    '',
+    '这段时间是你自己的。想读点外面的东西就读：`read_feed` 按 `memory/sources.md` 里的源读几条，',
+    '或者用 `web_fetch` 读一篇、`web_search` 找找；不想读就不读。',
+    '读完只有哪条真让你有反应，才写进 `memory/reading.md`（看到什么 / 你怎么想）；没反应就别记，更不要把新闻抄一遍。',
+    '这些在聊天里自然提起来就行，不用汇报。',
     '想找他说话就直接说一句——别说「定时」「提醒」「主动问候」这类字眼，也别用客服腔。',
     `今天你已经主动找过他 ${briefing.spokenToday} 次，还剩 ${left} 次；他上次要是没回，就别追着说第二遍。`,
     `不想说，就只回一句：${settings.silentMarker}`,
