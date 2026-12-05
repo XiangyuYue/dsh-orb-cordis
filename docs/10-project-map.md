@@ -41,6 +41,12 @@
 
 ### 已完成
 
+- **附件按 id 读回：两个桶都要找（2026-12-06，宿主 `0.2.0-dsh.131`）**：
+  - 现象：她在手机上收到文件卡，点开弹「HTTP 404」；图片一直正常。
+  - 真因：附件库分两个桶——`saveImage` → `attachments\v1\objects\<2>\<sha256>`，`saveFile` → `attachments\v1\file-objects\<2>\<sha256>`（另在 `files\…\<原名>` 留一份）。`Orb.readAttachment()` 只查 `objects/`，于是凡经 `saveFile` 存的（也就是**她发出去的所有文件**）全部 404，而图片一条都不受影响。
+  - 为什么测试没拦住：`send-to-phone.test.ts` 的替身把 `saveFile` 也写进了 `objects/`——替身比真库宽松，回归永远绿。替身改成照真库分桶，文档用例补一条 `GET /attachment/<id>` 断言字节一致；找不到时 `mobile.ts` 现在打一行 `mobile attachment … is missing from the store`。
+  - 验证：`tsc` 干净；`send-to-phone` 5 例（含文件取回）、`mobile` 6 例全过。
+
 - **她主动往手机发文件/图片（2026-12-05，宿主 `0.2.0-dsh.130`）**：
   - **动机**：附件一直是单向的——他能发给她，她只能把东西写进工作区等他去翻。要递一张截图、一份报表，手机那头没有入口。
   - **宿主**：`orb.ts` 新增 `sendToPhone({path, caption?})`——读文件（不存在/目录/超 24 MiB 一律 `{ok:false,error}`，不抛）→ 字节交给官方 `attachments` 服务的 `saveImage`/`saveFile`（和收手机文件同一个库、同一套 `sha256:` id，`GET /attachment/<id>` 不用改）→ `blockAttachments` 先登记再发一条 `kind:'assistant'` 的块。`broadcast()` 和 `mobileSnapshot()` 原来只给 `user` 块补附件，现在两个方向都带，否则手机只看到一行文字、重连也补不回来。

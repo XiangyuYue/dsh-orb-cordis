@@ -25,6 +25,8 @@ process.env.DSH_HOME = home
 const runtimes: OrbRuntime[] = []
 const roots: string[] = []
 const objectsRoot = dshHomePath('attachments', 'v1', 'objects')
+/** 文件桶：`saveFile` 真正落盘的地方，和图片桶是两个目录——宿主两处都得找。 */
+const fileObjectsRoot = dshHomePath('attachments', 'v1', 'file-objects')
 
 after(() => {
   for (const runtime of runtimes) {
@@ -37,9 +39,9 @@ after(() => {
 
 /** 官方附件库最小替身：内容寻址落盘，`readAttachment` 按同一个 id 就能读回来。 */
 function fakeAttachmentStore() {
-  const save = (data: Buffer): string => {
+  const save = (root: string, data: Buffer): string => {
     const hex = createHash('sha256').update(data).digest('hex')
-    const path = join(objectsRoot, hex.slice(0, 2), hex)
+    const path = join(root, hex.slice(0, 2), hex)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, data)
     return `sha256:${hex}`
@@ -48,7 +50,7 @@ function fakeAttachmentStore() {
     async saveImage(input: { data: Uint8Array; mediaType: string; name?: string }) {
       const data = Buffer.from(input.data)
       return {
-        attachmentId: save(data),
+        attachmentId: save(objectsRoot, data),
         mediaType: input.mediaType,
         bytes: data.length,
         width: 4,
@@ -58,7 +60,7 @@ function fakeAttachmentStore() {
     },
     async saveFile(input: { data: Uint8Array; name?: string }) {
       const data = Buffer.from(input.data)
-      return { attachmentId: save(data), name: input.name ?? 'file', bytes: data.length }
+      return { attachmentId: save(fileObjectsRoot, data), name: input.name ?? 'file', bytes: data.length }
     },
   }
 }
@@ -233,7 +235,9 @@ describe('send_to_phone', () => {
       { ok: true, sent: true },
     )
     const hex = createHash('sha256').update(body).digest('hex')
-    assert.ok(existsSync(join(objectsRoot, hex.slice(0, 2), hex)), 'the bytes live in the attachment store')
+    // 真实附件库把文件放 `file-objects/`、图片放 `objects/`；替身必须照这个形状落盘，
+    // 否则「按 id 读回来」这一步的回归在这里永远是绿的（2026-12-06 真机 404 就这么漏的）。
+    assert.ok(existsSync(join(fileObjectsRoot, hex.slice(0, 2), hex)), 'the bytes live in the file bucket')
 
     const port = await startPhone(runtime, profile)
     const { socket, hello } = await connectPhone(port)
@@ -243,6 +247,14 @@ describe('send_to_phone', () => {
     assert.equal(attachment.kind, 'file')
     assert.equal(attachment.name, '报表.xlsx')
     assert.equal(attachment.bytes, body.length)
+
+    // 手机上点开卡片走的就是这一条：只查 `objects/` 的老实现在这里 404。
+    const response = await fetch(
+      `http://127.0.0.1:${port}/attachment/${encodeURIComponent(String(attachment.attachmentId))}`,
+      { headers: { authorization: 'Bearer phone-test-token' } },
+    )
+    assert.equal(response.status, 200)
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), body)
     socket.close()
   })
 })

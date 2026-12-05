@@ -1431,19 +1431,28 @@ export class OrbRuntime {
     } | undefined
   }
 
-  /** Read one stored object back for the phone; the id is a content hash, never a path. */
+  /**
+   * Read one stored object back for the phone; the id is a content hash, never a path.
+   *
+   * 两个桶都要找：`saveImage` 落 `objects/`，`saveFile` 落 `file-objects/`（另在 `files/`
+   * 下按原名留一份副本）。手机只知道一个 `sha256:` id，不知道它当初是图片还是文件，
+   * 只查一个桶就会让「她发来的文件」全部 404 —— 2026-12-06 真机上就是这么栽的。
+   */
   private readAttachment(attachmentId: string): { mediaType: string; data: Buffer } | undefined {
     const match = /^sha256:([a-f0-9]{64})$/.exec(attachmentId)
     if (!match) return undefined
     const hex = match[1] as string
-    const path = dshHomePath('attachments', 'v1', 'objects', hex.slice(0, 2), hex)
-    if (!existsSync(path)) return undefined
-    try {
-      const data = readFileSync(path)
-      return { mediaType: sniffMediaType(data), data }
-    } catch {
-      return undefined
+    for (const bucket of ['objects', 'file-objects']) {
+      const path = dshHomePath('attachments', 'v1', bucket, hex.slice(0, 2), hex)
+      if (!existsSync(path)) continue
+      try {
+        const data = readFileSync(path)
+        return { mediaType: sniffMediaType(data), data }
+      } catch {
+        return undefined
+      }
     }
+    return undefined
   }
 
   private async ensureSession(): Promise<string> {

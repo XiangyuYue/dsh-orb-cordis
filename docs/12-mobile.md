@@ -281,6 +281,9 @@ API 26 的 `CompileArkTS`、`PackageHap`、`SignHap` 与完整签名 `assembleHa
 | `mobile refused GET /attachment/… from …` | 同一种 401，但发生在 HTTP 路由上 |
 | `mobile upload 周报.xlsx 194KB …` | 文件真的到了电脑 |
 | `mobile prompt 42 chars, 1 attachments` | 她收到了一句话（只记长度，不记内容） |
+| `mobile attachment sha256:… is missing from the store` | 手机来取附件，但宿主的两个桶里都没有这个 id（见下） |
+
+**附件有两个桶，别只查一个**：图片经 `saveImage` 落在 `attachments\v1\objects\<前2位>\<sha256>`，文件经 `saveFile` 落在 `attachments\v1\file-objects\…`（另在 `files\<前2位>\<sha256>\<原名>` 留一份带名字的副本）。手机只持有一个 `sha256:` id，不知道它当初是图片还是文件，所以 `readAttachment` 必须两处都找——2026-12-06 真机上「她发来的文件点开提示 HTTP 404」就是这个：老实现只查 `objects/`，图片一直没事，文件必然 404。
 
 读法（日志时间戳是 **UTC**，比本地少 8 小时）：
 

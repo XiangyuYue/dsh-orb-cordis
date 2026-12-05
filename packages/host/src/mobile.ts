@@ -280,6 +280,8 @@ export class MobileGateway {
       const id = decodeURIComponent(path.slice('/attachment/'.length))
       const stored = this.callbacks.readAttachment?.(id)
       if (!stored) {
+        // 404 也要留痕：手机那边只会显示「HTTP 404」，不给一行日志就只能靠猜是哪个 id。
+        logMobile(`attachment ${id} is missing from the store`)
         res.writeHead(404).end()
         return
       }
