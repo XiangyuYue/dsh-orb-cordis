@@ -14,6 +14,7 @@ import type { Appearance, ThemePreference } from './appearance.ts'
 import { avatarPresetSrc } from './avatar-presets.ts'
 import type { ModelCatalog } from './catalog.ts'
 import { appendDiaryEntry, chatModeWorkspace, renderClockLine, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
+import { findTics, renderTicNudge } from './tics.ts'
 import {
   dueWindow,
   isSilentReply,
@@ -414,6 +415,8 @@ export class OrbRuntime {
   private memoryTurns = 0
   /** 他上一次真正开口的墙钟毫秒：每轮随快照投一行「隔了多久」，她才有时间感。 */
   private lastUserTurnAt: number | undefined
+  /** 她最近几轮说的原话（只要正文）：口头禅守卫靠它判断「是不是又用那套词了」。 */
+  private readonly recentReplies: string[] = []
   /** Bumped every time a turn starts; stopTurn uses it to spot a turn that replaced its own. */
   private turnEpoch = 0
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
@@ -1146,6 +1149,15 @@ export class OrbRuntime {
     return at < 0 ? '' : text.slice(at + mark.length).replace(/^\s+/, '')
   }
 
+  /** 记下这一轮她说的原话，只留最近一小段：口头禅是**短期内**的重复，不是长期习惯。 */
+  private rememberReply(text: string | undefined): void {
+    const flat = text?.trim() ?? ''
+    if (flat === '') return
+    this.recentReplies.push(flat)
+    // 留得比窗口多一点，窗口自己会再切一次；留太多会把早就戒掉的话算进来。
+    while (this.recentReplies.length > 12) this.recentReplies.shift()
+  }
+
   private memoryPrefix(): string {
     const mode = this.store.chatMode()
     if (!mode.enabled || !mode.memory) return ''
@@ -1161,6 +1173,9 @@ export class OrbRuntime {
       // 时间感：她要知道这一轮和他上一轮隔了多久，否则「这么晚还不睡」永远说不出口。
       // 一行字，每轮都投——它比记忆块便宜得多，而且正是每轮都会变的那部分。
       const clock = renderClockLine(new Date(), this.lastUserTurnAt)
+      // 口头禅：连着几条用同一套说法时把事实摆给她；不点她就会一直用下去。
+      const tic = renderTicNudge(findTics(this.recentReplies))
+      const header = tic === '' ? `${clock}\n` : `${clock}\n${tic}\n`
       this.memoryTurns++
       const tail = style === '' ? '' : `${style}\n\n`
       // 同一段对话里整块只投一次，之后每 8 轮续投一次。
@@ -1176,9 +1191,9 @@ export class OrbRuntime {
       const stamp = `${this.sessionId ?? ''}|${createHash('sha1').update(fingerprint).digest('hex')}`
       if (stamp !== this.lastMemoryInjected || this.memoryTurns % 8 === 0) {
         this.lastMemoryInjected = stamp
-        return `[dsh-orb 记忆快照 · 插件注入，不是用户刚说的话]\n${clock}\n${block}\n\n${tail}[用户刚刚说]\n`
+        return `[dsh-orb 记忆快照 · 插件注入，不是用户刚说的话]\n${header}${block}\n\n${tail}[用户刚刚说]\n`
       }
-      return `[dsh-orb 记忆快照 · 本次对话前面已经给过，内容没变]\n${clock}\n\n${tail}[用户刚刚说]\n`
+      return `[dsh-orb 记忆快照 · 本次对话前面已经给过，内容没变]\n${header}\n${tail}[用户刚刚说]\n`
     } catch {
       return ''
     }
@@ -2346,6 +2361,8 @@ export class OrbRuntime {
     }
     const reply = [...this.blockOrder].reverse().map((key) => this.blocks.get(key)).find((item) => item?.kind === 'assistant')
     console.error(`dsh-orb: turn done reply=${reply?.text.length ?? 0}`)
+    // 口头禅守卫的原料：只要正文，工具块和通知不算她"说的话"。
+    this.rememberReply(reply?.text)
     this.flushDiary()
     // 自处时间里她真的开口了才记额度；沉默标记在 block() 里就被吞了，走不到这里。
     if (this.proactiveTurn && this.proactiveSpoke) this.noteProactiveSpoke()
