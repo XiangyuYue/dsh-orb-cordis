@@ -87,6 +87,20 @@
   - **手机端**：`Index.ets` 的 assistant 分支补上和 user 分支一样的 `ForEach(item.attachments, …)` → `PhotoCard`/`FileCard`，排在文字上方、不套气泡不右对齐。目录里只有 `Index.ets`（没有同名 `.ts` 副本，只有 `entry/build/` 缓存），所以只改了一份。
   - 验证：`tsc -p packages/host` 干净；新增 `send-to-phone` 5 例全过（不存在/目录、超限、真网关 live 帧 + `GET /attachment/<id>` 字节逐字节相同、手机没连时从 `hello` 快照补看、相对工作区路径的文件卡）；`chat-mode` 10、`proactive` 13、`mobile` 6 仍全过（`--test-isolation=none`）。**没有构建/打包/装机**：手机端要用户自己重编 HAP，宿主侧 `0.2.0-dsh.130` 等下次出包。
 
+- **分享欲阈值（2026-12-08，宿主 `0.2.0-dsh.137`）**：
+  - 新文件 `packages/host/src/share.ts`：`collectFacts()` 读 `memory/reading.md` 与
+    `memory/interests.md`（正文 + mtime），`shareUrge()` 是纯函数，吐 `{urge, bar, invite, fuel}`——
+    燃料相加、刹车相乘、门槛浮动，`rand` 从参数进。
+  - `orb.ts` 的 `tickProactive` 只在叫醒那一支里算一次（`shareReading()`），`invite` / `fuel`
+    进 `renderProactivePrompt`，另打一行 `dsh-orb: proactive urge=… bar=… invite|quiet fuel=N`
+    给调参用。**分数不进提示词**。
+  - 提示词两种形状：攒够了才有「攒着还没跟他说：…」；不够换成「这一趟没什么非说不可的」——
+    不禁止开口，只是不再问她这一遍。
+  - **不重复罚**：`ShareContext.scheduleQuiet`（= `cadence.mode !== 'normal'`）时不再扣「他没回」
+    那 0.5。降频已经把今天收成一趟，同一个信号罚两遍会让她连着几天说不出话。
+  - 验证：`share` 10 例、`proactive` 20 例全过；拿真实工作区跑分：0.35/0.5 安静（昨天那条笔记 +
+    他还没回），晚上 0.2/0.5 安静。
+
 - **自处时间改成随机作息（2026-12-08，宿主 `0.2.0-dsh.136`）**：
   - **窗口变成时段**：`orb-proactive.json` 的 `windows` 从 `["09:30","15:00","21:30"]` 换成
     `["08:30-11:00","14:00-16:30","20:30-23:00"]`；`clockRange()` 同时认 `HH:mm` 和 `HH:mm-HH:mm`，

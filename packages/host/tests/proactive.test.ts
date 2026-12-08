@@ -299,3 +299,27 @@ test('自处时间给的是读东西的选项，不是打卡要求', () => {
   assert.match(text, /不用汇报/)
   assert.match(text, /更不要把新闻抄一遍/)
 })
+
+test('攒够了才把「要不要说」摆到她面前', () => {
+  const quiet = renderProactivePrompt(settings, new Date(2026, 11, 8, 15, 0), {
+    spokenToday: 0,
+    mode: 'normal',
+    invite: false,
+  })
+  assert.match(quiet, /没什么非说不可的/)
+  assert.match(quiet, /（不说话）/)
+  assert.doesNotMatch(quiet, /攒着还没跟他说/)
+
+  const invite = renderProactivePrompt(settings, new Date(2026, 11, 8, 15, 0), {
+    spokenToday: 0,
+    mode: 'normal',
+    invite: true,
+    fuel: ['你今天记了一条读书笔记，还没跟他说过', '你们俩已经一天没说过话了'],
+  })
+  assert.match(invite, /攒着还没跟他说/)
+  assert.match(invite, /读书笔记/)
+  assert.match(invite, /一天没说过话/)
+  assert.match(invite, /想找他说话就直接说一句/)
+  // 分数只进日志，不进她的上下文——她看见数字就会对着数字优化自己
+  assert.doesNotMatch(invite, /\d\.\d/)
+})

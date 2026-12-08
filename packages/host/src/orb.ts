@@ -25,10 +25,12 @@ import {
   renderProactivePrompt,
   wakeTick,
   writeProactiveState,
+  type ProactiveCadence,
   type ProactiveSettings,
   type ProactiveState,
   type WakePlan,
 } from './proactive.ts'
+import { collectFacts, shareUrge, type ShareReading } from './share.ts'
 import { cancelRuntimeDownload, isRuntimeDownloadCancelled, purgeRuntimeArtifacts, resolveElectronBinary } from './electron-runtime.ts'
 import { helperMain } from './helper-path.ts'
 import {
@@ -1821,6 +1823,31 @@ export class OrbRuntime {
     writeProactiveState(this.store.dir, this.proactiveSnapshot())
   }
 
+  /**
+   * 这一趟的分享欲够不够。读不到文件就当没有燃料——宁可少邀请一次，
+   * 也别因为一份笔记的格式变了就把宿主拖下水。
+   */
+  private shareReading(now: Date, cadence: ProactiveCadence): ShareReading {
+    try {
+      const workspace = this.store.workspaceDirectory()
+      const facts = workspace.trim() === '' ? {} : collectFacts(workspace)
+      return shareUrge(
+        facts,
+        {
+          spokenToday: this.proactiveSpoken,
+          maxPerDay: cadence.maxPerDay,
+          // 降频已经把今天收成一趟了：分享欲不再重复扣「他没回」这笔账。
+          scheduleQuiet: cadence.mode !== 'normal',
+          ...(this.proactiveLastSpokenAt === undefined ? {} : { lastSpokenAt: this.proactiveLastSpokenAt }),
+          ...(this.proactiveLastUserAt === undefined ? {} : { lastUserAt: this.proactiveLastUserAt }),
+        },
+        now,
+      )
+    } catch {
+      return { urge: 0, bar: 1, invite: false, fuel: [] }
+    }
+  }
+
   /** 她的兴趣清单；工作区没配或文件还没写就不提这一段。 */
   private interestsBriefing(): { interests?: string } {
     try {
@@ -1885,9 +1912,14 @@ export class OrbRuntime {
       this.proactiveSpoke = false
       // 醒来**不**预支额度：只有她真开口才算一次。叫醒她就扣一次，等于逼她要么说话要么浪费机会。
       this.saveProactive()
+      // 分享欲只决定「邀不邀请」：分数进日志给人调参，不进她的上下文。
+      const share = this.shareReading(now, cadence)
+      console.error(`dsh-orb: proactive urge=${share.urge} bar=${share.bar} ${share.invite ? 'invite' : 'quiet'} fuel=${share.fuel.length}`)
       const text = renderProactivePrompt(settings, now, {
         spokenToday: this.proactiveSpoken,
         mode: cadence.mode,
+        invite: share.invite,
+        fuel: share.fuel.map((item) => item.label),
         ...(this.proactiveLastUserAt === undefined ? {} : { lastUserAt: this.proactiveLastUserAt }),
         ...(this.proactiveLastSpokenAt === undefined ? {} : { lastSpokenAt: this.proactiveLastSpokenAt }),
         ...this.interestsBriefing(),

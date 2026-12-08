@@ -453,6 +453,13 @@ export interface ProactiveBriefing {
   readonly lastSpokenAt?: string
   /** `readInterests()` 的结果；空串就不提这一段。 */
   readonly interests?: string
+  /**
+   * 分享欲够不够。`false` = 这一趟没什么非说不可的——问题不摆到她面前，
+   * 但她照样醒着、照样可以开口。缺省按「有话说」写，旧调用点不用改。
+   */
+  readonly invite?: boolean
+  /** `invite` 时具体攒了哪几件（`share.ts` 的 label，说的是事实，不是分数）。 */
+  readonly fuel?: readonly string[]
 }
 
 /**
@@ -471,6 +478,8 @@ export function renderProactivePrompt(
   const since = formatAgo(briefing.lastUserAt, now)
   const lastSpoken = formatAgo(briefing.lastSpokenAt, now)
   const interests = briefing.interests?.trim() ?? ''
+  const invite = briefing.invite !== false
+  const fuel = briefing.fuel ?? []
   return [
     `[自处时间 · 不是他发的]`,
     since === ''
@@ -495,7 +504,10 @@ export function renderProactivePrompt(
     '或者用 `web_fetch` 读一篇、`web_search` 找找；不想读就不读。',
     '读完只有哪条真让你有反应，才写进 `memory/reading.md`（看到什么 / 你怎么想）；没反应就别记，更不要把新闻抄一遍。',
     '这些在聊天里自然提起来就行，不用汇报。',
-    '想找他说话就直接说一句——别说「定时」「提醒」「主动问候」这类字眼，也别用客服腔。',
+    invite && fuel.length > 0 ? `攒着还没跟他说：${fuel.join('；')}。` : '',
+    invite
+      ? '想找他说话就直接说一句——别说「定时」「提醒」「主动问候」这类字眼，也别用客服腔。'
+      : '这一趟没什么非说不可的：读点东西、把想到的记下来。真要开口也可以——别说「定时」「提醒」这类字眼。',
     `今天你已经主动找过他 ${briefing.spokenToday} 次，还剩 ${left} 次；他上次要是没回，就别追着说第二遍。`,
     `不想说，就只回一句：${settings.silentMarker}`,
     '',
