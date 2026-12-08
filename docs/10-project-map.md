@@ -87,6 +87,20 @@
   - **手机端**：`Index.ets` 的 assistant 分支补上和 user 分支一样的 `ForEach(item.attachments, …)` → `PhotoCard`/`FileCard`，排在文字上方、不套气泡不右对齐。目录里只有 `Index.ets`（没有同名 `.ts` 副本，只有 `entry/build/` 缓存），所以只改了一份。
   - 验证：`tsc -p packages/host` 干净；新增 `send-to-phone` 5 例全过（不存在/目录、超限、真网关 live 帧 + `GET /attachment/<id>` 字节逐字节相同、手机没连时从 `hello` 快照补看、相对工作区路径的文件卡）；`chat-mode` 10、`proactive` 13、`mobile` 6 仍全过（`--test-isolation=none`）。**没有构建/打包/装机**：手机端要用户自己重编 HAP，宿主侧 `0.2.0-dsh.130` 等下次出包。
 
+- **自处时间改成随机作息（2026-12-08，宿主 `0.2.0-dsh.136`）**：
+  - **窗口变成时段**：`orb-proactive.json` 的 `windows` 从 `["09:30","15:00","21:30"]` 换成
+    `["08:30-11:00","14:00-16:30","20:30-23:00"]`；`clockRange()` 同时认 `HH:mm` 和 `HH:mm-HH:mm`，
+    跨零点（`22:00-01:00`）不收——那一趟算今天还是明天说不清，会把按天的 `fired` / 额度搅乱。
+  - **`dueWindow()` → `wakeTick()`**：原来只认「现在这一分等于配置里的那一分」，现在每天给每个窗口
+    掷一个点子；`plan` / `wake` / `skip` / 空四种结果互斥，`tickProactive` 只负责落盘和叫醒。
+    纯函数，`rand` 从参数进，测试能把随机数钉死。
+  - **跳过权**：`skipChance`（默认 0.3）——宿主掷到就这一趟不叫她，窗口作废、不占额度。
+  - **迟到宽限**（`WAKE_GRACE_MS` = 30 分钟）：宿主被关掉正好压在计划点上，半小时内回来当刚醒；
+    再晚，窗口还开着就重新挑点，窗口关了才认下。「不补发」的原则没变，只是边界从一分钟放宽到半小时。
+  - **计划落盘**：`orb-proactive-state.json` 多一个 `plan: {window, at, skip}`，重启接着等同一趟。
+  - 验证：`proactive` 18 例全过；`tsc`（host）干净；装机后核实 `dist/host` 里有 `wakeTick`、真实
+    profile 的 `orb-proactive.json` 已是时段。
+
 - **自处时间调优 + 网关可观测 + 诊断收尾（2026-12-05，宿主 `0.2.0-dsh.129`）**：
   - **沉默不再预支额度**：`proactive.ts` 的注释一直写着「到点但不想说，不占这个额度」，代码却在**叫醒时**就 `proactiveSpoken += 1`——等于逼她要么说话要么浪费一次机会。现在只在出现非沉默的 assistant 块时置 `proactiveSpoke`，到 `finishTurn()` 才落账。
   - **被冷落降频**：她说了话、他一直没回（`lastSpokenAt` 晚于 `lastUserAt`）→ 窗口收成当天最后一个、额度收到 1 次；他连续 ≥3 天不出声 → 再降到隔天、隔两天（按 `localDayIndex % every`），他一句话回来立刻恢复。降的是**叫醒频率**，不是她的发言权：`mode` 只作为事实写进提示词，说不说仍归她定。

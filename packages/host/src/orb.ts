@@ -16,7 +16,6 @@ import type { ModelCatalog } from './catalog.ts'
 import { appendDiaryEntry, chatModeWorkspace, renderClockLine, renderMemoryBlock, renderStyleBlock, syncMemory, writeShortMemory } from './chat-mode.ts'
 import { findTics, renderTicNudge } from './tics.ts'
 import {
-  dueWindow,
   isSilentReply,
   localDay,
   proactiveCadence,
@@ -24,9 +23,11 @@ import {
   readProactiveSettings,
   readProactiveState,
   renderProactivePrompt,
+  wakeTick,
   writeProactiveState,
   type ProactiveSettings,
   type ProactiveState,
+  type WakePlan,
 } from './proactive.ts'
 import { cancelRuntimeDownload, isRuntimeDownloadCancelled, purgeRuntimeArtifacts, resolveElectronBinary } from './electron-runtime.ts'
 import { helperMain } from './helper-path.ts'
@@ -492,6 +493,8 @@ export class OrbRuntime {
   private proactiveDay = ''
   private proactiveSpoken = 0
   private proactiveFired = new Set<string>()
+  /** 今天排好的那一趟醒来：几点、哪个窗口、这一趟醒不醒。落盘跨重启保留。 */
+  private proactivePlan: WakePlan | undefined
   /** 她上次真的开口、他上次说话。降频只认这两个事实，跟当天的额度一起落盘。 */
   private proactiveLastSpokenAt: string | undefined
   private proactiveLastUserAt: string | undefined
@@ -1779,9 +1782,12 @@ export class OrbRuntime {
     this.proactiveDay = localDay(now)
     // 同一天重启：已经叫过哪个窗口、已经说过几次都还作数。
     // 只放内存的话，每次重建都会把同一个「21:30」重放一遍，而那正好是她说的那句话。
-    this.proactiveSpoken = state.day === this.proactiveDay ? state.spoken : 0
+    const sameDay = state.day === this.proactiveDay
+    this.proactiveSpoken = sameDay ? state.spoken : 0
     this.proactiveFired.clear()
-    if (state.day === this.proactiveDay) for (const at of state.fired) this.proactiveFired.add(at)
+    if (sameDay) for (const at of state.fired) this.proactiveFired.add(at)
+    // 排好的那一趟也接着等：重启不该在同一个窗口里重掷一次，更不该把它提前。
+    this.proactivePlan = sameDay ? state.plan : undefined
     this.proactiveLastSpokenAt = state.lastSpokenAt
     this.proactiveLastUserAt = state.lastUserAt
     this.proactiveTimer = setInterval(() => { this.tickProactive() }, 30_000)
@@ -1792,6 +1798,7 @@ export class OrbRuntime {
     if (this.proactiveTimer !== undefined) clearInterval(this.proactiveTimer)
     this.proactiveTimer = undefined
     this.proactive = undefined
+    this.proactivePlan = undefined
     this.proactiveTurn = false
     this.proactiveSpoke = false
   }
@@ -1802,6 +1809,7 @@ export class OrbRuntime {
       day: this.proactiveDay,
       fired: [...this.proactiveFired],
       spoken: this.proactiveSpoken,
+      ...(this.proactivePlan === undefined ? {} : { plan: this.proactivePlan }),
       ...(this.proactiveLastSpokenAt === undefined ? {} : { lastSpokenAt: this.proactiveLastSpokenAt }),
       ...(this.proactiveLastUserAt === undefined ? {} : { lastUserAt: this.proactiveLastUserAt }),
     }
@@ -1849,31 +1857,59 @@ export class OrbRuntime {
       this.proactiveDay = day
       this.proactiveSpoken = 0
       this.proactiveFired.clear()
+      this.proactivePlan = undefined
       this.saveProactive()
     }
-    // 正在干活就别插话；到点的窗口错过就错过，不补发。
+    // 正在干活就别插话：这一趟错过就等下一个窗口，不补发。
     if (this.turnRunning) return
     const cadence = proactiveCadence(settings, this.proactiveSnapshot(), now)
     if (cadence.skipToday || this.proactiveSpoken >= cadence.maxPerDay) return
-    const window = dueWindow(now, cadence.windows, this.proactiveFired)
-    if (window === undefined) return
-    this.proactiveFired.add(`${day} ${window}`)
-    this.proactiveTurn = true
-    this.proactiveSpoke = false
-    // 醒来**不**预支额度：只有她真开口才算一次。叫醒她就扣一次，等于逼她要么说话要么浪费机会。
-    this.saveProactive()
-    const text = renderProactivePrompt(settings, now, {
-      spokenToday: this.proactiveSpoken,
-      mode: cadence.mode,
-      ...(this.proactiveLastUserAt === undefined ? {} : { lastUserAt: this.proactiveLastUserAt }),
-      ...(this.proactiveLastSpokenAt === undefined ? {} : { lastSpokenAt: this.proactiveLastSpokenAt }),
-      ...this.interestsBriefing(),
+    const tick = wakeTick({
+      now,
+      windows: cadence.windows,
+      fired: this.proactiveFired,
+      skipChance: settings.skipChance,
+      ...(this.proactivePlan === undefined ? {} : { plan: this.proactivePlan }),
     })
-    void this.submitPrompt(text).catch((error: unknown) => {
-      this.proactiveTurn = false
+    // 宿主掷出的「这一趟不醒」：窗口作废，等下一个。不占额度，也不进她的上下文。
+    if (tick.skip !== undefined) {
+      this.proactiveFired.add(`${day} ${tick.skip.window}`)
+      this.proactivePlan = undefined
+      this.saveProactive()
+      return
+    }
+    if (tick.wake !== undefined) {
+      this.proactiveFired.add(`${day} ${tick.wake.window}`)
+      this.proactivePlan = undefined
+      this.proactiveTurn = true
       this.proactiveSpoke = false
-      console.error(`dsh-orb: proactive prompt failed: ${(error as Error).message}`)
-    })
+      // 醒来**不**预支额度：只有她真开口才算一次。叫醒她就扣一次，等于逼她要么说话要么浪费机会。
+      this.saveProactive()
+      const text = renderProactivePrompt(settings, now, {
+        spokenToday: this.proactiveSpoken,
+        mode: cadence.mode,
+        ...(this.proactiveLastUserAt === undefined ? {} : { lastUserAt: this.proactiveLastUserAt }),
+        ...(this.proactiveLastSpokenAt === undefined ? {} : { lastSpokenAt: this.proactiveLastSpokenAt }),
+        ...this.interestsBriefing(),
+      })
+      void this.submitPrompt(text).catch((error: unknown) => {
+        this.proactiveTurn = false
+        this.proactiveSpoke = false
+        console.error(`dsh-orb: proactive prompt failed: ${(error as Error).message}`)
+      })
+      return
+    }
+    if (tick.plan !== undefined) {
+      const moved = this.proactivePlan?.at !== tick.plan.at || this.proactivePlan?.window !== tick.plan.window
+      this.proactivePlan = tick.plan
+      if (moved) this.saveProactive()
+      return
+    }
+    // 今天没有还能用的窗口了：把手上那份计划收掉，别留一份过期的在盘上。
+    if (this.proactivePlan !== undefined) {
+      this.proactivePlan = undefined
+      this.saveProactive()
+    }
   }
 
   /** A fresh phone connection gets whole messages, never a token-by-token reconstruction task. */

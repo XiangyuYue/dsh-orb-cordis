@@ -15,6 +15,17 @@
  * 2. **被冷落就收手**。她说了一句、他一直没回，宿主把窗口收成当天最后一个、额度收到
  *    一次；他一直不出声超过三天，再降到隔天、隔两天叫他一次。降的是**叫醒她的频率**，
  *    不是她说的话——他一句话回来就全体恢复，这是临时收敛，不是惩罚。
+ *
+ * 醒来这件事本身（2026-12-08 改）：
+ *
+ * 以前是三个固定的钟点（09:30 / 15:00 / 21:30），到点就响，像值班表。人不是这样醒的——
+ * 同一个早上，今天九点二十、明天十点十分。所以窗口从「一个时刻」放宽成「一段时间」，
+ * 每天在这一段里挑一个点醒。挑点、跳过、迟到宽限都是宿主的事；**说不说仍然是她的**。
+ *
+ * - **跳过权**：有些窗口宿主干脆不叫（`skipChance`）。没人规定一天必须醒满几趟，
+ *   一整天只在晚上冒一次头，也是过得下去的一天。
+ * - **迟到宽限**：计划的那一分钟正赶上宿主被关掉（他关机、退出 DSH），回来时不该当作
+ *   无事发生——半小时内就当刚醒；再晚，窗口还开着就重新挑个点，窗口关了才认下这一趟。
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -45,28 +56,36 @@ const INTERESTS_INJECT_MAX = 700
 
 export interface ProactiveSettings {
   readonly enabled: boolean
-  /** 每天叫她醒来的时间点，`HH:mm`，本地时间。 */
+  /**
+   * 每天叫她醒来的时段，`HH:mm`（单点）或 `HH:mm-HH:mm`（区间），本地时间。
+   * 区间是 2026-12-08 加的那一层：醒来落在这一段里的某一刻，不是卡在某一分。
+   */
   readonly windows: readonly string[]
   /** 一天最多主动说几次。到点但她不想说也算一次醒来，不占这个额度。 */
   readonly maxPerDay: number
+  /** 每一趟醒来被跳过（她压根没醒）的概率，0–1。没人规定一天要醒满几趟。 */
+  readonly skipChance: number
   readonly silentMarker: string
 }
 
 export const DEFAULT_PROACTIVE: ProactiveSettings = {
   enabled: false,
-  windows: ['09:30', '15:00', '21:30'],
+  windows: ['08:30-11:00', '14:00-16:30', '20:30-23:00'],
   maxPerDay: 2,
+  skipChance: 0.3,
   silentMarker: DEFAULT_SILENT_MARKER,
 }
 
 /** 一天之内攒下来的调度状态，跨天清空；`lastSpokenAt` / `lastUserAt` 跨天保留。 */
 export interface ProactiveState {
-  /** `YYYY-MM-DD`：这份 `fired` / `spoken` 属于哪一天。 */
+  /** `YYYY-MM-DD`：这份 `fired` / `plan` 属于哪一天。 */
   readonly day: string
-  /** 这一天已经叫醒过的时间窗（`YYYY-MM-DD HH:mm`）。重启后不该重放同一个窗口。 */
+  /** 这一天已经用过的窗口（`YYYY-MM-DD 窗口原文`）。重启后不该重放同一个窗口。 */
   readonly fired: readonly string[]
   /** 这一天真正说出口的次数。沉默的醒来不计。 */
   readonly spoken: number
+  /** 今天已经排好、还没兑现的那一趟醒来。要在重启后接着等，所以落盘。 */
+  readonly plan?: WakePlan
   /** 她上一次真正开口找他（ISO）。 */
   readonly lastSpokenAt?: string
   /** 他上一次说话（ISO）。 */
@@ -87,6 +106,27 @@ export interface ProactiveCadence {
 
 const WINDOW_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/
 
+/**
+ * 配置里的一个窗口 → `[开始, 结束]`（当天零点起的分钟数）；不像样的返回 undefined。
+ *
+ * `09:30` 是单点（前后各一分钟宽），`08:30-11:00` 是区间。跨零点（`22:00-01:00`）
+ * 刻意不支持：那一趟到底算今天还是明天，会把按天的 `fired` 和额度全搅乱，
+ * 而现在这几个窗口没有一个跨零点。
+ */
+function clockRange(raw: string): readonly [number, number] | undefined {
+  const parts = raw.split('-')
+  if (parts.length > 2) return undefined
+  const first = WINDOW_PATTERN.exec((parts[0] ?? '').trim())
+  if (first === null) return undefined
+  const start = Number(first[1]) * 60 + Number(first[2])
+  const tail = parts[1]
+  if (tail === undefined) return [start, start]
+  const second = WINDOW_PATTERN.exec(tail.trim())
+  if (second === null) return undefined
+  const end = Number(second[1]) * 60 + Number(second[2])
+  return end < start ? undefined : [start, end]
+}
+
 /** 读配置；文件坏了当关闭，不让它把宿主拖下水。 */
 export function readProactiveSettings(dir: string): ProactiveSettings {
   const file = join(dir, PROACTIVE_FILE)
@@ -103,21 +143,35 @@ export function parseProactive(value: unknown): ProactiveSettings {
   const item = value as Record<string, unknown>
   const windows = Array.isArray(item.windows)
     ? item.windows
-        .filter((entry): entry is string => typeof entry === 'string' && WINDOW_PATTERN.test(entry.trim()))
+        .filter((entry): entry is string => typeof entry === 'string' && clockRange(entry.trim()) !== undefined)
         .map((entry) => entry.trim())
     : []
   const maxPerDay = typeof item.maxPerDay === 'number' && Number.isFinite(item.maxPerDay)
     ? Math.max(0, Math.min(6, Math.floor(item.maxPerDay)))
     : DEFAULT_PROACTIVE.maxPerDay
+  const skipChance = typeof item.skipChance === 'number' && Number.isFinite(item.skipChance)
+    ? Math.max(0, Math.min(1, item.skipChance))
+    : DEFAULT_PROACTIVE.skipChance
   const marker = typeof item.silentMarker === 'string' && item.silentMarker.trim() !== ''
     ? item.silentMarker.trim().slice(0, 20)
     : DEFAULT_PROACTIVE.silentMarker
   return {
     enabled: item.enabled === true,
+    // 排序按字符串就是按钟点：`HH:mm` 零补齐，前缀比大小和时间先后一致。
     windows: windows.length > 0 ? [...new Set(windows)].sort() : DEFAULT_PROACTIVE.windows,
     maxPerDay,
+    skipChance,
     silentMarker: marker,
   }
+}
+
+/** 落盘的计划：形状不对就当没有，宁可今天少醒一趟，也不在半份数据上瞎猜时刻。 */
+function readPlan(value: unknown): WakePlan | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  if (typeof item.window !== 'string' || item.window.trim() === '') return undefined
+  if (typeof item.at !== 'number' || !Number.isFinite(item.at)) return undefined
+  return { window: item.window, at: item.at, skip: item.skip === true }
 }
 
 /** 读降频状态；文件坏了或形状不对就当没有，绝不因为一份缓存把宿主卡住。 */
@@ -129,10 +183,12 @@ export function readProactiveState(dir: string): ProactiveState {
     const fired = Array.isArray(raw.fired)
       ? raw.fired.filter((entry): entry is string => typeof entry === 'string').slice(-32)
       : []
+    const plan = readPlan(raw.plan)
     return {
       day: typeof raw.day === 'string' ? raw.day : '',
       fired,
       spoken: typeof raw.spoken === 'number' && Number.isFinite(raw.spoken) ? Math.max(0, Math.floor(raw.spoken)) : 0,
+      ...(plan === undefined ? {} : { plan }),
       ...(typeof raw.lastSpokenAt === 'string' ? { lastSpokenAt: raw.lastSpokenAt } : {}),
       ...(typeof raw.lastUserAt === 'string' ? { lastUserAt: raw.lastUserAt } : {}),
     }
@@ -221,23 +277,124 @@ export function proactiveCadence(
 }
 
 /**
- * 现在该不该叫她醒来。返回命中的时间窗（`HH:mm`），没有就返回 undefined。
+ * 一次醒来最多算「晚了一会儿」多久。
  *
- * 窗口给一分钟宽：定时器是 30 秒一跳，错过这一分钟就等下一个窗口，不做补发——
- * 补发的「早上好」出现在晚上比不出现更糟。
+ * 宿主被关掉（他关机、退出 DSH）正好压在计划的那一分钟上，回来时补不补这一趟？
+ * 半小时以内算刚醒；再往后，早上八点的醒来挪到下午一点就不叫醒来了，叫故障。
  */
-export function dueWindow(
-  now: Date,
-  windows: readonly string[],
-  fired: ReadonlySet<string>,
-): string | undefined {
-  const clock = localClock(now)
-  for (const window of windows) {
-    if (window !== clock) continue
-    if (fired.has(`${localDay(now)} ${window}`)) continue
-    return window
+export const WAKE_GRACE_MS = 30 * 60_000
+
+/**
+ * 一段窗口至少还剩这么久，才值得在里面排一趟。
+ *
+ * 不然「十点五十才开机、窗口十一点收」会让她在一分钟内必醒——那和到点就响是一回事，
+ * 只是把固定的钟点换成了固定的「机器一开就醒」。宁可这一趟算了，等下一个窗口。
+ */
+const MIN_WAKE_ROOM_MS = 20 * 60_000
+
+/** 一趟醒来：在哪个窗口、计划什么时刻、这一趟她醒不醒。 */
+export interface WakePlan {
+  /** 窗口原文，也是去重键（`${day} ${window}`）。 */
+  readonly window: string
+  /** 计划醒来的时刻，epoch 毫秒。 */
+  readonly at: number
+  /** 这一趟她不醒——宿主掷出来的「翻个身接着睡」，不是她自己沉默。 */
+  readonly skip: boolean
+}
+
+/** 这一跳该干什么；三个字段互斥，全空 = 今天没有还能用的窗口了。 */
+export interface WakeTick {
+  /** 要落盘的计划：新排的，或还在等的那一份。 */
+  readonly plan?: WakePlan
+  /** 现在就醒。 */
+  readonly wake?: WakePlan
+  /** 这一趟接着睡，窗口作废。 */
+  readonly skip?: WakePlan
+}
+
+interface WindowSpan {
+  readonly label: string
+  /** 当天的时间区间，epoch 毫秒。 */
+  readonly start: number
+  readonly end: number
+}
+
+/**
+ * 把配置里的窗口摊成当天的时间区间。
+ *
+ * 单点窗口（`09:30`）落成一分钟宽：不然「现在正好到点」会被当成已经来不及，
+ * 而区间窗口多出来的那一分钟正好是收尾——两者的边界因此一样好懂。
+ */
+function dayWindows(now: Date, windows: readonly string[]): WindowSpan[] {
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime()
+  const out: WindowSpan[] = []
+  for (const raw of windows) {
+    const range = clockRange(raw)
+    if (range === undefined) continue
+    out.push({
+      label: raw,
+      start: midnight + range[0] * 60_000,
+      end: midnight + (range[1] + 1) * 60_000,
+    })
   }
-  return undefined
+  return out.sort((a, b) => a.start - b.start)
+}
+
+/**
+ * 这一跳该不该叫她、叫在哪一刻。
+ *
+ * 纯函数：现在几点、哪些窗口今天已经用过、手上有没有排好的计划、随机数从哪来，
+ * 全从参数进——测试里给一个定死的 `rand`，就能把「随机醒来的那一刻」钉住。
+ *
+ * - `plan`：还没到点，把计划留着（第一次排出来也走这条）；
+ * - `wake`：到点了，叫她；
+ * - `skip`：到点了，但这一趟是她接着睡（宿主掷的），窗口作废、不算额度；
+ * - 空对象：今天没有还能用的窗口了。
+ */
+export function wakeTick(input: {
+  readonly now: Date
+  readonly windows: readonly string[]
+  readonly fired: ReadonlySet<string>
+  readonly plan?: WakePlan
+  readonly skipChance?: number
+  readonly graceMs?: number
+  readonly rand?: () => number
+}): WakeTick {
+  const now = input.now.getTime()
+  const day = localDay(input.now)
+  const rand = input.rand ?? Math.random
+  const grace = input.graceMs ?? WAKE_GRACE_MS
+  const chance = Math.max(0, Math.min(1, input.skipChance ?? DEFAULT_PROACTIVE.skipChance))
+
+  /** 挑一个还能用的窗口，在里面掷一个点子。 */
+  const arrange = (): WakeTick => {
+    const open = dayWindows(input.now, input.windows)
+      .filter((window) => !input.fired.has(`${day} ${window.label}`))
+      .filter((window) => window.end > now)
+      .sort((a, b) => a.end - b.end)
+    for (const window of open) {
+      // 窗口已经开了一半就从现在算起：她刚醒，不该被「赶」回窗口开头那个点。
+      const from = Math.max(now, window.start)
+      const span = window.end - from
+      if (span <= 0) continue
+      // 只剩几分钟尾巴就别硬塞：那等于「机器一开她就醒」，不是随机作息。
+      // 单点窗口本来就窄，不套这条规矩，否则它永远排不上。
+      const wide = window.end - window.start > 2 * 60_000
+      if (wide && span < MIN_WAKE_ROOM_MS) continue
+      const at = from + Math.floor(rand() * span)
+      return { plan: { window: window.label, at, skip: chance > 0 && rand() < chance } }
+    }
+    return {}
+  }
+
+  const waiting = input.plan
+  if (waiting !== undefined && !input.fired.has(`${day} ${waiting.window}`)) {
+    if (now < waiting.at) return { plan: waiting }
+    if (now - waiting.at <= grace) return waiting.skip ? { skip: waiting } : { wake: waiting }
+    // 迟太多：窗口还开着就重新挑个点，关了才认下这一趟。
+    return arrange()
+  }
+  return arrange()
 }
 
 /** 整条回复就是那句沉默标记（允许带标点空白），算「不想说」。 */
@@ -319,6 +476,7 @@ export function renderProactivePrompt(
     since === ''
       ? `现在是 ${clock}。你们今天还没说过话。`
       : `现在是 ${clock}。他上一次说话是${since}。`,
+    '这一趟不是闹钟叫的，也不是到点打卡：想在什么时候说什么，你自己定；不想开口就搁下，那不算白醒。',
     briefing.mode === 'normal'
       ? ''
       : lastSpoken === ''

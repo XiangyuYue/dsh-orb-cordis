@@ -7,7 +7,6 @@ import test from 'node:test'
 import {
   DEFAULT_PROACTIVE,
   EMPTY_PROACTIVE_STATE,
-  dueWindow,
   isSilentReply,
   localDay,
   localDayIndex,
@@ -18,10 +17,11 @@ import {
   readProactiveState,
   renderProactivePrompt,
   unanswered,
+  wakeTick,
   writeProactiveState,
 } from '../src/proactive.ts'
 
-const settings = { enabled: true, windows: ['09:30', '15:00', '21:30'], maxPerDay: 2, silentMarker: '（不说话）' }
+const settings = { enabled: true, windows: ['09:30', '15:00', '21:30'], maxPerDay: 2, skipChance: 0, silentMarker: '（不说话）' }
 
 test('a missing or broken config stays off', () => {
   assert.equal(parseProactive(null).enabled, false)
@@ -30,20 +30,108 @@ test('a missing or broken config stays off', () => {
 })
 
 test('keeps only real clock windows and sorts them', () => {
-  const parsed = parseProactive({ enabled: true, windows: ['21:30', '9:00', '25:00', '15:00'] })
-  assert.deepEqual(parsed.windows, ['15:00', '21:30'])
+  const parsed = parseProactive({
+    enabled: true,
+    windows: ['21:30', '9:00', '25:00', '15:00', '08:30-11:00', '22:00-01:00'],
+  })
+  // 区间照收，跨零点（22:00-01:00）不收：那一趟算今天还是明天说不清。
+  assert.deepEqual(parsed.windows, ['08:30-11:00', '15:00', '21:30'])
   assert.equal(parseProactive({ enabled: true, maxPerDay: 99 }).maxPerDay, 6)
+  assert.equal(parseProactive({ enabled: true }).skipChance, DEFAULT_PROACTIVE.skipChance)
+  assert.equal(parseProactive({ enabled: true, skipChance: 9 }).skipChance, 1)
+  assert.equal(parseProactive({ enabled: true, skipChance: -1 }).skipChance, 0)
 })
 
-test('fires once per window per day and only inside that minute', () => {
-  const at = (hour: number, minute: number): Date => new Date(2026, 11, 1, hour, minute, 5)
+test('单点窗口也给一分钟宽，过了那一分钟就不再醒', () => {
   const fired = new Set<string>()
-  assert.equal(dueWindow(at(9, 30), ['09:30'], fired), '09:30')
-  assert.equal(dueWindow(at(9, 31), ['09:30'], fired), undefined)
+  const early = new Date(2026, 11, 1, 9, 29, 30)
+  const made = wakeTick({ now: early, windows: ['09:30'], fired, skipChance: 0, rand: () => 0.5 })
+  assert.equal(made.wake, undefined)
+  assert.equal(made.plan?.window, '09:30')
+  const at = new Date(made.plan?.at ?? 0)
+  assert.equal(at.getHours(), 9)
+  assert.equal(at.getMinutes(), 30)
+  // 到点了就叫
+  assert.equal(wakeTick({ now: at, windows: ['09:30'], fired, plan: made.plan }).wake?.window, '09:30')
+  // 这一天已经用过：同一个窗口不再排第二趟
   fired.add('2026-12-01 09:30')
-  assert.equal(dueWindow(at(9, 30), ['09:30'], fired), undefined)
-  // 第二天同一个窗口还能再响一次
-  assert.equal(dueWindow(new Date(2026, 11, 2, 9, 30, 0), ['09:30'], fired), '09:30')
+  assert.equal(wakeTick({ now: at, windows: ['09:30'], fired }).plan, undefined)
+  // 第二天同一个窗口还能再醒一次
+  assert.equal(
+    wakeTick({ now: new Date(2026, 11, 2, 9, 29, 0), windows: ['09:30'], fired }).plan?.window,
+    '09:30',
+  )
+})
+
+test('区间窗口：醒来落在那一段里，不是卡在某一分', () => {
+  const fired = new Set<string>()
+  const made = wakeTick({ now: new Date(2026, 11, 8, 7, 0), windows: ['08:30-11:00'], fired, skipChance: 0, rand: () => 0.5 })
+  const at = new Date(made.plan?.at ?? 0)
+  assert.equal(at.getHours(), 9)
+  assert.equal(at.getMinutes(), 45)
+  // 没到点就等着，不动
+  assert.equal(
+    wakeTick({ now: new Date(2026, 11, 8, 9, 44), windows: ['08:30-11:00'], fired, plan: made.plan }).wake,
+    undefined,
+  )
+  assert.equal(
+    wakeTick({ now: at, windows: ['08:30-11:00'], fired, plan: made.plan }).wake?.window,
+    '08:30-11:00',
+  )
+})
+
+test('迟到宽限：半小时内算刚醒，再晚重新挑点，窗口关了才认下这一趟', () => {
+  const windows = ['08:30-11:00', '14:00-16:30']
+  const fired = new Set<string>()
+  const plan = { window: '08:30-11:00', at: new Date(2026, 11, 8, 9, 0).getTime(), skip: false }
+  // 晚了十分钟：还是这一趟，直接醒
+  assert.equal(wakeTick({ now: new Date(2026, 11, 8, 9, 10), windows, fired, plan }).wake?.at, plan.at)
+  // 晚了一个半小时：不在十点半补一句早上好，但这段窗口还开着，余下的时间里重新挑
+  const again = wakeTick({ now: new Date(2026, 11, 8, 10, 30), windows, fired, plan, skipChance: 0, rand: () => 0 })
+  assert.equal(again.wake, undefined)
+  assert.equal(again.plan?.window, '08:30-11:00')
+  assert.ok((again.plan?.at ?? 0) >= new Date(2026, 11, 8, 10, 30).getTime())
+  // 窗口彻底关了：换下一个窗口
+  const later = wakeTick({ now: new Date(2026, 11, 8, 12, 0), windows, fired, plan, skipChance: 0, rand: () => 0.5 })
+  assert.equal(later.plan?.window, '14:00-16:30')
+})
+
+test('跳过权：宿主可以让她这一趟压根不醒，窗口照样作废', () => {
+  const windows = ['08:30-11:00']
+  const fired = new Set<string>()
+  const made = wakeTick({ now: new Date(2026, 11, 8, 7, 0), windows, fired, skipChance: 1, rand: () => 0.5 })
+  assert.equal(made.plan?.skip, true)
+  const due = wakeTick({ now: new Date(made.plan?.at ?? 0), windows, fired, plan: made.plan })
+  assert.equal(due.skip?.window, '08:30-11:00')
+  assert.equal(due.wake, undefined)
+})
+
+test('窗口只剩几分钟尾巴就不硬塞，等下一个窗口', () => {
+  const fired = new Set<string>()
+  // 10:50 才开机：这一段只剩十来分钟，等于「机器一开她就醒」，不是随机作息
+  assert.equal(
+    wakeTick({
+      now: new Date(2026, 11, 8, 10, 50),
+      windows: ['08:30-11:00', '14:00-16:30'],
+      fired,
+      skipChance: 0,
+      rand: () => 0.5,
+    }).plan?.window,
+    '14:00-16:30',
+  )
+  // 单点窗口本来就窄，不套这条规矩
+  assert.equal(
+    wakeTick({ now: new Date(2026, 11, 8, 9, 29), windows: ['09:30'], fired, skipChance: 0 }).plan?.window,
+    '09:30',
+  )
+})
+
+test('窗口都用完了就没有下一趟，不会在半夜补一句早上好', () => {
+  const fired = new Set(['2026-12-08 08:30-11:00', '2026-12-08 14:00-16:30'])
+  const tick = wakeTick({ now: new Date(2026, 11, 8, 17, 0), windows: ['08:30-11:00', '14:00-16:30'], fired })
+  assert.equal(tick.plan, undefined)
+  assert.equal(tick.wake, undefined)
+  assert.equal(tick.skip, undefined)
 })
 
 test('the silent marker is recognised with or without punctuation', () => {
@@ -125,6 +213,8 @@ test('the wake-up prompt carries the clock, the quota and the escape hatch', () 
   assert.match(text, /（不说话）/)
   assert.match(text, /不是他发的/)
   assert.match(text, /2 小时前/)
+  // 醒来不是打卡：这句要让她知道这一趟可以什么都不做。
+  assert.match(text, /不是闹钟叫的/)
   // 收手的时候要带上这句事实，不然「他还没回」是我在心里替她判断的。
   assert.doesNotMatch(text, /他没回过/)
 })
@@ -150,6 +240,7 @@ test('the schedule state survives a restart, and a broken file does not crash it
     day: '2026-12-05',
     fired: ['2026-12-05 21:30'],
     spoken: 1,
+    plan: { window: '20:30-23:00', at: 1764933000000, skip: false },
     lastSpokenAt: '2026-12-05T13:30:00.000Z',
     lastUserAt: '2026-12-04T12:00:00.000Z',
   })
@@ -157,6 +248,8 @@ test('the schedule state survives a restart, and a broken file does not crash it
   assert.equal(back.day, '2026-12-05')
   assert.equal(back.spoken, 1)
   assert.deepEqual(back.fired, ['2026-12-05 21:30'])
+  // 排好的那一趟也要跨重启活着，否则每次重建都在同一个窗口里重掷一次
+  assert.deepEqual(back.plan, { window: '20:30-23:00', at: 1764933000000, skip: false })
   assert.equal(back.lastSpokenAt, '2026-12-05T13:30:00.000Z')
   assert.equal(back.lastUserAt, '2026-12-04T12:00:00.000Z')
   writeFileSync(join(dir, 'orb-proactive-state.json'), '{ not json')
@@ -179,17 +272,20 @@ test('the interest list is cleaned before it goes into the prompt', () => {
   assert.equal(readInterests(join(dir, 'missing')), '')
 })
 
-test('every window still fires on its own minute even when the day is long', () => {
+test('一天三个窗口各排一趟，醒了就轮下一个', () => {
   const fired = new Set<string>()
-  const day = new Date(2026, 11, 5)
-  for (const window of settings.windows) {
-    const [hour, minute] = window.split(':').map(Number)
-    const now = new Date(day)
-    now.setHours(hour ?? 0, minute ?? 0, 0, 0)
-    assert.equal(dueWindow(now, settings.windows, fired), window)
-    fired.add(`${localDay(now)} ${window}`)
-  }
-  assert.equal(fired.size, 3)
+  const windows = DEFAULT_PROACTIVE.windows
+  const midnight = new Date(2026, 11, 8, 0, 30)
+  const first = wakeTick({ now: midnight, windows, fired, skipChance: 0, rand: () => 0.5 })
+  assert.equal(first.plan?.window, '08:30-11:00')
+  fired.add(`${localDay(midnight)} 08:30-11:00`)
+  const second = wakeTick({ now: midnight, windows, fired, skipChance: 0, rand: () => 0.5 })
+  assert.equal(second.plan?.window, '14:00-16:30')
+  fired.add(`${localDay(midnight)} 14:00-16:30`)
+  const third = wakeTick({ now: midnight, windows, fired, skipChance: 0, rand: () => 0.5 })
+  assert.equal(third.plan?.window, '20:30-23:00')
+  fired.add(`${localDay(midnight)} 20:30-23:00`)
+  assert.equal(wakeTick({ now: midnight, windows, fired }).plan, undefined)
 })
 
 test('自处时间给的是读东西的选项，不是打卡要求', () => {
