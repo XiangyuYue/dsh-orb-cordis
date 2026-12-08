@@ -13,7 +13,7 @@ function workspace(files: Record<string, string>): string {
   const memory = join(dir, 'memory')
   mkdirSync(memory, { recursive: true })
   const base: Record<string, string> = {
-    'MEMORY.md': '# 长期记忆\n\n## 关于他\n\n- 2026-11-25 试用期目标责任书。\n',
+    'MEMORY.md': '# 长期记忆\n\n## 关于他\n\n- 2026-11-25 试用期目标责任书 · 来源: 2026-11-25 他说的\n',
     'state.md': '# 此刻的处境\n\n在上班。\n',
     'people.md': '岳翔宇，硬件。\n',
     'short.md': '# 短期记忆\n\n- 等他说。\n',
@@ -140,5 +140,45 @@ test('the rendered report names the file and line', () => {
     assert.match(report, /先修 ERROR/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('最近写的条目要带来源', () => {
+  const dir = workspace({
+    'MEMORY.md': '# 长期记忆\n\n- 2026-11-28 他说那家公司试用期两个月。\n- 2026-11-27 老条目不追。\n',
+  })
+  try {
+    const result = lintMemory(dir, { now: NOW })
+    assert.ok(
+      result.findings.some((item) => item.code === 'source-missing'),
+      '最近三天的新条目没写来源就该点出来',
+    )
+    // 老条目不追：它们的出处早就没法追了，逼着补只会让她现编一个。
+    assert.equal(result.findings.filter((item) => item.code === 'source-missing').length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('来源里的线索要能在流水里找到', () => {
+  const unsure = workspace({
+    'MEMORY.md': '# 长期记忆\n\n- 2026-11-28 他在做 CAN 总线 · 来源: https://example.org/can-notes\n',
+  })
+  const sure = workspace({
+    'MEMORY.md': '# 长期记忆\n\n- 2026-11-28 他在做 CAN 总线 · 来源: https://kottke.org/some-post\n',
+    'reading.md': '# 读书笔记\n\n- 2026-11-28 看到：kottke.org 推了一篇讲 CAN 的\n  我想：他说过同一种毛病。\n',
+  })
+  try {
+    const bad = lintMemory(unsure, { now: NOW })
+    assert.ok(
+      bad.findings.some((item) => item.code === 'source-untraceable'),
+      '来源给了域名但流水里没有，说明这个出处是编的',
+    )
+    const good = lintMemory(sure, { now: NOW })
+    assert.ok(!good.findings.some((item) => item.code === 'source-untraceable'))
+    assert.ok(!good.findings.some((item) => item.code === 'source-missing'))
+  } finally {
+    rmSync(unsure, { recursive: true, force: true })
+    rmSync(sure, { recursive: true, force: true })
   }
 })

@@ -28,6 +28,12 @@
 
 ## 2. 已经落地的
 
+- **记忆带来源（`0.2.0-dsh.135`）**：
+  - 规则：`MEMORY.md` 每条行尾带 `· 来源: 12-07 他说的` / `· 来源: 12-07 读到 kottke.org/xxx` / `· 来源: dsh.134 装机日志`。写不出来源的就别写进去——记忆越像真的越没法核，一条没有出处的「结论」日后分不清是他说的、她读到的、还是她自己编的。
+  - 体检端（`memory-lint.ts`）新增两条判据：`source-missing`（最近三天的新条目没写来源）、`source-untraceable`（来源里给了域名，但那个域名在 `diary.md` / `reading.md` / `archive` 里查不到）。
+  - **只查最近三天**：老条目的出处早追不回来，逼着补只会让她现编一个。这条边界是刻意留的。
+  - 顺手修了一个潜伏 bug：`memory-lint.ts` 的 CLI 守卫用 `startsWith('memory-lint')`，单独跑 `memory-lint.test.ts` 时会被误判成 CLI、先打印用法再 `exit(2)`（跑全量时 argv[1] 是别的文件才没暴露）。改成精确文件名匹配。
+
 - **读外面的东西（`0.2.0-dsh.134`）**：她可以自己读点东西了，但只走两条明确的只读路径。
   - **网页**：官方 `@deepseek-ai/dsh-tool-web` 提供 `web_search` / `web_fetch`，这次挂进
     `preset-computer-use`。以前她要查一句话也得派一个后台 `code_agent`，代价和时间都不对。

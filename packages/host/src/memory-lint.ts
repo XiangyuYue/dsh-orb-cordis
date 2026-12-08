@@ -52,6 +52,23 @@ const STATE = 'state.md'
 const PEOPLE = 'people.md'
 const SHORT = 'short.md'
 const DIARY = 'diary.md'
+const READING = 'reading.md'
+
+/**
+ * 行尾的来源标注，`· 来源: 12-07 读到 kottke.org` / `（来源：他说过）`。
+ *
+ * 为什么要有它：记忆写得越像真的，越没法核。一条不留出处的「结论」，日后既分不清是
+ * 他说的、她读到的，还是她自己编的——而这正好是她最容易滑进去的地方。
+ */
+const SOURCE_MARK = /(?:·|\u00b7|（|\()?\s*来源\s*[:：]\s*(.+?)\s*[）)]?$/
+
+/** 出处里值得去流水里核对的那个词：域名优先，其次引号里的短句。 */
+function sourceClue(trace: string): string {
+  const url = /https?:\/\/([^/\s)]+)/.exec(trace)
+  if (url) return (url[1] ?? '').replace(/^www\./, '')
+  const quoted = /[「『"“]([^」』"”]{2,20})[」』"”]/.exec(trace)
+  return quoted?.[1] ?? ''
+}
 
 /** 我们自己的注入标记混进正文，说明哪一步把提示词当成了记忆写回去。 */
 const INJECTION_MARKS = /dsh-orb-memory:(begin|end)|dsh-orb 记忆快照|插件注入，不是用户刚说的话/
@@ -244,6 +261,31 @@ export function lintMemory(workspace: string, options: LintOptions = {}): LintRe
     add('WARN', 'stale-claim', TOPIC, `${day} 的「未发/已备好」到现在 ${daysBetween(day, now)} 天了，核对一下再留`, line)
   }
 
+  // 8) 来源：最近写进来的条目要能说清「这是哪来的」。
+  //    老条目不动（改了也追不回出处），只要求新写的带一个。
+  const reading = readText(join(memory, READING))
+  const traceable = `${sources}\n${reading}`
+  let unsourced = 0
+  let recent = 0
+  for (const { line, text: row } of entries) {
+    const day = dateOf(row)
+    if (day === '' || daysBetween(day, now) > 3) continue
+    recent += 1
+    const mark = SOURCE_MARK.exec(row)
+    const trace = (mark?.[1] ?? '').trim()
+    if (trace === '') {
+      unsourced += 1
+      continue
+    }
+    const clue = sourceClue(trace)
+    if (clue !== '' && !traceable.includes(clue)) {
+      add('WARN', 'source-untraceable', TOPIC, `来源「${trace.slice(0, 30)}」在日记/读书笔记/归档里找不到对应痕迹`, line)
+    }
+  }
+  if (unsourced > 0) {
+    add('WARN', 'source-missing', TOPIC, `最近 ${recent} 条里有 ${unsourced} 条没写来源（行尾补 \`· 来源: …\`）`)
+  }
+
   const counts = { ERROR: 0, WARN: 0, INFO: 0 }
   for (const item of findings) counts[item.level] += 1
   return { ok: counts.ERROR === 0, workspace, findings, counts }
@@ -279,7 +321,9 @@ export function renderLint(result: LintResult): string {
 // ---- CLI（装好的插件里：node dist/host/memory-lint.js <工作区>）------------------
 
 const entry = process.argv[1] ? basename(process.argv[1]) : ''
-if (entry.startsWith('memory-lint')) {
+// 用精确名单而不是 `startsWith('memory-lint')`：那样单独跑 memory-lint.test.ts 时，
+// argv[1] 也以它开头，CLI 会抢在测试之前执行并 exit(2)——表现成「测试文件一跑就打印用法」。
+if (entry === 'memory-lint.js' || entry === 'memory-lint.mjs' || entry === 'memory-lint.ts') {
   const target = process.argv[2]
   if (target === undefined || target === '') {
     console.error('用法: node memory-lint.js <工作区路径>')
