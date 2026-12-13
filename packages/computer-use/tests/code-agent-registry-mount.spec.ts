@@ -1,8 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
-import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BALL_PRESET, screenOwnerState, setScreenOwner } from '../src/screen-owner.ts'
@@ -38,10 +39,11 @@ function trivial(name: string) {
 async function appContext(): Promise<Context> {
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionDataService)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   return ctx
 }
 
@@ -62,10 +64,11 @@ describe('registry row mounting', () => {
     const ctx = new Context()
     contexts.push(ctx)
     await ctx.plugin(Registry)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     expect(ctx.get(Registry.CODE_AGENT_REGISTRY)).toBe(Registry.sharedCodeAgentRegistry())
   })
 

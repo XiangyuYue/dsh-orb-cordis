@@ -11,6 +11,7 @@ import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk }
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { newTestSession, resumedTestSession } from './fixtures/test-session.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -54,7 +55,7 @@ afterEach(async () => {
 function agent(ctx: Context): Agent {
   const scope = ctx.plugin(() => {})
   const id = SessionId('computer-use-loader-agent')
-  const session = Session.create(id)
+  const session = newTestSession(id)
   const value: Agent = {
     id,
     options: { provider: 'visual', model: 'vision-model' },
@@ -108,7 +109,7 @@ describe('computer-use real Loader composition', () => {
       { provider: 'visual', id: 'vision-model', name: 'Vision', inputModalities: ['text', 'image'] },
     ]))
 
-    expect(ctx.tools.schemas().map(schema => schema.name).sort()).toEqual([
+    expect(ctx.tools.getAll().map(schema => schema.name).sort()).toEqual([
       'click', 'drag', 'hotkey', 'input_text', 'list_apps', 'long_press', 'long_wait',
       'open_app', 'open_in_browser', 'open_in_finder', 'screenshot', 'scroll', 'wait',
     ])

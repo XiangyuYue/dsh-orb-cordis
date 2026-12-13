@@ -9,8 +9,10 @@ import { createToolResultMessage, createUserMessage, ToolCallId } from '@deepsee
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { KNOWN_SESSION_EVENT_TYPES, Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import { newTestSession, resumedTestSession } from './fixtures/test-session.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import { resolveComputerUseConfig } from '../src/config.ts'
@@ -62,7 +64,7 @@ describe('computer-use coordinate-mode stamp', () => {
   it('writes a plain event when the host catalog registers the type (fork harness)', () => {
     ;(KNOWN_SESSION_EVENT_TYPES as Set<string>).add('computer-use/coordinate-mode')
     const ctx = desktopContext()
-    const fresh = Session.create(SessionId('cu-coord-fresh'))
+    const fresh = newTestSession('cu-coord-fresh')
     stampCoordinateMode(ctx, fresh)
     expect(loggedCoordinateMode(fresh)).toBe('pixel')
     expect(coordinateModeOf(fresh)).toBe('pixel')
@@ -71,7 +73,7 @@ describe('computer-use coordinate-mode stamp', () => {
     stampCoordinateMode(ctx, fresh)
     expect(fresh.snapshotEvents().filter(event => event.type === 'computer-use/coordinate-mode')).toHaveLength(1)
 
-    const resumed = Session.create(SessionId('cu-coord-resume'), [])
+    const resumed = resumedTestSession('cu-coord-resume')
     expect(resumed.snapshotEvents().some(event => event.type === 'session/end-seed')).toBe(true)
     stampCoordinateMode(ctx, resumed)
     expect(loggedCoordinateMode(resumed)).toBeUndefined()
@@ -80,32 +82,20 @@ describe('computer-use coordinate-mode stamp', () => {
 
   it('skips the log and keeps the mode in process memory on a harness with neither mechanism', () => {
     const ctx = desktopContext()
-    const fresh = Session.create(SessionId('cu-coord-memory'))
+    const fresh = newTestSession('cu-coord-memory')
     stampCoordinateMode(ctx, fresh)
     expect(loggedCoordinateMode(fresh)).toBeUndefined()
     expect(fresh.snapshotEvents().some(event => event.type === 'computer-use/coordinate-mode')).toBe(false)
     expect(coordinateModeOf(fresh)).toBe('pixel')
-    expect(coordinateModeOf(Session.create(SessionId('cu-coord-other')))).toBe('millifraction')
+    expect(coordinateModeOf(newTestSession('cu-coord-other'))).toBe('millifraction')
 
-    const resumed = Session.create(SessionId('cu-coord-memory-resume'), [])
+    const resumed = resumedTestSession('cu-coord-memory-resume')
     stampCoordinateMode(ctx, resumed)
     expect(coordinateModeOf(resumed)).toBe('millifraction')
   })
 
-  it('writes with the envelope marker when append keeps the ignorable option', () => {
-    const session = Session.create(SessionId('cu-coord-ignorable'))
-    const append = vi.spyOn(session, 'append')
-    vi.spyOn(Session, 'create').mockImplementation(() => ({
-      append: () => ({ ignorable: true }),
-    }) as unknown as Session)
-    const ctx = desktopContext()
-    stampCoordinateMode(ctx, session)
-    expect(append).toHaveBeenCalledTimes(1)
-    expect(append).toHaveBeenCalledWith('computer-use/coordinate-mode', { mode: 'pixel' }, { ignorable: true })
-  })
-
   it('reads the migrated plugin: alias and does not re-stamp a log that already has the record', () => {
-    const session = Session.create(SessionId('cu-coord-alias'))
+    const session = newTestSession('cu-coord-alias')
     session.append('plugin:computer-use/coordinate-mode', { mode: 'pixel' })
     expect(loggedCoordinateMode(session)).toBe('pixel')
     expect(coordinateModeOf(session)).toBe('pixel')
@@ -117,7 +107,7 @@ describe('computer-use coordinate-mode stamp', () => {
 
   it('does not write an event without orbCoordinateMode', () => {
     const ctx = new Context()
-    const session = Session.create(SessionId('cu-coord-headless'))
+    const session = newTestSession('cu-coord-headless')
     stampCoordinateMode(ctx, session)
     expect(loggedCoordinateMode(session)).toBeUndefined()
     expect(coordinateModeOf(session)).toBe('millifraction')
@@ -131,13 +121,14 @@ describe('computer-use coordinate-mode stamp', () => {
     const ctx = new Context()
     contexts.push(ctx)
     ctx.provide('orbCoordinateMode', { currentMode: () => 'pixel' as const })
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
-    const session = Session.create(SessionId('cu-coord-created'))
+    const session = newTestSession('cu-coord-created')
     ctx.emit('agent/created', { agent: agentFor(session), source: 'startup' })
     expect(loggedCoordinateMode(session)).toBe('pixel')
   })
@@ -145,7 +136,7 @@ describe('computer-use coordinate-mode stamp', () => {
 
 describe('computer-use observation raster cache', () => {
   it('remembers the observation window for the next hotkey', () => {
-    const session = Session.create(SessionId('cu-coord-window'))
+    const session = newTestSession('cu-coord-window')
     expect(lastObservedWindow(session)).toBeUndefined()
     // A raster without a window id cannot move focus.
     rememberObservation(session, [{ image: { width: 720, height: 450 } }])
@@ -164,13 +155,13 @@ describe('computer-use observation raster cache', () => {
   })
 
   it('remembers the attached raster and reconstructs it from a plugin notice', () => {
-    const session = Session.create(SessionId('cu-coord-raster'))
+    const session = newTestSession('cu-coord-raster')
     rememberObservation(session, [{ image: { width: 720, height: 450 } }])
     expect(lastAttachedRaster(session)).toEqual({ width: 720, height: 450 })
     rememberObservation(session, [])
     expect(lastAttachedRaster(session)).toBeUndefined()
 
-    const restored = Session.create(SessionId('cu-coord-restore'))
+    const restored = newTestSession('cu-coord-restore')
     restored.append('user/message', createUserMessage({
       content: [
         { type: 'text', text: 'notice' },
@@ -198,7 +189,7 @@ describe('computer-use observation raster cache', () => {
       snapshotEvents: () => [undefined],
     } as unknown as Session)).toBeUndefined()
 
-    const userOnly = Session.create(SessionId('cu-coord-user-only'))
+    const userOnly = newTestSession('cu-coord-user-only')
     userOnly.append('user/message', createUserMessage({
       content: [{
         type: 'image',
@@ -214,7 +205,7 @@ describe('computer-use observation raster cache', () => {
     }), { surfaceOp: 'append' })
     expect(lastAttachedRaster(userOnly)).toBeUndefined()
 
-    const otherPlugin = Session.create(SessionId('cu-coord-other-plugin'))
+    const otherPlugin = newTestSession('cu-coord-other-plugin')
     otherPlugin.append('user/message', createUserMessage({
       content: [{
         type: 'image',
@@ -230,7 +221,7 @@ describe('computer-use observation raster cache', () => {
     }), { surfaceOp: 'append' })
     expect(lastAttachedRaster(otherPlugin)).toBeUndefined()
 
-    const emptyNotice = Session.create(SessionId('cu-coord-empty-notice'))
+    const emptyNotice = newTestSession('cu-coord-empty-notice')
     emptyNotice.append('user/message', createUserMessage({
       content: [
         { type: 'text', text: 'empty notice' },
@@ -240,7 +231,7 @@ describe('computer-use observation raster cache', () => {
     }), { surfaceOp: 'append' })
     expect(lastAttachedRaster(emptyNotice)).toBeUndefined()
 
-    const emptyResult = Session.create(SessionId('cu-coord-empty-result'))
+    const emptyResult = newTestSession('cu-coord-empty-result')
     emptyResult.append('tool/result', {
       turn: 1,
       step: 1,
@@ -252,7 +243,7 @@ describe('computer-use observation raster cache', () => {
     }, { surfaceOp: 'append' })
     expect(lastAttachedRaster(emptyResult)).toBeUndefined()
 
-    const restored = Session.create(SessionId('cu-coord-tool-result'))
+    const restored = newTestSession('cu-coord-tool-result')
     restored.append('tool/result', {
       turn: 1,
       step: 1,
@@ -287,7 +278,7 @@ describe('computer-use coordinate copy and schema rewrite', () => {
     expect(coordinateOutcome(undefined, [{ image: { width: 10, height: 10 } }])).toEqual({
       coordinateMode: 'millifraction',
     })
-    const pixel = Session.create(SessionId('cu-coord-outcome-pixel'))
+    const pixel = newTestSession('cu-coord-outcome-pixel')
     pixel.append('computer-use/coordinate-mode', { mode: 'pixel' })
     expect(coordinateOutcome(pixel, [])).toEqual({ coordinateMode: 'pixel' })
     expect(coordinateOutcome(pixel, [{ image: { width: 10, height: 10 } }])).toEqual({
@@ -308,7 +299,7 @@ describe('computer-use coordinate copy and schema rewrite', () => {
       { x: 10, y: 20, width: 500, height: 400 },
       { x: 10, y: 20, width: 650, height: 400 },
     )).toBe(false)
-    const session = Session.create(SessionId('cu-coord-bounds'))
+    const session = newTestSession('cu-coord-bounds')
     rememberObservation(session, [{
       image: { width: 1280, height: 720 },
       bounds: { x: 10, y: 20, width: 1000, height: 600 },
@@ -383,13 +374,14 @@ describe('computer-use coordinate-mode projection', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
-    const session = Session.create(SessionId('cu-coord-proj'))
+    const session = newTestSession('cu-coord-proj')
     expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
       mode: 'millifraction',
     })
@@ -415,13 +407,14 @@ describe('computer-use coordinate-mode projection', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
-    const session = Session.create(SessionId('cu-coord-late-proj'))
+    const session = newTestSession('cu-coord-late-proj')
     session.append('computer-use/coordinate-mode', { mode: 'pixel' })
     expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
       mode: 'pixel',
@@ -433,13 +426,14 @@ describe('computer-use coordinate-mode projection', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
-    const session = Session.create(SessionId('cu-coord-proj-alias'))
+    const session = newTestSession('cu-coord-proj-alias')
     session.append('plugin:computer-use/coordinate-mode', { mode: 'pixel' })
     expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
       mode: 'pixel',

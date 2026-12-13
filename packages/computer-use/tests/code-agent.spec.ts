@@ -4,9 +4,11 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { newTestSession, resumedTestSession } from './fixtures/test-session.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { apply, BACKGROUND_ROLE, inject, name, queuedTaskText, slugFromTask, STATUS_TOOL_NAME, STOP_TOOL_NAME, TOOL_NAME, uniqueDirectory } from '../src/code-agent.ts'
 import {
@@ -300,10 +302,11 @@ async function setup(options: {
 } = {}) {
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionDataService)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   const created: CreateRequest[] = []
   const prompted: PromptRequest[] = []
   const selected: SelectModelRequest[] = []
@@ -442,12 +445,13 @@ describe('code_agent plugin', () => {
     expect(inject).toEqual(['tools', 'sessionController', 'agentDefaultModel'])
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin({ name, inject, apply })
-    expect(ctx.tools.schemas().map(schema => schema.name)).toEqual([])
+    expect(ctx.tools.getAll().map(schema => schema.name)).toEqual([])
   })
 
   it('creates a standard session without subagent origin and queues the task', async () => {
@@ -590,10 +594,11 @@ describe('code_agent plugin', () => {
   it('queues the same user/message event a sidebar session would receive', async () => {
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     const sessions = new Map<string, Session>()
     let created = 0
     ctx.provide('sessionController', {
@@ -604,7 +609,7 @@ describe('code_agent plugin', () => {
         })
         const id = created === 0 ? STANDARD : STANDARD_B
         created += 1
-        sessions.set(id, Session.create(id))
+        sessions.set(id, newTestSession(id))
         return { sessionId: id, agentPreset: 'standard' }
       },
       async prompt(request: PromptRequest) {
@@ -668,7 +673,7 @@ describe('code_agent plugin', () => {
     expect(POLICY).toContain('one short sentence of normal reply text')
     expect(POLICY).toContain('not reasoning')
     expect(POLICY).toContain('Never start that work with tools alone')
-    const schema = ctx.tools.schemas().find(entry => entry.name === TOOL_NAME)
+    const schema = ctx.tools.getAll().find(entry => entry.name === TOOL_NAME)
     expect(schema?.description).toContain('Omit session_id')
     expect(schema?.description).toContain('Pass session_id')
     expect(schema?.description).toContain('Do not pass a previous id')

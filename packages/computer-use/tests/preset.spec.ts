@@ -9,9 +9,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { resolveComputerUseConfig } from '../src/config.ts'
 import { createFakeDesktopBackend } from '../src/fake.ts'
@@ -55,14 +56,15 @@ describe('computer-use preset-root locator', () => {
     expect(existsSync(PRESET_ROOT)).toBe(true)
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     apply(ctx)
     expect(ctx.get('computerUsePresetRoot')).toBe(PRESET_ROOT)
     expect(ctx.computerUsePresetRoot).toBe(PRESET_ROOT)
-    expect(ctx.tools.schemas().map(schema => schema.name)).toEqual([])
+    expect(ctx.tools.getAll().map(schema => schema.name)).toEqual([])
   })
 })
 
@@ -137,16 +139,17 @@ describe('computer-use scoped registration', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionDataService)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     const { scope, key } = await mintAgentScope(ctx, 'computer-use-scope')
     applyComputerUse(scope.ctx, createFakeDesktopBackend(), resolveComputerUseConfig({
       postActionWaitMs: 0,
     }))
-    expect(ctx.tools.schemas().map(schema => schema.name).some(tool => GUI_TOOLS.includes(tool)))
+    expect(ctx.tools.getAll().map(schema => schema.name).some(tool => GUI_TOOLS.includes(tool)))
       .toBe(false)
     expect(ctx.tools.schemas(key).map(schema => schema.name).sort()).toEqual(GUI_TOOLS)
     expect(ctx.tools.schemas(key).map(schema => schema.name)).not.toContain('code_agent')

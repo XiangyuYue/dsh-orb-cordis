@@ -12,9 +12,11 @@ import {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { newTestSession, resumedTestSession } from './fixtures/test-session.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import { createFakeDesktopBackend } from '../src/fake.ts'
@@ -362,10 +364,11 @@ describe('apply overlay guard wiring', () => {
     contexts.push(host)
     const home = await mkdtemp(join(tmpdir(), 'dsh-cu-unguarded-'))
     homes.push(home)
-    await host.plugin(SessionDataService)
+    await host.plugin(PersistedSessionDataService)
     await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
+    await host.plugin(NativeToolRegistry)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
     await host.plugin(LlmRuntime)
     host.llm.registerAdapter(['visual'], new CatalogAdapter([
@@ -395,10 +398,11 @@ describe('apply overlay guard wiring', () => {
       withCapture: () => Promise.reject(new Error('cloaked-capture')),
       withInput: () => Promise.reject(new Error('cloaked-input')),
     }))
-    await host.plugin(SessionDataService)
+    await host.plugin(PersistedSessionDataService)
     await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
+    await host.plugin(NativeToolRegistry)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
     await host.plugin(LlmRuntime)
     host.llm.registerAdapter(['visual'], new CatalogAdapter([
@@ -424,10 +428,11 @@ describe('apply overlay guard wiring', () => {
     contexts.push(host)
     const home = await mkdtemp(join(tmpdir(), 'dsh-cu-guard-late-'))
     homes.push(home)
-    await host.plugin(SessionDataService)
+    await host.plugin(PersistedSessionDataService)
     await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
+    await host.plugin(NativeToolRegistry)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
     await host.plugin(LlmRuntime)
     host.llm.registerAdapter(['visual'], new CatalogAdapter([
@@ -463,10 +468,11 @@ describe('apply overlay guard wiring', () => {
       withCapture: () => Promise.reject(new Error('cloaked-capture')),
       withInput: () => Promise.reject(new Error('cloaked-input')),
     }))
-    await host.plugin(SessionDataService)
+    await host.plugin(PersistedSessionDataService)
     await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
+    await host.plugin(NativeToolRegistry)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
     await host.plugin(LlmRuntime)
     host.llm.registerAdapter(['visual'], new CatalogAdapter([
@@ -499,17 +505,18 @@ describe('apply overlay guard wiring', () => {
         return Promise.resolve()
       },
     }))
-    await host.plugin(SessionDataService)
+    await host.plugin(PersistedSessionDataService)
     await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
+    await host.plugin(NativeToolRegistry)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
     await host.plugin(LlmRuntime)
     host.llm.registerAdapter(['visual'], new CatalogAdapter([
       { provider: 'visual', id: 'vision-model', name: 'Vision', inputModalities: ['text', 'image'] },
     ]))
     apply(host, { postActionWaitMs: 0 })
-    const session = Session.create(SessionId('computer-use-frame-turn'))
+    const session = newTestSession('computer-use-frame-turn')
     host.emit('session/event', session, {
       type: 'turn/end',
       seq: SessionSeq(1),
@@ -531,17 +538,18 @@ describe('apply overlay guard wiring', () => {
         return Promise.resolve()
       },
     }))
-    await host.plugin(SessionDataService)
+    await host.plugin(PersistedSessionDataService)
     await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
+    await host.plugin(NativeToolRegistry)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
     await host.plugin(LlmRuntime)
     host.llm.registerAdapter(['visual'], new CatalogAdapter([
       { provider: 'visual', id: 'vision-model', name: 'Vision', inputModalities: ['text', 'image'] },
     ]))
     apply(host, { postActionWaitMs: 0 })
-    const session = Session.create(SessionId('computer-use-frame-turn-abort'))
+    const session = newTestSession('computer-use-frame-turn-abort')
     host.emit('session/event', session, {
       type: 'turn/end',
       seq: SessionSeq(1),

@@ -8,9 +8,11 @@ import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { newTestSession, resumedTestSession } from './fixtures/test-session.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import { resolveComputerUseConfig } from '../src/config.ts'
@@ -48,7 +50,7 @@ afterEach(async () => {
 })
 
 function agent(model: string): Agent {
-  const session = Session.create(SessionId(`computer-use-pre-${model}`))
+  const session = newTestSession(`computer-use-pre-${model}`)
   return {
     id: session.id,
     session,
@@ -61,10 +63,11 @@ async function setup(image: boolean, withLlm = true) {
   homes.push(home)
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionDataService)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(LocalAttachmentStore, { dshHome: home })
   if (withLlm) {
     await ctx.plugin(LlmRuntime)
@@ -111,7 +114,7 @@ describe('computer-use first-frame pre-step', () => {
 
   it('names pixel columns on a pixel-mode session', async () => {
     const ctx = await setup(true)
-    const session = Session.create(SessionId('cu-pre-pixel'))
+    const session = newTestSession('cu-pre-pixel')
     session.append('computer-use/coordinate-mode', { mode: 'pixel' })
     const owner = {
       id: session.id,
@@ -176,7 +179,7 @@ describe('computer-use first-frame pre-step', () => {
     expect(skipped).toEqual({ kind: 'enter', messages: [user] })
     const unresolvedAgent = {
       id: SessionId('computer-use-pre-unresolved'),
-      session: Session.create(SessionId('computer-use-pre-unresolved')),
+      session: newTestSession('computer-use-pre-unresolved'),
       options: {},
     } as Agent
     const unresolved = await agentEvents(vision, unresolvedAgent).waterfall(
