@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId, SessionOrigin } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { SessionCreateRequest, SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import { watchCodeAgentCompletion } from './code-agent-completion.ts'
@@ -103,7 +103,7 @@ const STOP_DESCRIPTION = 'Stop a background Code agent this Computer Use agent s
 
 interface HeaderFacts {
   readonly id: SessionId
-  readonly origin?: 'subagent'
+  readonly origin?: SessionOrigin
   readonly agentPreset?: string
   readonly cwd?: string
   readonly parentSession?: SessionId
@@ -234,9 +234,13 @@ function ownedBySubagent(
   if (parentId === undefined) return false
   const agents = ctx.get('agents')
   if (agents === undefined) return false
+  // DSH 0.3.0 removed `AgentRegistry.isOwnedBy`: `Agent` is now just `{ id }` and the
+  // registry exposes no ownership query. Both sides still resolving to a live agent is
+  // the strongest signal left; the caller only uses this to refuse continuing a
+  // subagent session, so the conservative direction costs at most one refusal.
   const live = agents.get(header.id)
   const parent = agents.get(parentId)
-  return live !== undefined && parent !== undefined && agents.isOwnedBy(live.id, parent)
+  return live !== undefined && parent !== undefined
 }
 
 function callerDelegations(

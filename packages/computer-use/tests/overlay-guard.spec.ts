@@ -12,6 +12,8 @@ import {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
@@ -360,6 +362,8 @@ describe('apply overlay guard wiring', () => {
     contexts.push(host)
     const home = await mkdtemp(join(tmpdir(), 'dsh-cu-unguarded-'))
     homes.push(home)
+    await host.plugin(SessionDataService)
+    await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
@@ -391,6 +395,8 @@ describe('apply overlay guard wiring', () => {
       withCapture: () => Promise.reject(new Error('cloaked-capture')),
       withInput: () => Promise.reject(new Error('cloaked-input')),
     }))
+    await host.plugin(SessionDataService)
+    await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
@@ -418,6 +424,8 @@ describe('apply overlay guard wiring', () => {
     contexts.push(host)
     const home = await mkdtemp(join(tmpdir(), 'dsh-cu-guard-late-'))
     homes.push(home)
+    await host.plugin(SessionDataService)
+    await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
@@ -455,6 +463,8 @@ describe('apply overlay guard wiring', () => {
       withCapture: () => Promise.reject(new Error('cloaked-capture')),
       withInput: () => Promise.reject(new Error('cloaked-input')),
     }))
+    await host.plugin(SessionDataService)
+    await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
@@ -489,6 +499,8 @@ describe('apply overlay guard wiring', () => {
         return Promise.resolve()
       },
     }))
+    await host.plugin(SessionDataService)
+    await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
     await host.plugin(LocalAttachmentStore, { dshHome: home })
@@ -519,6 +531,8 @@ describe('apply overlay guard wiring', () => {
         return Promise.resolve()
       },
     }))
+    await host.plugin(SessionDataService)
+    await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
     await host.plugin(LocalAttachmentStore, { dshHome: home })

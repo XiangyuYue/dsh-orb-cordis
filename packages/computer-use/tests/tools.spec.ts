@@ -7,6 +7,8 @@ import { ToolCallId, LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent'
+import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
@@ -110,6 +112,8 @@ async function setup(options: {
   homes.push(home)
   const ctx = new Context()
   contexts.push(ctx)
+  await ctx.plugin(SessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   if (options.attachments !== false) {
@@ -481,6 +485,8 @@ describe('computer-use tools', () => {
     homes.push(failingHome)
     const failingCtx = new Context()
     contexts.push(failingCtx)
+    await failingCtx.plugin(SessionDataService)
+    await failingCtx.plugin(SessionProjectionRegistry)
     await failingCtx.plugin(SystemPrompt)
     await failingCtx.plugin(ToolRuntime)
     await failingCtx.plugin(LocalAttachmentStore, { dshHome: failingHome })
@@ -530,6 +536,8 @@ describe('computer-use tools', () => {
     homes.push(abortHome)
     const abortCtx = new Context()
     contexts.push(abortCtx)
+    await abortCtx.plugin(SessionDataService)
+    await abortCtx.plugin(SessionProjectionRegistry)
     await abortCtx.plugin(SystemPrompt)
     await abortCtx.plugin(ToolRuntime)
     await abortCtx.plugin(LocalAttachmentStore, { dshHome: abortHome })
@@ -549,6 +557,8 @@ describe('computer-use tools', () => {
     homes.push(stringHome)
     const stringCtx = new Context()
     contexts.push(stringCtx)
+    await stringCtx.plugin(SessionDataService)
+    await stringCtx.plugin(SessionProjectionRegistry)
     await stringCtx.plugin(SystemPrompt)
     await stringCtx.plugin(ToolRuntime)
     await stringCtx.plugin(LocalAttachmentStore, { dshHome: stringHome })
@@ -814,6 +824,8 @@ describe('computer-use tools', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(SessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
@@ -836,6 +848,8 @@ describe('computer-use tools', () => {
   it('stays pending until attachments exist', async () => {
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(SessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(ComputerUse)
@@ -847,6 +861,8 @@ describe('computer-use tools', () => {
     contexts.push(host)
     const home = await mkdtemp(join(tmpdir(), 'dsh-cu-host-'))
     homes.push(home)
+    await host.plugin(SessionDataService)
+    await host.plugin(SessionProjectionRegistry)
     await host.plugin(SystemPrompt)
     await host.plugin(ToolRuntime)
     await host.plugin(LocalAttachmentStore, { dshHome: home })

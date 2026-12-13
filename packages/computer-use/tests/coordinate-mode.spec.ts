@@ -9,6 +9,7 @@ import { createToolResultMessage, createUserMessage, ToolCallId } from '@deepsee
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { KNOWN_SESSION_EVENT_TYPES, Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
@@ -130,6 +131,8 @@ describe('computer-use coordinate-mode stamp', () => {
     const ctx = new Context()
     contexts.push(ctx)
     ctx.provide('orbCoordinateMode', { currentMode: () => 'pixel' as const })
+    await ctx.plugin(SessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
@@ -380,6 +383,7 @@ describe('computer-use coordinate-mode projection', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(SessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -411,11 +415,12 @@ describe('computer-use coordinate-mode projection', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(SessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
-    await ctx.plugin(SessionProjectionRegistry)
     const session = Session.create(SessionId('cu-coord-late-proj'))
     session.append('computer-use/coordinate-mode', { mode: 'pixel' })
     expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
@@ -428,6 +433,7 @@ describe('computer-use coordinate-mode projection', () => {
     homes.push(home)
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(SessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)

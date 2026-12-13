@@ -32,7 +32,6 @@ import {
   lastObservedWindow,
   registerModeTool,
   rememberObservation,
-  toolsForCoordinateMode,
   type CoordinateOutcome,
 } from './coordinate-mode.ts'
 import {
@@ -311,15 +310,10 @@ export function applyComputerUse(
       }
     },
   })
-  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-    const nextAssembly = await next()
-    // DSH 0.2.x removed `tools` from `PromptPresentation`; guard so pixel mode never
-    // calls `.map` on `undefined` when running on 0.2.x hosts.
-    if (!Array.isArray(nextAssembly.tools)) return nextAssembly
-    const mode = coordinateModeOf(context.agent?.session)
-    if (mode === 'millifraction') return nextAssembly
-    return { ...nextAssembly, tools: toolsForCoordinateMode(nextAssembly.tools, mode) }
-  })
+  // DSH 0.3.0 declares `PromptPresentation` without `tools` — tool declarations are
+  // owned by their providers and reach the model through `PromptAssembly` — so the
+  // old `system-prompt/assemble` rewrite could never fire. Pixel copy is applied on
+  // the five position-bearing tools at registration time by `registerModeTool`.
   ctx.on('session/event', (_session, event) => {
     if (event.type !== 'turn/end') return
     const guard = ctx.get('computerUseOverlayGuard')

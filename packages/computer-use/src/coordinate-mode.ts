@@ -5,7 +5,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { KNOWN_SESSION_EVENT_TYPES, Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { KNOWN_SESSION_EVENT_TYPES, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { z as zod } from 'zod'
 import type { ZodType } from 'zod'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
@@ -470,17 +470,19 @@ function appendCoordinateMode(
  * `ignorable` — `append` accepts the envelope marker, so official readers skip
  * the record instead of refusing the log; `none` — neither, so writing the
  * event would make the log unreadable and the mode stays in process memory.
- * Probes with a throwaway in-memory session, whose append reports the marker.
+ *
+ * DSH 0.3.0 removed `Session.create`: a Session is now built with
+ * `Session.fromData` over a `SessionData` bound to the `sessionData` service, so
+ * the old throwaway-session probe has no detached equivalent. A host whose
+ * catalog lacks the type therefore resolves to `none` and keeps the mode in
+ * process memory only. On Windows the standing default is `millifraction`
+ * either way, so nothing visible depends on that record; rebuilding the probe on
+ * the 0.3.0 construction path stays on the 0.3 migration list.
  * @returns the resolved capability.
  */
 function resolveStampCapability(): StampCapability {
   if (KNOWN_SESSION_EVENT_TYPES.has('computer-use/coordinate-mode')) return 'catalog'
-  try {
-    const probe = Session.create(SessionId('dsh-orb-coordinate-mode-probe'))
-    return appendCoordinateMode(probe, 'millifraction', true).ignorable === true ? 'ignorable' : 'none'
-  } catch {
-    return 'none'
-  }
+  return 'none'
 }
 
 /**

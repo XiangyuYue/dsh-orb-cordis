@@ -4,6 +4,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { apply, BACKGROUND_ROLE, inject, name, queuedTaskText, slugFromTask, STATUS_TOOL_NAME, STOP_TOOL_NAME, TOOL_NAME, uniqueDirectory } from '../src/code-agent.ts'
@@ -298,6 +300,8 @@ async function setup(options: {
 } = {}) {
   const ctx = new Context()
   contexts.push(ctx)
+  await ctx.plugin(SessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   const created: CreateRequest[] = []
@@ -438,6 +442,8 @@ describe('code_agent plugin', () => {
     expect(inject).toEqual(['tools', 'sessionController', 'agentDefaultModel'])
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(SessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin({ name, inject, apply })
@@ -584,6 +590,8 @@ describe('code_agent plugin', () => {
   it('queues the same user/message event a sidebar session would receive', async () => {
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(SessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     const sessions = new Map<string, Session>()
