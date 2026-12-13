@@ -8,7 +8,7 @@ import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { AVATAR_PRESETS, avatarPresetPath, isAvatarPresetId } from './avatar-presets.ts'
-import { normalizeCatalog, type ModelCatalog } from './catalog.ts'
+import { normalizeCatalog, readModelCatalog, type ModelCatalog } from './catalog.ts'
 import { EMPTY_HISTORY_STATE, type HistoryPreview, type HistoryState } from './history.ts'
 import { type ChatStyle } from './chat-style.ts'
 import { parseChatMode, syncChatMode, type ChatMode } from './chat-mode.ts'
@@ -44,9 +44,6 @@ interface RouteContext {
   readonly connection: {
     admit?(request: IncomingMessage): { rejection?: number } | { peer?: unknown }
     isAuthenticated?(request: IncomingMessage): boolean
-  }
-  readonly sessionController: {
-    modelCatalog(): unknown
   }
 }
 
@@ -127,7 +124,7 @@ export function registerOrbRoutes(deps: RouteDeps): () => void {
       }
       const status = errorStatus(error) ?? 500
       if (status === 500) {
-        console.error(`dsh-orb: route failed: ${error instanceof Error ? error.message : String(error)}`)
+        console.error(`dsh-orb: route failed ${req.method ?? 'GET'} ${req.url ?? '?'}: ${error instanceof Error ? error.message : String(error)}`)
       }
       sendJson(res, status, { error: status === 500 ? 'internal-error' : errorMessage(error) })
     }),
@@ -591,7 +588,7 @@ async function snapshot(deps: RouteDeps, voice: VoiceSettings = deps.store.voice
 
 async function catalog(deps: RouteDeps): Promise<ModelCatalog> {
   try {
-    return normalizeCatalog(await deps.ctx.sessionController.modelCatalog())
+    return await readModelCatalog(deps.ctx)
   } catch (error) {
     console.error(`dsh-orb: model catalog failed: ${error instanceof Error ? error.message : String(error)}`)
     return { groups: [] }

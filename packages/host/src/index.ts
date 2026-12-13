@@ -22,6 +22,11 @@ export const name = 'orb-host'
 export const inject = [
   'webServer',
   'connection',
+  // DSH 0.3.0 split credential verification into a service named by its dotted
+  // path. `connection.admit()` runs in this plugin's fiber and reaches it, so the
+  // scope has to inject it: without this every orb route answered 500 with
+  // `cannot get property "connection.authentication" without inject`.
+  'connection.authentication',
   'sessionController',
   'workspaceController',
   'sessions',
@@ -195,17 +200,13 @@ function stageNativeImages(): void {
   removeStaleStages(root)
 }
 
-/** Print the loopback port. The authenticated URL contains credentials, so it is never logged. */
+/**
+ * Print the loopback port the host serves on.
+ *
+ * DSH 0.3.0 removed `connection.authenticatedUrl`, so the old "is the credentialed
+ * URL still loopback" self-check has nothing left to inspect; the port alone is
+ * what the helper and the web page need from this line.
+ */
 function logWebPort(ctx: OrbContext): void {
-  const port = ctx.webServer.port
-  try {
-    const authed = ctx.connection.authenticatedUrl(`http://127.0.0.1:${port}`)
-    const hostname = new URL(authed).hostname
-    if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '[::1]') {
-      console.error('dsh-orb: authenticated URL is not loopback')
-    }
-  } catch {
-    console.error('dsh-orb: authenticated URL is unavailable')
-  }
-  console.error(`dsh-orb: host web port ${port}`)
+  console.error(`dsh-orb: host web port ${ctx.webServer.port}`)
 }

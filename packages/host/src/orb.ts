@@ -103,7 +103,6 @@ export interface OrbContext {
     }): () => void
   }
   readonly connection: {
-    authenticatedUrl(baseUrl: string): string
     admit?(request: import('node:http').IncomingMessage): { rejection?: number } | { peer?: unknown }
     isAuthenticated?(request: import('node:http').IncomingMessage): boolean
   }
@@ -155,7 +154,6 @@ export interface OrbContext {
       readonly reasoningEffort?: string
     }): Promise<unknown>
     cancel(request: { readonly sessionId: string }): Promise<unknown>
-    modelCatalog(): unknown
   }
   readonly sessions: {
     get(id: string): {

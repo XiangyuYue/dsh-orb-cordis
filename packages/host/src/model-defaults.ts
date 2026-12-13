@@ -12,12 +12,11 @@
  * `publishChrome` refreshes it for the ball menu and re-selects a live session when it moved.
  */
 
-import { normalizeCatalog, type CatalogGroup, type ModelCatalog } from './catalog.ts'
+import { normalizeCatalog, readModelCatalog, type CatalogGroup, type ModelCatalog } from './catalog.ts'
 import { DEFAULT_MODEL, sameSelection, type AgentModelSelection } from './preferences.ts'
 
 /** Host services the fallback is read from. */
 export interface ModelDefaultSource {
-  readonly sessionController: { modelCatalog(): unknown }
   readonly agentDefaultModel?: { currentSelection(): AgentModelSelection } | undefined
 }
 
@@ -85,7 +84,7 @@ export async function refreshModelFallback(
   source: ModelDefaultSource,
   store: ModelFallbackStore,
 ): Promise<ModelFallbackResult> {
-  const catalog = normalizeCatalog(await source.sessionController.modelCatalog())
+  const catalog = await readModelCatalog(source)
   const changed = store.applyModelFallback(fallbackSelection(catalog.groups, readProductDefault(source)))
   return { catalog, changed }
 }
