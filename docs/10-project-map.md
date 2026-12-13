@@ -87,6 +87,17 @@
   - **手机端**：`Index.ets` 的 assistant 分支补上和 user 分支一样的 `ForEach(item.attachments, …)` → `PhotoCard`/`FileCard`，排在文字上方、不套气泡不右对齐。目录里只有 `Index.ets`（没有同名 `.ts` 副本，只有 `entry/build/` 缓存），所以只改了一份。
   - 验证：`tsc -p packages/host` 干净；新增 `send-to-phone` 5 例全过（不存在/目录、超限、真网关 live 帧 + `GET /attachment/<id>` 字节逐字节相同、手机没连时从 `hello` 快照补看、相对工作区路径的文件卡）；`chat-mode` 10、`proactive` 13、`mobile` 6 仍全过（`--test-isolation=none`）。**没有构建/打包/装机**：手机端要用户自己重编 HAP，宿主侧 `0.2.0-dsh.130` 等下次出包。
 
+- **分享欲阈值校准 + 自处时间不再进日记（2026-12-13，宿主 `0.2.0-dsh.138`）**：
+  - `share.ts`：读书笔记窗口 24 小时 → 3 天（0.35 → 0.3）；`interests.md` 去掉 mtime 判据，
+    有真条目就算（0.2 → 0.35）；一天没说话仍是 0.2。理由：原口径算的是「新鲜度」，
+    她 12-12 重写清单反而把燃料刷没了。
+  - `orb.ts::submitPrompt`：`diaryPending` 只在非自处回合赋值。之前把注入的自处提示词
+    记成「他：…」，12-02～12-13 共 18 行（`MEMORY.md` 里 0 条，被 04:19 的整理筛掉了）。
+  - `orb.ts::tickProactive` 补两行日志：`dsh-orb: proactive plan window=… at=…`、
+    `dsh-orb: proactive skip window=…`。
+  - 验证：`tsc`(host)=0；`share` 12 例、`proactive` 20 例、`diary-append` 7 例全过；
+    真机推演 12-13 14:04 那一趟 0.55/0.5 → 邀请。
+
 - **分享欲阈值（2026-12-08，宿主 `0.2.0-dsh.137`）**：
   - 新文件 `packages/host/src/share.ts`：`collectFacts()` 读 `memory/reading.md` 与
     `memory/interests.md`（正文 + mtime），`shareUrge()` 是纯函数，吐 `{urge, bar, invite, fuel}`——

@@ -15,8 +15,11 @@
  * 2. **燃料只能从有来源的东西里数**（`reading.md` / `interests.md` / 她上次开口的时间），
  *    所以这套东西接得上 dsh.135 的「记忆带来源」：想攒燃料就得真去读、真去想。
  *
- * 系数是拍的，不是推出来的。第一版全部固定在这里，靠 `dsh-orb: proactive urge=… bar=…`
- * 那行日志观察几天再调。
+ * 系数是拍的，不是推出来的。2026-12-13 按真实数据调过一轮：头五天六趟醒来全是 quiet，
+ * `urge` 一次也没超过 0.2——不是她没东西说（清单里明明躺着两条「想试一次」），
+ * 是计分器只认「新鲜度」：笔记要二十四小时内、清单要三天没动过。结果是**她越主动记，
+ * 燃料越容易被自己刷掉**。现在改成认「还剩多少没说」：笔记三天内都算，清单有内容就算，
+ * 「说完了」由她删掉那条来表示。
  */
 
 import { readFileSync, statSync } from 'node:fs'
@@ -133,21 +136,20 @@ export function shareUrge(
   const at = now.getTime()
   const fuel: ShareFuel[] = []
 
-  // 1. 今天读过、真动过心，写下了一条带「我想」的笔记。
+  // 1. 最近三天读过、真动过心，写下了一条带「我想」的笔记。
+  //    三天而不是二十四小时：2026-12-13 实测，她 12-09 记的那条到 13 号早上就刚好过期，
+  //    可那条笔记里写着「哪天他说自己出不了像样的图，我可以跟他讲…」——本来就是留着等时机的。
   const reading = facts.reading
-  if (reading !== undefined && at - reading.touchedAt <= DAY && lastReadingCounts(reading.text)) {
-    fuel.push({ label: '你刚记下的一条读书笔记，还没跟他说过', weight: 0.35 })
+  if (reading !== undefined && at - reading.touchedAt <= 3 * DAY && lastReadingCounts(reading.text)) {
+    fuel.push({ label: '你最近记下的一条读书笔记，还没跟他说过', weight: 0.3 })
   }
 
-  // 2. 清单上有挂了三天还没问出口的事——文件三天没动过、但里面有真条目。
-  //    用「文件多久没动」当代理：她追问、想明白了就会删掉那条，一删 mtime 就变新。
+  // 2. 清单上还挂着没说出口的事。**不再看文件多久没动过**：
+  //    她 12-12 重写了一遍清单，mtime 一刷新燃料就自己灭了——越是主动记越是不算数，这条是反的。
+  //    「说完了」由她删条目来表示，不由文件的修改时间来判。
   const interests = facts.interests
-  if (
-    interests !== undefined
-    && at - interests.touchedAt >= 3 * DAY
-    && hasInterests(interests.text)
-  ) {
-    fuel.push({ label: '你清单上有件挂了几天、一直没问出口的事', weight: 0.2 })
+  if (interests !== undefined && hasInterests(interests.text)) {
+    fuel.push({ label: '你清单上还挂着没说出口的事', weight: 0.35 })
   }
 
   // 3. 一天没说过话。攒的不只是内容，还有「想看看他在干嘛」。

@@ -17,6 +17,7 @@ import { appendDiaryEntry, chatModeWorkspace, renderClockLine, renderMemoryBlock
 import { findTics, renderTicNudge } from './tics.ts'
 import {
   isSilentReply,
+  localClock,
   localDay,
   proactiveCadence,
   readInterests,
@@ -1225,7 +1226,9 @@ export class OrbRuntime {
       this.spinBasePrompt = trimmed
       this.spinNudges = 0
       // 记下这一轮他说的原话，回合结束时补一行日记（见 flushDiary）。
-      this.diaryPending = trimmed
+      // 自己醒的那一轮不算：那段提示词是我们注入的，开头自己就写着「不是他发的」，
+      // 记成「他：…」等于往夜间整理的原料里掺假话（12-02 起漏了 18 行，2026-12-13 修）。
+      if (!this.proactiveTurn) this.diaryPending = trimmed
       // 他开口了，被冷落降频立刻恢复（自己醒的那一轮不算）。
       if (!this.proactiveTurn) this.noteUserSpoke()
     }
@@ -1903,6 +1906,8 @@ export class OrbRuntime {
       this.proactiveFired.add(`${day} ${tick.skip.window}`)
       this.proactivePlan = undefined
       this.saveProactive()
+      // 「骰子跳过了」和「机器没开」在日志里本来长得一样，分不出来（2026-12-13 补）。
+      console.error(`dsh-orb: proactive skip window=${tick.skip.window}`)
       return
     }
     if (tick.wake !== undefined) {
@@ -1934,7 +1939,11 @@ export class OrbRuntime {
     if (tick.plan !== undefined) {
       const moved = this.proactivePlan?.at !== tick.plan.at || this.proactivePlan?.window !== tick.plan.window
       this.proactivePlan = tick.plan
-      if (moved) this.saveProactive()
+      if (moved) {
+        this.saveProactive()
+        // 排好了哪一趟也留一行：没有它，就只能从「为什么没醒」倒推。
+        console.error(`dsh-orb: proactive plan window=${tick.plan.window} at=${localClock(new Date(tick.plan.at))}`)
+      }
       return
     }
     // 今天没有还能用的窗口了：把手上那份计划收掉，别留一份过期的在盘上。
