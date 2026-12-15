@@ -71,11 +71,15 @@ export class TccMonitor {
   }
 }
 
-export function isDesktopHost(): boolean {
+export function isDesktopHost(execPath: string = process.execPath): boolean {
   if (typeof process.env.DSH_DESKTOP_NODE_EXECUTABLE === 'string' && process.env.DSH_DESKTOP_NODE_EXECUTABLE !== '') {
     return true
   }
-  return process.execPath.includes('DeepSeek Harness')
+  // DSH NEXT on Windows ships as `DSH NEXT.exe`; the env marker above is only given to
+  // terminal node processes (the Host spawn calls desktopNodeEnvironment without a bin),
+  // so the old `DeepSeek Harness` name check leaves isDesktopHost() false there — the
+  // ball menu's "打开主窗口" / "打开悬浮球设置" rows then stay disabled.
+  return execPath.includes('DeepSeek Harness') || execPath.includes('DSH NEXT')
 }
 
 export function tccAppName(): string {

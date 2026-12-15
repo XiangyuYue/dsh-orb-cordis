@@ -72,4 +72,10 @@ describe('open main window', () => {
     assert.equal(isTccRight('accessibility'), true)
     assert.equal(isTccRight('camera'), false)
   })
+
+  it('recognizes DSH NEXT on Windows as the desktop host', () => {
+    assert.equal(isDesktopHost('D:\\apps\\DSH NEXT\\DSH NEXT.exe'), true)
+    assert.equal(isDesktopHost('/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness'), true)
+    assert.equal(isDesktopHost('/usr/bin/node'), false)
+  })
 })
