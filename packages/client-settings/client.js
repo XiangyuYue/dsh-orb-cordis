@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       nav: '悬浮球',
+      loading: '正在加载悬浮球设置…',
       intro: '更改写入当前配置。',
       linux: '悬浮球在 Linux 上不可用。',
       error: '无法加载悬浮球设置。',
@@ -262,6 +263,7 @@ window.__ModuleLoader__.load({
     }
     const en = {
       nav: 'Floating ball',
+      loading: 'Loading floating ball settings…',
       intro: 'Changes are saved in the current profile.',
       linux: 'The floating ball is not available on Linux.',
       error: 'Could not load floating-ball settings.',
@@ -844,7 +846,7 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dsh-orb-set-error', role: 'alert' }, `${text.error} ${state.error}`),
           h('button', { type: 'button', className: 'dsh-orb-set-button', onClick: () => { void load() } }, text.retry))
       }
-      if (!state.snapshot) return h('div', { className: 'dsh-orb-set' }, h('p', null, text.nav))
+      if (!state.snapshot) return h('div', { className: 'dsh-orb-set' }, h('p', { role: 'status' }, text.loading))
 
       const snap = state.snapshot
       const disabled = !snap.supported || state.busy
