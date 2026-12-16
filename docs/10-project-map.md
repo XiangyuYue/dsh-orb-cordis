@@ -41,6 +41,14 @@
 
 ### 已完成
 
+- **球改用 UIA 无障碍树操作（2026-12-16，宿主 `0.2.0-dsh.143`）**：
+  - 起因：用户指出球靠「全屏截图 + 比例坐标」猜着点，DeepSeek 视觉弱，又慢又容易点不中；要求借鉴官方 CUA 的 UIA 树思路，且球用免应用许可。官方 `dsh-cua-windows.exe` / `@trycua` 原生模块不可复用（宿主堆崩溃教训），所以自建。
+  - 新增 `packages/computer-use/src/uia-script.ts`：PowerShell 5.1 子进程里内存编译 C#（UIAutomationClient）的 UIA 助手；`uia.ts` 懒启动 + 串行请求 + 超时杀进程；`uia-tools.ts` 注册两个工具，由 `plugin.ts::applyComputerUse` 末尾 `registerUiaTools(ctx)` 挂进 computer-use preset。零新依赖、不向宿主加载原生模块、无需任何授权弹窗。
+  - `ui_tree`：不带 window 列可见顶层窗口（hwnd/标题/进程/尺寸/★前台）；带 window（标题片段或 hwnd）返回语义控件树（`e12 Button "保存" [invoke]`、`Edit value="…"`、`toggle:on`、`expand:collapsed`…）。同类兄弟连（数字归一）超 6 个自动折叠并注明可用 filter 查找；深度 18 / 220 行 / 12000 字截断。
+  - `ui_act`：`click / invoke / set_value / focus / select / toggle / expand / collapse / scroll_into_view / range`；`refresh` 默认 true，动作后等 settle 再返回最新树，出现新顶层窗口就切到新窗口的树；`stale_ref` / `no_pattern` 明确报错。
+  - 人设（`packages/bundle/cordis.patch.yml`）改为「先读文字不靠看图」：优先 ui_tree + ui_act；只有画布/游戏/视频/远程桌面/图片按钮或拖拽、组合键才退回截图坐标工具。
+  - 验证：`tests/uia.spec.ts` 12 例全过；`tsc -p packages/computer-use` 干净；真机（临时起 Notepad 新开测试文件）：列窗口、读树（48 控件 / 约 0.3 s）、`set_value` 写入中文并刷新读回、`click` 打开「文件」菜单并返回含菜单项的树均通过；清掉了测试记事本与临时文件。已装进 profile 为 `dsh-orb 0.2.0-dsh.143`；用户说自己稍后重启，待重启后由球会话端到端验证。
+
 - **她能自己读外面的东西了：官方 web 工具 + RSS 摘要（2026-12-06，宿主 `0.2.0-dsh.134`）**：
   - 病根：她只有 `code_agent`，想查一句话也得派一个后台会话；`tavily-search.ts` 在仓库里但没挂进预设，而且要 API key。
   - 联网：`packages/bundle/cordis.patch.yml` 的 `preset-computer-use` 挂上官方 `@deepseek-ai/dsh-tool-web`（`web_search` / `web_fetch`）。persona 里那句「没有命令行，也没有联网搜索，要查东西都走 code_agent」会让她自我否定，改成「没有命令行；查资料用 web_search / web_fetch，要跑命令、装东西、抓很多页才走 code_agent」。

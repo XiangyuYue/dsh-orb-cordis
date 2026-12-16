@@ -63,6 +63,7 @@ import { isDesktopSelectionTurn } from './selection-turn.ts'
 import { pairScreenshotFiles, writeDesktopScreenshots } from './screenshot.ts'
 import { delay } from './wait.ts'
 import { LONG_WAIT_SECONDS, WAIT_SECONDS, requireLongWaitSeconds } from './wait-args.ts'
+import { registerUiaTools } from './uia-tools.ts'
 
 import type {} from './overlay-guard.ts'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -1240,4 +1241,9 @@ export function applyComputerUse(
     })
     return { ...decision, messages: [...decision.messages, notice] }
   })
+
+  // Text-first GUI: ui_tree / ui_act read the Windows accessibility tree and act on semantic
+  // controls, so the ball does not need screenshots or coordinates for ordinary windows. No app
+  // authorization prompt is involved — the ball is the user's own agent on this desktop.
+  registerUiaTools(ctx)
 }
