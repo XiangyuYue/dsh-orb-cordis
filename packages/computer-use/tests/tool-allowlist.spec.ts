@@ -17,12 +17,15 @@ function fakeAgent(preset: string, visible: string[] = VISIBLE, options: { failA
   const calls: Array<{ allow?: string[]; deny?: string[] }> = []
   let disposed = 0
   let current = [...visible]
+  let agentRef: BallAgentLike | undefined
   const agent: BallAgentLike = {
     id: 'session-ball',
     session: { header: { agentPreset: preset } },
     ctx: {
       tools: {
-        getAll: () => current.map(name => ({ name })),
+        // Mirrors DSH 0.3.0-rc.2 at `agent/created`: the unscoped view exposes only the
+        // PTC entry and global host tools; the agent-scoped view is the full model list.
+        getAll: (scope) => (scope === agentRef ? current : current.filter(name => ['progress_update', 'send_to_phone', 'cua_run_code'].includes(name))).map(name => ({ name })),
         restrict: (filter) => {
           calls.push(filter)
           if (filter.allow !== undefined && options.failAllow === true) throw new Error('unknown inherited tool')
@@ -33,12 +36,15 @@ function fakeAgent(preset: string, visible: string[] = VISIBLE, options: { failA
       },
     },
   }
+  agentRef = agent
   return { agent, calls, visibleNow: () => current, disposed: () => disposed }
 }
 
 describe('orb ball tool allowlist', () => {
   it('keeps only the ball tools and drops MCP / media / connector noise', () => {
     const fake = fakeAgent(BALL_PRESET)
+    // The trap that broke dsh.144: unscoped getAll() sees only these three.
+    expect(fake.agent.ctx!.tools!.getAll().map(entry => entry.name)).toEqual(['progress_update', 'send_to_phone', 'cua_run_code'])
     const dispose = restrictBallAgentTools(fake.agent)
     expect(dispose).toBeTypeOf('function')
     expect(fake.calls).toHaveLength(1)

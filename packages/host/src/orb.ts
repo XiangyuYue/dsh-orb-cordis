@@ -452,6 +452,13 @@ export class OrbRuntime {
   private sessionId: string | undefined
   private sessionError: string | undefined
   private creating: Promise<string> | undefined
+  /**
+   * The model selection applied to the adopted session. DSH 0.3.0 validates a
+   * selection against live provider catalogs, which third-party providers may answer
+   * slowly; the ball window must not wait for that. The first prompt awaits this.
+   */
+  private modelApply: Promise<void> = Promise.resolve()
+  private catalogSlowLogged = false
   private watermark = 0
   private missingLogged = false
   private timer: ReturnType<typeof setInterval> | undefined
@@ -1257,6 +1264,7 @@ export class OrbRuntime {
       // walk would otherwise read it as the app the user is working in.
       this.foreground.restore()
       const sessionId = await this.ensureSession()
+      await this.modelApply
       if (!this.timer) this.syncWatermark()
       this.watch()
       await this.ctx.sessionController.prompt({
@@ -1607,8 +1615,11 @@ export class OrbRuntime {
     // Refresh before the model is applied: a sign-in that happened since the last
     // chrome publish must reach this session, not the one after it.
     await this.refreshModelDefaults()
-    await this.applyOverlayQuiet(id)
     pinSessionId(this.ctx, id, this.store.permission(), this.store.workspaceDirectory())
+    // Model validation can consult slow provider catalogs (DSH 0.3.0). Apply it in
+    // the background so the helper appears immediately; submitPrompt awaits this
+    // before starting a turn, so the session can never talk with a stale model.
+    this.modelApply = this.applyOverlayQuiet(id)
     return id
   }
 
@@ -1620,7 +1631,11 @@ export class OrbRuntime {
    */
   async refreshModelDefaults(): Promise<void> {
     try {
-      await refreshModelFallback(this.ctx, this.store)
+      const refreshed = await refreshModelFallback(this.ctx, this.store)
+      if (refreshed.degraded && !this.catalogSlowLogged) {
+        this.catalogSlowLogged = true
+        console.error('dsh-orb: model catalog is slow; following the product default until it answers')
+      }
     } catch (error) {
       console.error(`dsh-orb: model fallback failed: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -3412,6 +3427,7 @@ export class OrbRuntime {
 
   private async applyOverlayQuiet(sessionId: string): Promise<void> {
     const selection = this.store.models().overlay
+    const started = Date.now()
     try {
       await selectModelKeepDefault(this.ctx, {
         sessionId,
@@ -3419,6 +3435,8 @@ export class OrbRuntime {
         model: selection.model,
         ...selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort },
       })
+      const elapsed = Date.now() - started
+      if (elapsed >= 1_000) console.error(`dsh-orb: model selection took ${elapsed}ms`)
     } catch (error) {
       console.error(`dsh-orb: overlay model failed: ${error instanceof Error ? error.message : String(error)}`)
     }

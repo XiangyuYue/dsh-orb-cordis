@@ -79,7 +79,7 @@ describe('model defaults', () => {
   it('installs the fallback on the store and reports when it moved', async () => {
     const store = new ProfileStore(profile())
     const source = {
-      sessionController: { modelCatalog: () => ({ groups: [official, account] }) },
+      get: (name: string) => name === 'modelController' ? { catalog: async () => ({ groups: [official, account] }) } : undefined,
       agentDefaultModel: { currentSelection: () => flash },
     }
     const refreshed = await refreshModelFallback(source, store)
@@ -93,11 +93,30 @@ describe('model defaults', () => {
   it('leaves the store alone when the catalog read fails', async () => {
     const store = new ProfileStore(profile())
     const source = {
-      sessionController: { modelCatalog: () => { throw new Error('catalog unavailable') } },
+      get: (name: string) => name === 'modelController' ? { catalog: async () => { throw new Error('catalog unavailable') } } : undefined,
       agentDefaultModel: { currentSelection: () => flash },
     }
     // The caller decides: the runtime keeps the previous fallback and logs the failure.
     await assert.rejects(refreshModelFallback(source, store), /catalog unavailable/)
     assert.deepEqual(store.models().overlay, DEFAULT_MODEL)
+  })
+
+  it('adopts the product default instead of waiting for a slow catalog', async () => {
+    const store = new ProfileStore(profile())
+    let catalogCalls = 0
+    const source = {
+      get: (name: string) => name === 'modelController'
+        ? { catalog: () => { catalogCalls += 1; return new Promise(() => {}) } }
+        : undefined,
+      agentDefaultModel: { currentSelection: () => flash },
+    }
+    const started = Date.now()
+    const refreshed = await refreshModelFallback(source, store, { timeoutMs: 25 })
+    assert.equal(refreshed.degraded, true)
+    assert.equal(refreshed.changed, true)
+    assert.deepEqual(refreshed.catalog, { groups: [] })
+    assert.deepEqual(store.models(), { overlay: flash, background: flash })
+    assert.ok(Date.now() - started < 1_000, 'the bounded read returns promptly')
+    assert.equal(catalogCalls, 1)
   })
 })

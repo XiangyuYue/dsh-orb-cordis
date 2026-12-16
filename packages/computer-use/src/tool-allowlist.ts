@@ -57,7 +57,12 @@ export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
 
 /** Minimal structural types so the helper works against the real ctx and test fakes alike. */
 export interface ToolScopeLike {
-  getAll(): readonly { name: string }[]
+  /**
+   * With no argument this is the unscoped view (global registrations only). Pass the
+   * agent object — it is the agent scope's key (`scopeOf(agent.ctx) === agent`) — to
+   * include the preset's own registrations, which is exactly the list the model sees.
+   */
+  getAll(scope?: object): readonly { name: string }[]
   restrict(filter: { allow?: string[]; deny?: string[] }): () => void
 }
 
@@ -77,13 +82,18 @@ export function restrictBallAgentTools(agent: BallAgentLike, log?: (message: str
   if (tools === undefined) return undefined
   let visible: string[]
   try {
-    visible = tools.getAll().map(entry => entry.name)
+    // `getAll()` with no scope runs before the preset tools are in view: on DSH
+    // 0.3.0-rc.2 it listed only the PTC entry plus two global tools, and the `allow`
+    // mask built from that intersection then removed all 31 preset tools from the
+    // request. The model's own tool list is `tools.getAll(agent)`.
+    visible = tools.getAll(agent as object).map(entry => entry.name)
   } catch (error) {
     log?.(`orb: reading tool catalog for ${String(agent.id)} failed: ${messageOf(error)}`)
     return undefined
   }
   const allowed = visible.filter(name => ORB_INHERITED_TOOL_ALLOWLIST.has(name))
   if (allowed.length === visible.length) return undefined
+  log?.(`orb: ball tool allowlist sees ${visible.length} tools, keeping ${allowed.length}`)
   try {
     return tools.restrict({ allow: allowed })
   } catch (error) {

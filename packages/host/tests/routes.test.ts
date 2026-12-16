@@ -129,8 +129,11 @@ describe('settings routes', () => {
             return req.headers['x-dsh-user'] === 'ok' ? { peer: { id: 'local' } } : { rejection: 401 }
           },
         },
-        sessionController: {
-          modelCatalog: () => ({ groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-flash', name: 'Flash' }] }] }),
+        get(name: string) {
+          if (name !== 'modelController') return undefined
+          return {
+            catalog: async () => ({ groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-flash', name: 'Flash' }] }] }),
+          }
         },
       },
       store,

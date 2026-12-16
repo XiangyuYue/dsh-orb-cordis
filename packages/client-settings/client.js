@@ -698,6 +698,7 @@ window.__ModuleLoader__.load({
       const saveSeq = React.useRef(0)
       const settledSaves = React.useRef(0)
       const openSaves = React.useRef(0)
+      const catalogSeq = React.useRef(0)
 
       /** Place in line for one request, plus the save count it was sent with. */
       function takeTicket(isSave) {
@@ -733,12 +734,22 @@ window.__ModuleLoader__.load({
       async function load() {
         const ticket = takeTicket(false)
         setState((prev) => ({ ...prev, status: prev.snapshot ? prev.status : 'loading', error: '', avatarError: '', avatarSize: 0 }))
+        const settingsRequest = request('/.dsh-orb/settings')
+        // The model catalog is live network work on DSH 0.3.0 (per-provider listModels)
+        // and can take tens of seconds. It only feeds the model pickers, so load it
+        // independently and never hold the whole settings page behind it.
+        void refreshCatalog()
         try {
-          const [snapshot, catalog] = await Promise.all([
-            request('/.dsh-orb/settings'),
-            request('/.dsh-orb/models'),
-          ])
-          applyGet(ticket, { status: 'ready', error: '', snapshot, catalog: catalog || { groups: [] }, busy: false, avatarError: '', avatarSize: 0 })
+          const snapshot = await settingsRequest
+          applyGet(ticket, (prev) => ({
+            status: 'ready',
+            error: '',
+            snapshot,
+            catalog: prev.catalog && Array.isArray(prev.catalog.groups) ? prev.catalog : { groups: [] },
+            busy: false,
+            avatarError: '',
+            avatarSize: 0,
+          }))
         } catch (error) {
           applyGet(ticket, (prev) => ({
             ...prev,
@@ -746,6 +757,18 @@ window.__ModuleLoader__.load({
             busy: false,
             error: error instanceof Error ? error.message : String(error),
           }))
+        }
+      }
+
+      async function refreshCatalog() {
+        const seq = ++catalogSeq.current
+        try {
+          const catalog = await request('/.dsh-orb/models')
+          if (seq !== catalogSeq.current) return
+          if (!catalog || !Array.isArray(catalog.groups) || catalog.groups.length === 0) return
+          setState((prev) => ({ ...prev, catalog }))
+        } catch {
+          // Keep the last catalog; the settings stay usable without it.
         }
       }
 

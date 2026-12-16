@@ -588,7 +588,10 @@ async function snapshot(deps: RouteDeps, voice: VoiceSettings = deps.store.voice
 
 async function catalog(deps: RouteDeps): Promise<ModelCatalog> {
   try {
-    return await readModelCatalog(deps.ctx)
+    // The settings page no longer blocks on this response (it renders from
+    // `/.dsh-orb/settings` first), so the picker request may wait for the first
+    // live catalog; later reads come straight from the shared cache.
+    return await readModelCatalog(deps.ctx, { timeoutMs: 120_000 })
   } catch (error) {
     console.error(`dsh-orb: model catalog failed: ${error instanceof Error ? error.message : String(error)}`)
     return { groups: [] }

@@ -41,6 +41,19 @@
 
 ### 已完成
 
+- **修回 dsh.144 白名单误剪 + 模型目录不再拖住设置页/球启动（2026-12-16，宿主 `0.2.0-dsh.145`）**：
+  - 用户重启后反馈四件事：内核适配没做好（设置页加载比旧内核慢几十倍）、上下文机制坏掉、computer use 依旧差、服务器没接上。
+  - **dsh.144 白名单回归（实锤）**：重启后球会话（`session-4318f05e…`）首个 `request/header` 只剩 3 个工具（`cua_run_code`、`progress_update`、`send_to_phone`），192 个被 `developer/message` 的 `tool-removal` 摘掉——`click/hotkey/screenshot/ui_tree/ui_act/read/write/web_search…` 31 个预设工具全没了。球只好手写 `cua_run_code` JS 调官方 CUA，每步仍 40+ 秒在试 API（STALE_SNAPSHOT / APP_NOT_FOUND / FOREGROUND_DENIED / `cua.activate is not a function`）。
+    - 根因：0.3.0 的工具列表是 `tools.getAll(agent)`（agent 对象本身是 scope key，见 `dsh-tools/src/step.ts` 与 `dsh-agent-loop/src/agent.ts`）；dsh.144 调了无参 `getAll()`（unscoped 视图），在重启刚创建 agent 时只列出全局/PTC 的 3 个工具。用这 3 个 ∩ 白名单（只有 2 个）做 `restrict({allow})`，把当时尚未出现在 unscoped 视图里的预设工具全部剪掉。
+    - 修法：`restrictBallAgentTools` 改用 `tools.getAll(agent as object)`，并记一行 `ball tool allowlist sees N tools, keeping M`。测试替身改成「unscoped 只有 3 个、agent 作用域才有完整列表」，旧写法必挂。预期重启后请求头 31 个工具（~23 KB → 原 219 KB 的 11%）。
+  - **模型目录（DSH 0.3.0 `modelController.catalog()`）每次冷读都实时遍历所有 provider 的 `listModels`/`resolveModelInfo`**，第三方 `@eddyskywalker/dsh-chatgpt-subscription` 的若干 provider（command-code、opencode-go、codex…）会发网络请求预热目录；实测迹象：重启到 `helper started` 固定 71–76 秒（dsh.143 时已如此，不是 dsh.144 引入），设置页 `load()` 用 `Promise.all([settings, models])` 一直显示「正在加载悬浮球设置…」。同一原因同时拖住启动路径 `adopt() → refreshModelDefaults() → readModelCatalog()` 与设置页 `/models`。
+    - `catalog.ts`：按 ctx 做 WeakMap 单飞缓存（`MODEL_CATALOG_FRESH_MS=60s`，陈旧值先回、后台刷新一次）；冷读超时默认 `MODEL_CATALOG_WAIT_MS=1500ms` 抛 `ModelCatalogTimeoutError`，原请求继续跑并在成功后填缓存。`/models` 路由单独给 120s（页面已不依赖它，拿到后会更新下拉）。
+    - `model-defaults.ts`：只有超时才降级——直接采用 `agentDefaultModel.currentSelection()` 作为 fallback（不覆盖成空目录/DEFAULT），真实读取错误仍抛出、保留旧 fallback。
+    - `orb.ts`：`adopt()` 不再 await `applyOverlayQuiet`；把这次模型应用存进 `modelApply`，`submitPrompt()` 在 `ensureSession()` 后 `await this.modelApply` 再发消息（保证不会用旧模型起回合）。`refreshModelDefaults()` 首次降级记一行 `model catalog is slow; following the product default…`；`applyOverlayQuiet` 超过 1s 记 `model selection took Nms` 供下次重启核对慢在目录还是选择校验。
+    - `client-settings/client.js`：`load()` 先发 `/settings`，同时独立触发 `refreshCatalog()`；设置快照一到就渲染（catalog 用 prev 保留或空），`/models` 回来且非空才合并到 pickers。保存/轮询的 ticket 竞态逻辑不变。
+    - 验证：`tsc` host + computer-use 干净；新增 `catalog.test.ts` 4 例 + `model-defaults` 6 例 + `routes` 9 例全过；`tool-allowlist.spec.ts` 6 例全过；`client-settings/tests/section.test.mjs` 24 例全过（原 baseline 里 `routes`/`model-defaults` 因 dsh.140 只改了实现没改测试的失败一并修掉）。已装 `dsh-orb 0.2.0-dsh.145`（`package.json.bak-dsh145-20261216-154024`），待用户重启后核对：日志应有 `ball tool allowlist sees 195 tools, keeping 31`、`helper started` 明显提前；新 `request/header` 应回到 31 个工具。
+  - **未闭环**：`dsh-context` 0.94.1 在本机 0.3.0-rc.2 仍有 `worker fold … DataCloneError: () => current could not be cloned`（>3 万事件的大会话退回 host 线程折叠）及 2 个旧会话 `stored log is corrupt … seq gap` 的 backfill 警告，最新 npm 是 0.95.3；「上下文机制坏掉」具体所指待用户确认。「服务器没接上」初步看到移动中继 `AlanMobileLocal` 的 `tunnelProcessCount=0`、`ssh` 不在、日志停在 12-13，公网 `alan.evanyuepersonalagent.site` 连接超时（124.220.25.171:22 可达，本地 17381 health ok）——未确认是否用户所指，未重启隧道。
+
 - **球只看见自己的工具 + 按坐标时合并一轮（2026-12-16，宿主 `0.2.0-dsh.144`）**：
   - 现场：重启后两轮阿岚都在打 LimbusCompany（`UnityWndClass`，UIA 树只有系统菜单 + 最小化/还原/关闭 4 个控件），`ui_tree`/`ui_act` 零调用——不是工具坏了，是游戏窗口没有可访问树。第 26 轮 27.8 分钟（模型 26.2 / 工具 1.6），第 27 轮 66.5 分钟 95 步（模型 66.4 / 工具 6.3，均约 42 秒/步），两轮都被用户中止。右下「进入」按钮右边被浮窗遮住，点露出的左边缘 `[833, 752]` 能进。
   - 实测球的请求头带 195 个工具：133 个 `mcp__rea__*`、minimax 10、chatgpt dots 4、`cua_run_code`、grok/relayone、connector 等；`contextBreakdown.toolsTokens = 54,852`（tools 串 ~219 KB）。球真正用到的只有 preset 自带的 ~25 个 + `progress_update`、`send_to_phone`、`read_image`。

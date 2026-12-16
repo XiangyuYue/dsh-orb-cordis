@@ -12,7 +12,13 @@
  * `publishChrome` refreshes it for the ball menu and re-selects a live session when it moved.
  */
 
-import { normalizeCatalog, readModelCatalog, type CatalogGroup, type ModelCatalog } from './catalog.ts'
+import {
+  ModelCatalogTimeoutError,
+  readModelCatalog,
+  type CatalogGroup,
+  type ModelCatalog,
+  type ModelCatalogReadOptions,
+} from './catalog.ts'
 import { DEFAULT_MODEL, sameSelection, type AgentModelSelection } from './preferences.ts'
 
 /** Host services the fallback is read from. */
@@ -74,17 +80,36 @@ export interface ModelFallbackResult {
   readonly catalog: ModelCatalog
   /** True when the fallback itself moved, which is what makes a live session re-select. */
   readonly changed: boolean
+  /**
+   * True when the live catalog did not arrive in time and the product default was
+   * followed without catalog verification. The slow read keeps running in the
+   * background and fills the catalog cache for later refreshes.
+   */
+  readonly degraded?: true
 }
 
 /**
  * Read the live catalog and the product default, then adopt the fallback on the store.
  * `changed` never reports an explicit pick: only the value the unpicked tracks follow.
+ *
+ * A slow catalog must not hold up the ball or the settings page: after the read
+ * timeout, the product default is adopted directly. Real read failures still throw
+ * and leave the store untouched.
  */
 export async function refreshModelFallback(
   source: ModelDefaultSource,
   store: ModelFallbackStore,
+  options: ModelCatalogReadOptions = {},
 ): Promise<ModelFallbackResult> {
-  const catalog = await readModelCatalog(source)
+  let catalog: ModelCatalog
+  try {
+    catalog = await readModelCatalog(source, options)
+  } catch (error) {
+    if (!(error instanceof ModelCatalogTimeoutError)) throw error
+    const product = readProductDefault(source)
+    const changed = product === undefined ? false : store.applyModelFallback(product)
+    return { catalog: { groups: [] }, changed, degraded: true }
+  }
   const changed = store.applyModelFallback(fallbackSelection(catalog.groups, readProductDefault(source)))
   return { catalog, changed }
 }
