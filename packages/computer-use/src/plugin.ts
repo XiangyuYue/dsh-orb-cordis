@@ -64,6 +64,7 @@ import { pairScreenshotFiles, writeDesktopScreenshots } from './screenshot.ts'
 import { delay } from './wait.ts'
 import { LONG_WAIT_SECONDS, WAIT_SECONDS, requireLongWaitSeconds } from './wait-args.ts'
 import { registerUiaTools } from './uia-tools.ts'
+import { installToolAllowlist } from './tool-allowlist.ts'
 
 import type {} from './overlay-guard.ts'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -1246,4 +1247,9 @@ export function applyComputerUse(
   // controls, so the ball does not need screenshots or coordinates for ordinary windows. No app
   // authorization prompt is involved — the ball is the user's own agent on this desktop.
   registerUiaTools(ctx)
+
+  // The ball's request was carrying every globally registered tool (~195 entries, ~55k tokens:
+  // MCP reverse-engineering, image/video providers, connectors, …). Restrict ball agents to the
+  // preset's own tools plus the handful of host tools the persona actually uses.
+  installToolAllowlist(ctx)
 }

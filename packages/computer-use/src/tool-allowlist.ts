@@ -1,0 +1,154 @@
+/**
+ * Keep the floating ball's model request small: the preset's own tools plus a few orb/runtime
+ * essentials, and nothing else that global plugins (MCP, image/video providers, connectors, …)
+ * registered for every agent.
+ *
+ * Measured on 2026-12-16 before this existed: a ball request declared 195 tools (~55k tokens),
+ * 133 of them `mcp__rea__*` reverse-engineering tools the ball never calls. The ball's own preset
+ * only contributes ~30 tools; restricting inherited tools per ball agent keeps schema, lookup and
+ * execution aligned (the harness hides them consistently).
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import { BALL_PRESET, presetOf } from './screen-owner.ts'
+
+/**
+ * Tools the ball may inherit besides its own preset registrations. Preset-scoped tools (fs, web,
+ * code_agent, screen_watch, read_feed, and everything in plugin.ts) are already part of the ball's
+ * preset; the entries here also cover the few host-global ones the persona tells her to use:
+ * `progress_update` (harness reminder), and `send_to_phone` (orb host).
+ */
+export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
+  // Harness / orb host tools that live at the profile level.
+  'progress_update',
+  'send_to_phone',
+  // File and image readers occasionally useful to the ball (memory files, attachments).
+  'read',
+  'write',
+  'edit',
+  'apply_patch',
+  'glob',
+  'grep',
+  'read_image',
+  // Preset tools, listed so the allow mask survives a change of where they are registered.
+  'click',
+  'input_text',
+  'scroll',
+  'hotkey',
+  'wait',
+  'long_wait',
+  'screenshot',
+  'long_press',
+  'drag',
+  'open_in_browser',
+  'open_in_finder',
+  'list_apps',
+  'open_app',
+  'ui_tree',
+  'ui_act',
+  'web_search',
+  'web_fetch',
+  'code_agent',
+  'code_agent_status',
+  'code_agent_stop',
+  'screen_watch',
+  'read_feed',
+])
+
+/** Minimal structural types so the helper works against the real ctx and test fakes alike. */
+export interface ToolScopeLike {
+  getAll(): readonly { name: string }[]
+  restrict(filter: { allow?: string[]; deny?: string[] }): () => void
+}
+
+export interface BallAgentLike {
+  id?: string
+  session?: { header?: { agentPreset?: unknown } }
+  ctx?: { tools?: ToolScopeLike }
+}
+
+/**
+ * Restrict one ball agent's inherited tools to the allowlist.
+ * Returns the disposer, or `undefined` when nothing was restricted.
+ */
+export function restrictBallAgentTools(agent: BallAgentLike, log?: (message: string) => void): (() => void) | undefined {
+  if (presetOf(agent) !== BALL_PRESET) return undefined
+  const tools = agent.ctx?.tools
+  if (tools === undefined) return undefined
+  let visible: string[]
+  try {
+    visible = tools.getAll().map(entry => entry.name)
+  } catch (error) {
+    log?.(`orb: reading tool catalog for ${String(agent.id)} failed: ${messageOf(error)}`)
+    return undefined
+  }
+  const allowed = visible.filter(name => ORB_INHERITED_TOOL_ALLOWLIST.has(name))
+  if (allowed.length === visible.length) return undefined
+  try {
+    return tools.restrict({ allow: allowed })
+  } catch (error) {
+    // `allow` validates names against the inherited catalog; if an entry is agent-owned rather
+    // than inherited, fall back to denying everything else (deny accepts any name).
+    const deny = visible.filter(name => !ORB_INHERITED_TOOL_ALLOWLIST.has(name))
+    if (deny.length === 0) return undefined
+    try {
+      return tools.restrict({ deny })
+    } catch (fallbackError) {
+      log?.(`orb: restricting tools for ${String(agent.id)} failed: ${messageOf(error)} / ${messageOf(fallbackError)}`)
+      return undefined
+    }
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Watch for ball agents and mask the tools they inherit. Installed at the end of
+ * `applyComputerUse`, once per host, and also applies to agents that already exist.
+ */
+export function installToolAllowlist(ctx: Context): void {
+  const masks = new Map<object, () => void>()
+  const log = (message: string): void => {
+    try {
+      ;(ctx as unknown as { logger?: { warn?: (text: string) => void } }).logger?.warn?.(message)
+    } catch { /* logging is best-effort */ }
+  }
+  const attach = (agent: unknown): void => {
+    if (agent === null || typeof agent !== 'object' || masks.has(agent)) return
+    const dispose = restrictBallAgentTools(agent as BallAgentLike, log)
+    if (dispose !== undefined) {
+      masks.set(agent, dispose)
+      log(`orb: ball tool allowlist applied (${masks.size} ball agent${masks.size === 1 ? '' : 's'})`)
+    }
+  }
+  const detach = (agent: unknown): void => {
+    if (agent === null || typeof agent !== 'object') return
+    const dispose = masks.get(agent)
+    if (dispose === undefined) return
+    masks.delete(agent)
+    try { dispose() } catch { /* agent scope already disposed */ }
+  }
+
+  ctx.on('agent/created', (payload: { agent?: unknown }) => { attach(payload?.agent); return undefined }, { global: true } as any)
+  ctx.on('agent/disposed', (payload: { agent?: unknown }) => { detach(payload?.agent); return undefined }, { global: true } as any)
+
+  try {
+    const holder = ctx as unknown as { get?: (name: string) => unknown; agents?: { list?: () => Iterable<unknown> } }
+    const agents = (typeof holder.get === 'function' ? holder.get('agents') : undefined) as { list?: () => Iterable<unknown> } | undefined
+      ?? holder.agents
+    if (typeof agents?.list === 'function') {
+      for (const agent of agents.list()) attach(agent)
+    }
+  } catch (error) {
+    log(`orb: enumerating existing agents failed: ${messageOf(error)}`)
+  }
+
+  ctx.effect(() => () => {
+    for (const dispose of masks.values()) {
+      try { dispose() } catch { /* scope already disposed */ }
+    }
+    masks.clear()
+  }, 'orb: ball tool allowlist')
+}

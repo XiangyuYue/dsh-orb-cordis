@@ -41,6 +41,13 @@
 
 ### 已完成
 
+- **球只看见自己的工具 + 按坐标时合并一轮（2026-12-16，宿主 `0.2.0-dsh.144`）**：
+  - 现场：重启后两轮阿岚都在打 LimbusCompany（`UnityWndClass`，UIA 树只有系统菜单 + 最小化/还原/关闭 4 个控件），`ui_tree`/`ui_act` 零调用——不是工具坏了，是游戏窗口没有可访问树。第 26 轮 27.8 分钟（模型 26.2 / 工具 1.6），第 27 轮 66.5 分钟 95 步（模型 66.4 / 工具 6.3，均约 42 秒/步），两轮都被用户中止。右下「进入」按钮右边被浮窗遮住，点露出的左边缘 `[833, 752]` 能进。
+  - 实测球的请求头带 195 个工具：133 个 `mcp__rea__*`、minimax 10、chatgpt dots 4、`cua_run_code`、grok/relayone、connector 等；`contextBreakdown.toolsTokens = 54,852`（tools 串 ~219 KB）。球真正用到的只有 preset 自带的 ~25 个 + `progress_update`、`send_to_phone`、`read_image`。
+  - 新增 `packages/computer-use/src/tool-allowlist.ts::installToolAllowlist(ctx)`（在 `applyComputerUse` 末尾调用）：监听 `agent/created` / `agent/disposed`（`{global:true}`）并扫描已有 agent，对 `presetOf(agent) === 'computer-use'` 的 agent 调 `agent.ctx.tools.restrict({ allow: 可见 ∩ 白名单 })`，allow 因非继承工具报错就退回 `deny: 可见 \ 白名单`，dispose 时解除。白名单 = preset 工具 + `progress_update`、`send_to_phone`、`read/write/edit/apply_patch/glob/grep/read_image`。预计工具 token 从 ~55k 降到 ~7k；其他 preset 不动。
+  - 人设（`packages/bundle/cordis.patch.yml`）补两句：按坐标操作时连续动作不需要中间画面就同轮发完（例如 `hotkey(p)`、`hotkey(enter)`、`long_wait(10)` 一起调）；按钮被浮窗挡住时点露出的边缘或先 `open_app` 拉回前台。
+  - 验证：`tests/tool-allowlist.spec.ts` 6 例 + `uia.spec.ts` 12 例全过，tsc 干净；构建并装进 profile（`dsh-orb 0.2.0-dsh.144`，备份 `package.json.bak-dsh144-*`）。**待用户重启**后看球请求头是否只剩 ~32 个工具、每步延迟是否下降。
+
 - **球改用 UIA 无障碍树操作（2026-12-16，宿主 `0.2.0-dsh.143`）**：
   - 起因：用户指出球靠「全屏截图 + 比例坐标」猜着点，DeepSeek 视觉弱，又慢又容易点不中；要求借鉴官方 CUA 的 UIA 树思路，且球用免应用许可。官方 `dsh-cua-windows.exe` / `@trycua` 原生模块不可复用（宿主堆崩溃教训），所以自建。
   - 新增 `packages/computer-use/src/uia-script.ts`：PowerShell 5.1 子进程里内存编译 C#（UIAutomationClient）的 UIA 助手；`uia.ts` 懒启动 + 串行请求 + 超时杀进程；`uia-tools.ts` 注册两个工具，由 `plugin.ts::applyComputerUse` 末尾 `registerUiaTools(ctx)` 挂进 computer-use preset。零新依赖、不向宿主加载原生模块、无需任何授权弹窗。
