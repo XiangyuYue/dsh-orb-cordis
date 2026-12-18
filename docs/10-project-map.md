@@ -24,7 +24,7 @@
 | 肥鱼语音服务 | `D:\feiyu_voice\astrbot_plugin_feiyu_voice-main\server` |
 | 肥鱼模型 | 同上 `models\FeiyuVoice-CosyVoice3`（6.94 GiB，32 文件） |
 | 肥鱼 TTS 环境 | `D:\feiyu_voice\xpu\tts`（`source/` + `venv/`） |
-| 设计文档 | `docs\01-analysis.md` … `docs\09-voice-tts.md`；手机端见 `docs\12-mobile.md`；**拟人化工程见 `docs\14-humanize.md`** |
+| 设计文档 | `docs\01-analysis.md` … `docs\09-voice-tts.md`；手机端见 `docs\12-mobile.md`；**拟人化工程见 `docs\14-humanize.md`；Windows 全双工见 `docs\15-full-duplex.md`** |
 | HarmonyOS 手机工程 | `apps\alan-mobile`（DevEco 打开这个目录本身） |
 
 ## 3. 分支
@@ -38,6 +38,10 @@
 | `fix/orb-turn-watch-lifecycle` / `fix/pack-windows-and-platform-tests` | 上游 PR #35 / #36（开着，未被合） |
 
 ## 4. 任务地图
+
+### 当前长期目标
+
+- **Windows 全双工（goal `goal-1d68798c-065c-47dc-95b1-f6e578eacc1e`，2026-12-19 建立）**：最终体验是播放中持续听、插话能停语音并取消/改派旧任务、听说看执行并行。不要把已有的 AEC + barge-in 当成已完成。`docs/15-full-duplex.md` 记录真实基线、M0–M4 路线和验收；先做统一时间线与延迟测量，再做部分 ASR、意图仲裁和工具取消。Freefall 只作参照，WGC 本机不可用，继续用 DXGI；Live 云模型不是第一阶段依赖。
 
 ### 已完成
 
