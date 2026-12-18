@@ -41,6 +41,10 @@
 
 ### 已完成
 
+- **手机中继又停了，已重启并给计划任务加每 5 分钟自愈（2026-12-18）**：
+  - 现象：`AlanMobileLocal` state=Ready、`tunnelProcessCount=0`、公网 `https://alan.evanyuepersonalagent.site/health` 502；`local-service.log` 最后停在 12-17 08:39:35（机器 08:32:55 开机，登录触发后跑了 6 分钟，没有写 finally 就没了；LastTaskResult 0xC000013A）。上次 12-16 手动启动后能连；12-17 登录后它自己起来又死掉，重启 DSH 的次数与日志里的 `DSH is not running; starting it.` 对得上。
+  - 处理：`Start-ScheduledTask -TaskName AlanMobileLocal` 后 tunnelProcessCount=1、公网 `/health` **200 `{"ok":true,"protocol":3}`**。用 `Export-ScheduledTask` → 给 LogonTrigger 加 `<Repetition><Interval>PT5M</Interval><Duration>P3650D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>` → `Register-ScheduledTask -Force`，复查 interval=PT5M、duration=P3650D、state=Running。原有的 `RestartOnFailure`（999 次/1 分钟）在 0xC000013A 这次没把它拉起来，所以另加了每 5 分钟重复触发；MultipleInstances=IgnoreNew，不会重入。任务仍是登录触发（xiangyu）。
+
 - **修回 dsh.144 白名单误剪 + 模型目录不再拖住设置页/球启动（2026-12-16，宿主 `0.2.0-dsh.145`）**：
   - 用户重启后反馈四件事：内核适配没做好（设置页加载比旧内核慢几十倍）、上下文机制坏掉、computer use 依旧差、服务器没接上。
   - **dsh.144 白名单回归（实锤）**：重启后球会话（`session-4318f05e…`）首个 `request/header` 只剩 3 个工具（`cua_run_code`、`progress_update`、`send_to_phone`），192 个被 `developer/message` 的 `tool-removal` 摘掉——`click/hotkey/screenshot/ui_tree/ui_act/read/write/web_search…` 31 个预设工具全没了。球只好手写 `cua_run_code` JS 调官方 CUA，每步仍 40+ 秒在试 API（STALE_SNAPSHOT / APP_NOT_FOUND / FOREGROUND_DENIED / `cua.activate is not a function`）。
