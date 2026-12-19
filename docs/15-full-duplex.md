@@ -202,7 +202,7 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 
 - 用真实 `VoiceController`、安装版语音 child、AEC 后近端“停”音频和真实 Windows `longPress` 组成闭环，在专用 fixture 空白区开始 10 秒长按。最终停止文本经宿主触发 `AbortSignal`，长按提前返回 `AbortError`；没有点击 fixture 按钮，语音 child 正常退出。
 - 本次从 mic ready 到取消 **1952ms**（包含 VAD 与整段 ASR，不是快速通道指标）；取消后 **2ms** 动作收尾，`GetAsyncKeyState(VK_LBUTTON)` 确认鼠标已松开。取消后的松键是必要的 OS 输入，不把“取消”误写成底层事件全部未发生。
-- `uia-real.spec.ts` 新增真实长按取消回归；相关 4 个套件现在 **57/57** 通过。该结果证明 `VoiceController → AbortSignal → HID finally release`，**不代表 Orb 的 session cancel、旧轮 turn/end 和新指令接管已验收**，这些仍需单独采样。
+- `uia-real.spec.ts` 新增真实长按取消回归；真实桌面密码 fixture 也验证 `screen_watch` 在启动 ffmpeg 前拒绝出图、附件保存为 0 次。相关 4 个套件现在 **58/58** 通过。该结果证明 `VoiceController → AbortSignal → HID finally release` 与持续看屏的 fail-closed，**不代表 Orb 的 session cancel、旧轮 turn/end 和新指令接管已验收**，这些仍需单独采样。
 
 **Orb 取消/新轮与幂等收尾（`0.2.0-dsh.157`，2026-12-19）**：
 

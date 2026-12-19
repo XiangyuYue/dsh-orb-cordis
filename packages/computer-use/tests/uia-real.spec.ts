@@ -7,6 +7,7 @@ import { UiaClient } from '../src/uia.ts'
 import { queryUiaSecureRegions } from '../src/capture-privacy.ts'
 import { createProductionWindowsOps } from '../src/windows-native.ts'
 import { createWindowsDesktopBackend } from '../src/windows.ts'
+import { apply as applyScreenWatch } from '../src/screen-watch.ts'
 
 const SECRET = 'fixture-secret-7f3a'
 const fixtureExe = 'D:/dsh/freefall/clients/target/debug/freefall-fixture.exe'
@@ -193,6 +194,33 @@ describe('real Windows UIA privacy and action readback', () => {
       expect(stdout).not.toContain('pressed name=')
     } finally {
       controller.abort()
+      fixture.kill()
+    }
+  })
+
+  it('withholds the continuous screen watch on a real password desktop', {
+    skip: process.platform !== 'win32' || !existsSync(fixtureExe),
+    timeout: 20_000,
+  }, async () => {
+    const fixture = spawn(fixtureExe, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let stdout = ''
+    fixture.stdout.setEncoding('utf8')
+    fixture.stdout.on('data', (chunk: string) => { stdout += chunk })
+    try {
+      await until(() => /ready pid=\d+/.test(stdout), () => `fixture did not open: ${stdout}`)
+      const tools: any[] = []
+      let saves = 0
+      const ctx = {
+        effect: () => () => undefined,
+        tools: { register: (tool: any) => { tools.push(tool) } },
+        attachments: { saveImage: async () => { saves += 1 } },
+      }
+      applyScreenWatch(ctx as any)
+      const result = await tools[0].execute({ seconds: 1 }, { signal: new AbortController().signal })
+      expect(result).toMatchObject({ ok: false })
+      expect(result.error).toContain('密码输入框')
+      expect(saves).toBe(0)
+    } finally {
       fixture.kill()
     }
   })
