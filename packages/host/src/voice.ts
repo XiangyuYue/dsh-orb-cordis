@@ -140,6 +140,8 @@ export class VoiceController {
   private readonly trace = new VoiceTrace('host')
   private activeSpeechId: string | undefined
   private activeSpeechTurn: number | undefined
+  /** Speech consumed as a stop intent must never come back as a new user prompt. */
+  private readonly stoppedSpeechIds = new Set<string>()
   /** Mirrors Orb.turnEpoch because beginTurn is called for every new Orb turn. */
   private voiceTurn = 0
   /** 子进程最近一次采集带不带回声消除。还没收到 mic 时按没有算。 */
@@ -546,11 +548,30 @@ export class VoiceController {
     }
     if (type === 'utterance' && typeof record?.text === 'string') {
       const speechId = typeof record?.speechId === 'string' ? record.speechId : undefined
+      if (speechId && this.stoppedSpeechIds.delete(speechId)) {
+        this.trace.mark('stopped-utterance-drop', { speechId, turn: this.activeSpeechTurn, outcome: 'dropped' })
+        this.poll()
+        return
+      }
       if (speechId !== this.activeSpeechId) this.activeSpeechTurn = this.voiceTurn
       if (speechId) this.activeSpeechId = speechId
       this.activeSpeechTurn ??= this.voiceTurn
       this.trace.mark('utterance', { speechId, turn: this.activeSpeechTurn, mode: typeof record.mode === 'string' ? record.mode : undefined })
       this.onUtterance(record.text, record.mode, record.keyword === true, speechId, this.activeSpeechTurn)
+      return
+    }
+    if (type === 'stop-intent') {
+      const speechId = typeof record?.speechId === 'string' ? record.speechId : undefined
+      if (speechId) {
+        this.activeSpeechId = speechId
+        this.stoppedSpeechIds.add(speechId)
+      }
+      this.activeSpeechTurn ??= this.voiceTurn
+      this.trace.mark('intent-stop', { speechId, turn: this.activeSpeechTurn, accepted: true })
+      this.stopping = this.agentBusy
+      this.apply({ type: 'stop' })
+      this.options.stopTurn?.({ speechId, turn: this.activeSpeechTurn })
+      this.poll()
       return
     }
     if (type === 'audio' && typeof record?.id === 'string' && typeof record.pcm === 'string') {

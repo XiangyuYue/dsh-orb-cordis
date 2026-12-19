@@ -608,6 +608,7 @@ export class OrbRuntime {
       stopTurn: (context) => {
         if (!this.turnRunning) return
         const epoch = this.turnEpoch
+        if (context?.turn !== undefined && context.turn !== epoch) return
         this.run('stop', () => this.stopTurn(epoch, context?.speechId))
       },
       audio: (frame) => {
@@ -3304,14 +3305,12 @@ export class OrbRuntime {
     if (!sessionId || !this.turnRunning) return
     try {
       this.voiceTrace.mark('stop-request', { speechId, turn: epoch })
-      await this.ctx.sessionController.cancel({ sessionId })
-      this.voiceTrace.mark('cancel-return', { speechId, turn: epoch, outcome: 'ok' })
+      await this.cancelTurnForSpeech(speechId)
     } catch (error) {
       // A failing cancel must not paint the ball as stopped: the turn keeps running and
       // its own turn/end stays the authoritative close.
       const message = error instanceof Error ? error.message : String(error)
       console.error(`dsh-orb: cancel failed: ${message}`)
-      this.voiceTrace.mark('cancel-return', { speechId, turn: epoch, outcome: 'error' })
       this.status(message)
       return
     }

@@ -12,7 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { contextFromFiles, keywordLines, tokenizeKeyword } from './keywords.ts'
+import { contextFromFiles, keywordLines, STOP_KEYWORD_LABEL, stopKeywordLines, tokenizeKeyword } from './keywords.ts'
 import { pinyin } from 'pinyin-pro'
 import { LevelMeter } from './level.ts'
 import { needsMicrophone, transcribing, wantsNativeCapture, type ListenMode } from './listen.ts'
@@ -1070,6 +1070,16 @@ class Engine {
       const label = String(result.keyword)
       debug(`kws hit label=${label} mode=${this.mode} speaking=${this.vad?.speaking === true}`)
       const now = Date.now()
+      if (label === STOP_KEYWORD_LABEL) {
+        // Stop is a streaming intent, not a new prompt. The host suppresses this
+        // speech id when the final ASR arrives, so "停" cannot start another turn.
+        if (this.vad?.speaking !== true || (this.mode !== 'interject' && this.player === undefined)) continue
+        const speechId = this.segmentSpeechId
+        this.trace.mark('stop-intent', { speechId, mode: 'keyword' })
+        this.stopSpeak()
+        emit({ type: 'stop-intent', ...(speechId ? { speechId } : {}) })
+        continue
+      }
       // 固定面板（command）里也在听唤醒词：命中就当一次唤醒，转写照常继续，
       // 这样「阿岚，帮我看看这个」整句仍然会被当成一条指令。
       if (this.mode === 'command' && this.kwsWakeLabels.has(label)) {
@@ -1149,6 +1159,7 @@ class Engine {
         } catch {
           // A keyword the model cannot tokenize still works through the transcript.
         }
+        lines.push(...stopKeywordLines(ctx))
       }
     } catch (error) {
       fail(error)

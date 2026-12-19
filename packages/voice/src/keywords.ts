@@ -19,6 +19,10 @@ export interface KeywordContext {
   readonly lexicon: ReadonlyMap<string, readonly string[]>
 }
 
+export const STOP_KEYWORD_LABEL = 'stop'
+/** Streaming acoustic stop intents; final ASR is not needed to stop the current turn. */
+export const DEFAULT_STOP_PHRASES = ['停', '停止', '停下', '停下来', '别说了', '别做了'] as const
+
 export function contextFromFiles(modelDir: string): KeywordContext {
   return {
     tokens: loadTokens(join(modelDir, 'tokens.txt')),
@@ -65,6 +69,21 @@ export function keywordLines(phrases: readonly string[], ctx: KeywordContext): s
       lines.push(tokenizeKeyword(text, ctx))
     } catch {
       // One unsupported phrase must not take the other wake words down with it.
+    }
+  }
+  return lines
+}
+
+/** Same pronunciation pipeline as wake words, but one label for the stop intent. */
+export function stopKeywordLines(ctx: KeywordContext, phrases: readonly string[] = DEFAULT_STOP_PHRASES): string[] {
+  const lines: string[] = []
+  for (const phrase of phrases) {
+    const text = phrase.trim()
+    if (!text) continue
+    try {
+      lines.push(tokenizeKeyword(text, ctx, STOP_KEYWORD_LABEL))
+    } catch {
+      // One unsupported stop phrase must not disable the other labels.
     }
   }
   return lines

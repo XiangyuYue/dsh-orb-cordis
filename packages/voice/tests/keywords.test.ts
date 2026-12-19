@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { keywordLines, tokenizeKeyword, type KeywordContext } from '../src/keywords.ts'
+import { keywordLines, stopKeywordLines, tokenizeKeyword, type KeywordContext } from '../src/keywords.ts'
 
 const ctx: KeywordContext = {
   tokens: new Set(['n', 'ǐ', 'h', 'ǎo', 'HH', 'AH0']),
@@ -23,5 +23,12 @@ describe('wake keyword tokens', () => {
   it('rejects a phrase the token set cannot pronounce, but keeps the other lines', () => {
     assert.throws(() => tokenizeKeyword('鱼', ctx), /syllable/)
     assert.deepEqual(keywordLines(['鱼', 'hi'], ctx), ['HH AH0 @hi'])
+  })
+
+  it('uses one stop label for streaming stop phrases', () => {
+    assert.deepEqual(stopKeywordLines(ctx, ['你好', 'hi', '鱼']), [
+      'n ǐ h ǎo @stop',
+      'HH AH0 @stop',
+    ])
   })
 })

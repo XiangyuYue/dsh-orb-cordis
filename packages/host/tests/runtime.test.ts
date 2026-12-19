@@ -655,6 +655,22 @@ describe('ball control socket', { concurrency: 1 }, () => {
     }
   })
 
+  it('reuses the early cancellation when the stop control arrives next', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      client.send({ type: 'prompt', text: '查一下今天的天气' })
+      await waitFor(() => harness.calls.prompt.length === 1)
+      await (harness.runtime as unknown as { onBargeIn(context: { reason: 'keyword', turn: number, speechId: string }): Promise<void> })
+        .onBargeIn({ reason: 'keyword', turn: 1, speechId: 's-stop' })
+      await waitFor(() => harness.calls.cancel.length === 1)
+      await (harness.runtime as unknown as { stopTurn(epoch: number, speechId?: string): Promise<void> }).stopTurn(1, 's-stop')
+      assert.equal(harness.calls.cancel.length, 1, 'stop and the early keyword share the epoch cancellation')
+    } finally {
+      client.socket.destroy()
+    }
+  })
+
   it('keeps the interjection bubble when the new prompt fails', async () => {
     const harness = boot()
     const client = await connect(harness.runtime)
@@ -1787,7 +1803,7 @@ describe('ball control socket', { concurrency: 1 }, () => {
       client.send({ type: 'stop' })
       await waitFor(() => harness.calls.cancel.length === 1)
       client.send({ type: 'prompt', text: '第二' })
-      await waitFor(() => harness.calls.cancel.length === 2)
+      await waitFor(() => harness.calls.cancel.length === 1)
       assert.equal(harness.calls.prompt.length, 1, 'the new prompt waits for the old turn to end')
 
       harness.releaseCancel()

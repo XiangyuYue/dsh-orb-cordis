@@ -495,6 +495,30 @@ describe('voice lifecycle', () => {
     assert.equal(exits, 1, 'the exit callback is idempotent')
   })
 
+  it('consumes a stop intent once and suppresses its late ASR text', () => {
+    const settings = settingsWith()
+    const child = fakeChild()
+    const stops: { speechId?: string, turn?: number }[] = []
+    const prompts: string[] = []
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send() {},
+      open: () => child.link,
+      stopTurn: (context) => { stops.push({ speechId: context?.speechId, turn: context?.turn }) },
+      interject: (text) => { prompts.push(text) },
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    child.emit({ type: 'stop-intent', speechId: 's-stop-1' })
+    child.emit({ type: 'utterance', text: '阿岚，别做了', mode: 'interject', keyword: true, speechId: 's-stop-1' })
+    assert.deepEqual(stops, [{ speechId: 's-stop-1', turn: 1 }])
+    assert.deepEqual(prompts, [], 'the stopped phrase must not become a new command')
+    voice.close()
+  })
+
   it('speaks the part of a settled message that rewrites the streamed text', () => {
     const settings = settingsWith()
     const child = fakeChild()
