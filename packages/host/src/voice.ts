@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { isDismiss, isExplicitStop, isInterject, normalizeUtterance } from '@dsh-orb/voice/dismiss'
+import { isBackchannel, isDismiss, isExplicitStop, isInterject, normalizeUtterance } from '@dsh-orb/voice/dismiss'
 import { createIdle, stepIdle, type IdleClock } from '@dsh-orb/voice/idle'
 import { holdsDevice, listenMode, transcribing, type ListenMode } from '@dsh-orb/voice/listen'
 import {
@@ -94,6 +94,8 @@ const RESTART_LIMIT = 3
 const SLOW_RETRY_MS = 30_000
 /** Let an unstable partial like 停 → 停车场 retract before it cancels work. */
 const PARTIAL_STOP_DEBOUNCE_MS = 250
+/** Ordinary VAD gets a short semantic window; keyword/stop paths do not wait for it. */
+const VAD_BARGE_DEBOUNCE_MS = 200
 
 const VOICE_DEBUG_MARKER = join(tmpdir(), 'dsh-orb-voice-debug.on')
 const VOICE_DEBUG_LOG = join(tmpdir(), 'dsh-orb-voice-debug.log')
@@ -145,6 +147,9 @@ export class VoiceController {
   /** Speech consumed as a stop intent must never come back as a new user prompt. */
   private readonly stoppedSpeechIds = new Set<string>()
   private readonly pendingStops = new Map<string, { text: string, timer: ReturnType<typeof setTimeout> }>()
+  private readonly vadBargeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly vadSpeechTurns = new Map<string, number>()
+  private readonly acceptedBargeSpeechIds = new Set<string>()
   /** Mirrors Orb.turnEpoch because beginTurn is called for every new Orb turn. */
   private voiceTurn = 0
   /** 子进程最近一次采集带不带回声消除。还没收到 mic 时按没有算。 */
@@ -218,6 +223,7 @@ export class VoiceController {
   close(): void {
     this.closing = true
     this.clearPendingStops()
+    this.clearVadBarge()
     this.live = false
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
@@ -538,7 +544,8 @@ export class VoiceController {
       const reason = record?.reason === 'keyword' ? 'keyword' as const : 'vad' as const
       this.activeSpeechTurn ??= this.voiceTurn
       this.trace.mark('barge-in', { speechId, turn: this.activeSpeechTurn, mode: reason })
-      this.apply({ type: 'stop' })
+      if (reason === 'keyword') this.apply({ type: 'stop' })
+      else this.deferVadBarge(speechId)
       this.options.bargeIn?.({ speechId, turn: this.activeSpeechTurn, reason })
       return
     }
@@ -559,6 +566,17 @@ export class VoiceController {
         return
       }
       this.cancelPendingStop(speechId)
+      if (isBackchannel(record.text)) {
+        this.cancelVadBarge(speechId)
+        if (speechId) this.acceptedBargeSpeechIds.delete(speechId)
+        this.trace.mark('backchannel', { speechId, turn: this.activeSpeechTurn, accepted: false })
+        this.setSpeech(false)
+        this.poll()
+        return
+      }
+      const alreadyAccepted = speechId ? this.acceptedBargeSpeechIds.delete(speechId) : false
+      const forcedCommand = alreadyAccepted || this.acceptVadBarge(speechId)
+      if (forcedCommand && speechId) this.acceptedBargeSpeechIds.delete(speechId)
       if (speechId !== this.activeSpeechId) this.activeSpeechTurn = this.voiceTurn
       if (speechId) this.activeSpeechId = speechId
       this.activeSpeechTurn ??= this.voiceTurn
@@ -568,7 +586,7 @@ export class VoiceController {
         this.consumeStopIntent(speechId, 'partial')
         return
       }
-      this.onUtterance(record.text, record.mode, record.keyword === true, speechId, this.activeSpeechTurn)
+      this.onUtterance(record.text, forcedCommand ? 'command' : record.mode, record.keyword === true, speechId, this.activeSpeechTurn)
       return
     }
     if (type === 'partial' && typeof record?.text === 'string') {
@@ -577,6 +595,10 @@ export class VoiceController {
       if (speechId) this.activeSpeechId = speechId
       this.activeSpeechTurn ??= this.voiceTurn
       this.trace.mark('partial', { speechId, turn: this.activeSpeechTurn })
+      if (this.vadSpeechTurns.has(speechId ?? '')) {
+        if (isBackchannel(record.text)) this.cancelVadBargeTimer(speechId)
+        else this.acceptVadBarge(speechId)
+      }
       this.deferPartialStop(speechId, record.text)
       return
     }
@@ -651,6 +673,50 @@ export class VoiceController {
   private clearPendingStops(): void {
     for (const pending of this.pendingStops.values()) clearTimeout(pending.timer)
     this.pendingStops.clear()
+  }
+
+  private deferVadBarge(speechId: string | undefined): void {
+    if (!speechId) return
+    const turn = this.activeSpeechTurn ?? this.voiceTurn
+    this.vadSpeechTurns.set(speechId, turn)
+    this.cancelVadBargeTimer(speechId)
+    const timer = setTimeout(() => {
+      this.vadBargeTimers.delete(speechId)
+      this.acceptVadBarge(speechId)
+    }, VAD_BARGE_DEBOUNCE_MS)
+    timer.unref?.()
+    this.vadBargeTimers.set(speechId, timer)
+  }
+
+  /** True when this VAD phrase is accepted as a command rather than a backchannel. */
+  private acceptVadBarge(speechId: string | undefined): boolean {
+    if (!speechId || this.vadSpeechTurns.get(speechId) !== this.voiceTurn) return false
+    this.cancelVadBargeTimer(speechId)
+    this.vadSpeechTurns.delete(speechId)
+    this.acceptedBargeSpeechIds.add(speechId)
+    this.trace.mark('vad-accepted', { speechId, turn: this.voiceTurn, accepted: true })
+    this.apply({ type: 'stop' })
+    this.poll()
+    return true
+  }
+
+  private cancelVadBargeTimer(speechId: string | undefined): void {
+    if (!speechId) return
+    const timer = this.vadBargeTimers.get(speechId)
+    if (timer) clearTimeout(timer)
+    this.vadBargeTimers.delete(speechId)
+  }
+
+  private cancelVadBarge(speechId: string | undefined): void {
+    this.cancelVadBargeTimer(speechId)
+    if (speechId) this.vadSpeechTurns.delete(speechId)
+  }
+
+  private clearVadBarge(): void {
+    for (const timer of this.vadBargeTimers.values()) clearTimeout(timer)
+    this.vadBargeTimers.clear()
+    this.vadSpeechTurns.clear()
+    this.acceptedBargeSpeechIds.clear()
   }
 
   /**

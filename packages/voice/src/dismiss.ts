@@ -109,6 +109,16 @@ export function isExplicitStop(text: string, wakeWords: readonly string[] = []):
   })
 }
 
+const BACKCHANNELS = new Set([
+  '嗯', '嗯嗯', '嗯哼', '对', '对的', '是', '是的', '好', '好的', '好嘞',
+  '行', '可以', '哦', '噢', '哦哦', '明白', '明白了', '知道了', '收到', '没错', '是呀', '对啊',
+])
+
+/** Exact short acknowledgement; 嗯/好 as a prefix of a real instruction is not one. */
+export function isBackchannel(text: string): boolean {
+  return BACKCHANNELS.has(normalizeUtterance(text))
+}
+
 /**
  * True when the utterance contains any interject keyword, including a toneless
  * pinyin homophone and (for three syllables or more) one wrong non-final syllable.

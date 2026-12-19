@@ -473,7 +473,9 @@ describe('voice lifecycle', () => {
     voice.start()
     child.emit({ type: 'mic', open: true, aec: true })
     voice.beginTurn()
+    voice.noteAssistant('b:1:0:0', '旧任务正在播报。')
     child.emit({ type: 'barge-in', reason: 'keyword', speechId: 's-test-7' })
+    assert.equal(child.sent.filter((item) => item.type === 'stop-speak').length >= 2, true, 'keyword stop does not wait for semantic debounce')
     child.emit({ type: 'utterance', text: '大肥鱼，新任务', mode: 'interject', speechId: 's-test-7' })
     assert.deepEqual(early, [{ speechId: 's-test-7', turn: 1, reason: 'keyword' }])
     assert.deepEqual(heard, [{ text: '大肥鱼，新任务', speechId: 's-test-7', turn: 1 }])
@@ -594,6 +596,54 @@ describe('voice lifecycle', () => {
     assert.equal(stops, 2, 'a final stop need not wait for the partial debounce')
     child.emit({ type: 'utterance', text: '停', mode: 'interject', speechId: 's-final' })
     assert.equal(stops, 2, 'the already-stopped phrase is consumed once')
+    voice.close()
+  })
+
+  it('keeps playback and the turn for a final backchannel', async () => {
+    const settings = settingsWith({ interjectKeyword: '阿岚', wakeWords: ['阿岚'] })
+    const child = fakeChild()
+    const page: VoicePageMessage[] = []
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send: (message) => { page.push(message) },
+      open: () => child.link,
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    child.emit({ type: 'barge-in', reason: 'vad', speechId: 's-ack' })
+    child.emit({ type: 'partial', speechId: 's-ack', text: '嗯' })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    child.emit({ type: 'utterance', text: '嗯', mode: 'interject', speechId: 's-ack' })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(child.sent.filter((item) => item.type === 'stop-speak').length, 1, 'only the new-turn reset stops playback')
+    assert.equal(page.some((message) => message.type === 'voice-prompt'), false, 'a backchannel is not a new command')
+    voice.close()
+  })
+
+  it('does not swallow a real instruction that starts with a backchannel', async () => {
+    const settings = settingsWith({ interjectKeyword: '阿岚', wakeWords: ['阿岚'] })
+    const child = fakeChild()
+    const page: VoicePageMessage[] = []
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send: (message) => { page.push(message) },
+      open: () => child.link,
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    voice.noteAssistant('b:1:0:0', '旧任务正在播报。')
+    child.emit({ type: 'barge-in', reason: 'vad', speechId: 's-command' })
+    child.emit({ type: 'partial', speechId: 's-command', text: '嗯' })
+    child.emit({ type: 'partial', speechId: 's-command', text: '嗯打开记事本' })
+    child.emit({ type: 'utterance', text: '嗯打开记事本', mode: 'interject', speechId: 's-command' })
+    assert.equal(child.sent.filter((item) => item.type === 'stop-speak').length >= 2, true, 'the real command stops playback')
+    assert.equal(page.some((message) => message.type === 'voice-prompt' && message.text === '嗯打开记事本'), true)
     voice.close()
   })
 

@@ -680,15 +680,11 @@ class Engine {
     this.bargeInTimer = setTimeout(() => {
       this.bargeInTimer = undefined
       if (this.player !== player || this.vad?.speaking !== true) return
-      debug('barge-in: user speech stops playback')
+      debug('barge-in: host arbitrates user speech before playback stops')
       const speechId = this.segmentSpeechId
       this.trace.mark('barge-in', { speechId, mode: 'vad' })
-      this.stopSpeak()
-      // 打断之后这句话是直接对它说的，不是背景插话：模式和转写标签都切成 command。
-      // 否则这段音频会带着 interject 标签出去，宿主当它没在叫自己，直接丢掉。
-      this.mode = 'command'
-      this.segmentMode = 'command'
-      this.meter.reset()
+      // VAD alone is not enough to distinguish a backchannel from a new command.
+      // The host briefly arbitrates partial/final text before stopping playback.
       emit({ type: 'barge-in', reason: 'vad', ...(speechId ? { speechId } : {}) })
     }, 250)
     this.bargeInTimer.unref?.()

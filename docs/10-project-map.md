@@ -46,6 +46,7 @@
 - **M1 第一块已装 `0.2.0-dsh.147`**：`VoiceController.voiceTurn` 对齐 Orb epoch；只有关键词 `barge-in` 能提前取消，VAD 仍只停播。`cancelTurnForSpeech()` 按 epoch 复用取消，最终识别不重复取消，过期插话直接丢弃；旧轮 `turn/end` 仍隔开新轮。仲裁 10 例、去重后 625 项相关测试全过，build/pack/install 完成，未自动重启。真实语音基线和「停」快速语义、部分 ASR、工具取消仍未做。
 - **「停」快速通道已装 `0.2.0-dsh.148`**：KWS 新增 6 个停止词的独立 `stop` 标签（真实词表 6/6），子进程发 `stop-intent`，宿主按 `speechId` 吞掉迟到文本，防止停止句再开新轮。停止按钮/退下也复用 epoch 取消；仲裁 11 例、去重后 628 项相关测试全过。真实声学命中/误触发、部分 ASR 和工具取消仍未做；不能把这条声学通道说成部分 ASR。
 - **真正的部分 ASR 已装 `0.2.0-dsh.149`**：新增本地 streaming Zipformer 14M int8（Apache-2.0，模型与 revision 见 `D:\dsh-home\speech-to-text\streaming-zipformer-zh-14M\SOURCE.md`），无需云 Workspace ID。官方 WAV 先出 partial 后出一次 final；`online-child.test.ts` 证明 partial 与原 utterance 共享 VAD speechId。部分文本仅做停止候选，新指令仍由原整段 ASR 决定；`isExplicitStop` 不允许「停车场」误停。部分停止有 250ms 撤回窗（`停 → 停车场` 负例通过），去重后 635 项相关测试全过，build/pack/install 完成，未自动重启。真实语音基线、附和/背景仲裁和工具取消仍未做。
+- **附和语义仲裁已装 `0.2.0-dsh.150`**：普通 VAD 停播交给宿主 200ms 语义窗，关键词/停止仍快速。最终短附和不停播、不取消、不发新轮；部分「嗯」只暂缓，后续「嗯打开记事本」仍按 command。旧 epoch 定时器不得打断新轮。去重后 638 项相关测试全过，build/pack/install 完成，未自动重启。真实麦克风误触发、背景谈话高级判定与工具取消仍待做。
 
 ### 已完成
 
