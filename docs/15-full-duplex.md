@@ -165,6 +165,12 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 中途取消仍走原有 finally 松键保护；预取消的 6 条 HID 路径都验证 `host.calls=[]`。UIA/Windows 共 45 项测试通过，其余去重后 638 项相关测试通过。
 - `screen_watch` 已确认在 `waitForSheet()` 轮询里直接检查 `exec.signal`，最长 60 秒的等待也能被中止。已 build/pack/install，未自动重启；真实 Windows 连续操作与取消时延仍待实测。
 
+**原生密码过滤已做（`0.2.0-dsh.153`，2026-12-19）**：
+
+- `uia-script.ts` 在 `Describe()` 读取 `ValuePattern.Value` 之前检查 `IsPassword`，跳过密码字段的整个子树；`Act()` 再查一次，旧 ref 在控件变成密码框后也返回 `secure_field`，不可读、写或点击。
+- 真实纯 Win32 fixture（普通输入、密码输入、按钮）验证秘密不进入树或动作结果，普通字段写入与按钮读回正常。UIA/Windows/真实隐私共 46 项测试通过，其余去重后 638 项相关测试通过。
+- 已 build/pack/install，未自动重启。密码字段截图遮罩是另一条链，不能由控件树不泄露推出截图已脱敏。
+
 ### M4：可选实时模型后端
 
 - 只有 M1–M3 的控制面可验证后，才评估 Gemini Live 等后端是否带来额外收益。

@@ -387,6 +387,15 @@ namespace DshOrbUia
       const int MAX_RUN = 6;
       while (child != null && !st.Stopped)
       {
+        // Never read Name/ValuePattern or descendants of a password field.
+        bool secure = false;
+        try { secure = child.Current.IsPassword; } catch { }
+        if (secure)
+        {
+          try { child = walker.GetNextSibling(child); }
+          catch { break; }
+          continue;
+        }
         if (st.Sw.ElapsedMilliseconds > 6000 || st.Visited > 8000)
         {
           st.Truncated = true;
@@ -530,6 +539,11 @@ namespace DshOrbUia
       string elName = "";
       string elType = "";
       try { elName = Clean(el.Current.Name, 80); elType = TypeName(el.Current.ControlType); } catch { }
+      try
+      {
+        if (el.Current.IsPassword) return Err(id, "secure_field", "密码字段不可读、不可写，也不可点击。");
+      }
+      catch { }
 
       string done = "";
       try

@@ -191,5 +191,8 @@ describe('uia helper script asset', () => {
     expect(UIA_HELPER_SCRIPT).toContain('[DshOrbUia.Engine]::Act(')
     expect(UIA_HELPER_SCRIPT).toContain('[Console]::Out.WriteLine($resp)')
     expect(UIA_HELPER_SCRIPT).toContain('InvokePattern.Pattern.ProgrammaticName')
+    expect(UIA_HELPER_SCRIPT).toContain('child.Current.IsPassword')
+    expect(UIA_HELPER_SCRIPT).toContain('el.Current.IsPassword')
+    expect(UIA_HELPER_SCRIPT).toContain('secure_field')
   })
 })

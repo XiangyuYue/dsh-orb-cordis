@@ -49,6 +49,7 @@
 - **附和语义仲裁已装 `0.2.0-dsh.150`**：普通 VAD 停播交给宿主 200ms 语义窗，关键词/停止仍快速。最终短附和不停播、不取消、不发新轮；部分「嗯」只暂缓，后续「嗯打开记事本」仍按 command。旧 epoch 定时器不得打断新轮。去重后 638 项相关测试全过，build/pack/install 完成，未自动重启。真实麦克风误触发、背景谈话高级判定与工具取消仍待做。
 - **UIA 取消已装 `0.2.0-dsh.151`**：`ui_tree` / `ui_act` 接收 Agent AbortSignal；排队取消不再启动，执行中取消杀 UIA 助手并阻断后续排队。返回 `aborted` + `completionUnknown`，明确 COM 动作可能已完成，必须重读窗口，不能当成回滚。UIA 16 例与去重后 638 项相关测试全过，build/pack/install 完成，未自动重启。真实取消时延和其他 HID 路径仍待做。
 - **HID 预取消守卫已装 `0.2.0-dsh.152`**：点击/文字/滚动/热键/长按/拖拽在入口先查 AbortSignal，已取消时不再移动指针、切前台或按键；中途取消仍 finally 松键。`screen_watch` 轮询也直接响应 exec.signal。UIA/Windows 45 例与去重后 638 项相关测试全过，build/pack/install 完成，未自动重启。真实连续操作与取消时延仍待实测。
+- **UIA 原生密码过滤已装 `0.2.0-dsh.153`**：`Describe()` 读值前跳过密码子树，`Act()` 对密码 ref 返回 `secure_field`。真实 Win32 密码窗验证秘密不入树/结果，普通写入和按钮读回正常；UIA/Windows/隐私 46 例与去重后 638 项相关测试全过，build/pack/install 完成，未自动重启。截图遮罩是另一条链，不能宣称截图已脱敏。
 
 ### 已完成
 
