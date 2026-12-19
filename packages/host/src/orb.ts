@@ -46,7 +46,7 @@ import { moveToOsTrash, osTrashAvailable } from './os-trash.ts'
 import { refreshModelFallback } from './model-defaults.ts'
 import { openMainWindow } from './open-main.ts'
 import { isDesktopHost, isTccRight, TccMonitor, type TccRight, type TccStatus } from './tcc.ts'
-import { openVoiceChild, VoiceController } from './voice.ts'
+import { openVoiceChild, VoiceController, type VoiceBargeContext, type VoiceIntentContext } from './voice.ts'
 import { VoiceTrace } from '@dsh-orb/voice/trace'
 import { officialAsrFrom, VoiceDownloads } from './voice-download.ts'
 import { voicePresence } from './voice-models.ts'
@@ -424,6 +424,8 @@ export class OrbRuntime {
   private turnEpoch = 0
   private turnSpeechId: string | undefined
   private readonly voiceTrace = new VoiceTrace('orb')
+  /** One cancellation per epoch. An early keyword and its final ASR reuse this promise. */
+  private turnCancel: { epoch: number, promise: Promise<void> } | undefined
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
   private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[]; speechId?: string } | undefined
   /** Steps whose first tool-call delta already told voice that the preceding text was mid-turn. */
@@ -602,6 +604,7 @@ export class OrbRuntime {
       send: (message) => this.broadcast(message),
       open: () => openVoiceChild(),
       interject: (text, context) => { void this.onInterject(text, context) },
+      bargeIn: (context) => { void this.onBargeIn(context) },
       stopTurn: (context) => {
         if (!this.turnRunning) return
         const epoch = this.turnEpoch
@@ -1295,7 +1298,11 @@ export class OrbRuntime {
    * 一句最新的用户命令：停掉旧轮和旧语音，等旧轮真正结束后，把这句话当成新消息另起一轮。
    * 打字、语音命令和插话都走这里；旧轮还在跑时不能立刻开始下一轮（官方要求同一会话只有一轮）。
    */
-  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = [], speechId?: string): Promise<void> {
+  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = [], speechId?: string, speechTurn?: number): Promise<void> {
+    if (speechTurn !== undefined && speechTurn !== this.turnEpoch) {
+      this.voiceTrace.mark('stale-interject', { speechId, turn: speechTurn, outcome: 'dropped' })
+      return
+    }
     // The latest command wins while the old turn is being stopped.
     this.settlePendingPrompt()
     this.voice.activity()
@@ -1311,31 +1318,71 @@ export class OrbRuntime {
     // remaining old-turn text stays muted until beginTurn rebuilds the queue.
     this.voice.prepareNewTurn()
     try {
-      this.voiceTrace.mark('cancel-request', { speechId, turn: this.turnEpoch })
-      await this.ctx.sessionController.cancel({ sessionId: pending.sessionId })
-      this.voiceTrace.mark('cancel-return', { speechId, turn: this.turnEpoch, outcome: 'ok' })
-      // The official cancel aborts the current step; turn/end lands after in-flight tools
-      // settle. Drain once now so the normal 400 ms transcript poll is not the floor.
-      this.drain()
+      await this.cancelTurnForSpeech(speechId)
     } catch (error) {
       // A newer command, a stop, or a turn/end may have replaced this one already.
       if (this.pendingPrompt !== pending) return
       this.pendingPrompt = undefined
       this.dropBlock(key)
       this.voice.resumeAfterInterjectFailure()
-      this.voiceTrace.mark('cancel-return', { speechId, turn: this.turnEpoch, outcome: 'error' })
       const message = error instanceof Error ? error.message : String(error)
       console.error(`dsh-orb: prompt cancel failed: ${message}`)
       this.status(message)
     }
   }
 
-  private async onInterject(text: string, context: { speechId?: string } = {}): Promise<void> {
+  private async onInterject(text: string, context: VoiceIntentContext = {}): Promise<void> {
     const trimmed = text.trim()
     if (!trimmed) return
+    if (context.turn !== undefined && context.turn !== this.turnEpoch) {
+      this.voiceTrace.mark('stale-interject', { speechId: context.speechId, turn: context.turn, outcome: 'dropped' })
+      return
+    }
     const key = `user:${randomUUID()}`
     this.block(key, 'user', trimmed, false, 'set')
-    await this.preempt(trimmed, key, [], context.speechId)
+    await this.preempt(trimmed, key, [], context.speechId, context.turn)
+  }
+
+  /** Only an acoustic keyword cancels before the final utterance; ordinary speech just ducks TTS. */
+  private async onBargeIn(context: VoiceBargeContext): Promise<void> {
+    if (context.reason !== 'keyword' || !this.turnRunning) return
+    if (context.turn !== undefined && context.turn !== this.turnEpoch) {
+      this.voiceTrace.mark('stale-barge-in', { speechId: context.speechId, turn: context.turn, outcome: 'dropped' })
+      return
+    }
+    try {
+      await this.cancelTurnForSpeech(context.speechId)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      console.error(`dsh-orb: early cancel failed: ${message}`)
+      this.status(message)
+    }
+  }
+
+  private cancelTurnForSpeech(speechId?: string): Promise<void> {
+    const epoch = this.turnEpoch
+    const existing = this.turnCancel
+    if (existing?.epoch === epoch) {
+      this.voiceTrace.mark('cancel-reuse', { speechId, turn: epoch })
+      return existing.promise
+    }
+    const sessionId = this.sessionId
+    if (!this.turnRunning || sessionId === undefined) return Promise.resolve()
+    this.voiceTrace.mark('cancel-request', { speechId, turn: epoch })
+    const promise = (async () => {
+      try {
+        await this.ctx.sessionController.cancel({ sessionId })
+        this.voiceTrace.mark('cancel-return', { speechId, turn: epoch, outcome: 'ok' })
+        // The official cancel aborts the current step; turn/end lands after in-flight tools
+        // settle. Drain once now so the normal 400 ms transcript poll is not the floor.
+        this.drain()
+      } catch (error) {
+        this.voiceTrace.mark('cancel-return', { speechId, turn: epoch, outcome: 'error' })
+        throw error
+      }
+    })()
+    this.turnCancel = { epoch, promise }
+    return promise
   }
 
   /** Start the command waiting for the old turn's turn/end. */
@@ -2424,6 +2471,7 @@ export class OrbRuntime {
 
   private beginTurn(speechId?: string): void {
     this.turnEpoch += 1
+    this.turnCancel = undefined
     this.turnSpeechId = speechId
     this.voiceTrace.mark('turn-begin', { speechId, turn: this.turnEpoch })
     this.turnRunning = true

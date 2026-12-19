@@ -684,7 +684,7 @@ class Engine {
       this.mode = 'command'
       this.segmentMode = 'command'
       this.meter.reset()
-      emit({ type: 'barge-in', ...(speechId ? { speechId } : {}) })
+      emit({ type: 'barge-in', reason: 'vad', ...(speechId ? { speechId } : {}) })
     }, 250)
     this.bargeInTimer.unref?.()
   }
@@ -1101,7 +1101,7 @@ class Engine {
         this.stopSpeak()
         this.mode = 'command'
         this.segmentMode = 'command'
-        emit({ type: 'barge-in', ...(speechId ? { speechId } : {}) })
+        emit({ type: 'barge-in', reason: 'keyword', ...(speechId ? { speechId } : {}) })
       }
       if (this.vad?.speaking !== true) continue
       if (!this.armedKeyword) debug(`kws armed label=${label} mode=${this.mode}`)

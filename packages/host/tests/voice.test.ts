@@ -459,21 +459,24 @@ describe('voice lifecycle', () => {
   it('keeps one speech id from the audio edge through the interjection callback', () => {
     const settings = settingsWith()
     const child = fakeChild()
-    const heard: { text: string, speechId?: string }[] = []
+    const heard: { text: string, speechId?: string, turn?: number }[] = []
+    const early: { speechId?: string, turn?: number, reason?: string }[] = []
     const voice = new VoiceController({
       settings: () => settings,
       presence: () => ({ wake: true, asr: true, tts: true }),
       now: () => 0,
       send() {},
       open: () => child.link,
-      interject: (text, context) => { heard.push({ text, speechId: context?.speechId }) },
+      interject: (text, context) => { heard.push({ text, speechId: context?.speechId, turn: context?.turn }) },
+      bargeIn: (context) => { early.push(context) },
     })
     voice.start()
     child.emit({ type: 'mic', open: true, aec: true })
     voice.beginTurn()
-    child.emit({ type: 'barge-in', speechId: 's-test-7' })
+    child.emit({ type: 'barge-in', reason: 'keyword', speechId: 's-test-7' })
     child.emit({ type: 'utterance', text: '大肥鱼，新任务', mode: 'interject', speechId: 's-test-7' })
-    assert.deepEqual(heard, [{ text: '大肥鱼，新任务', speechId: 's-test-7' }])
+    assert.deepEqual(early, [{ speechId: 's-test-7', turn: 1, reason: 'keyword' }])
+    assert.deepEqual(heard, [{ text: '大肥鱼，新任务', speechId: 's-test-7', turn: 1 }])
     voice.close()
   })
 

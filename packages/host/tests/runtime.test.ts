@@ -537,13 +537,119 @@ describe('ball control socket', { concurrency: 1 }, () => {
 
       await interject('大肥鱼，第一句')
       await interject('大肥鱼，第二句')
-      await waitFor(() => harness.calls.cancel.length === 2)
+      await waitFor(() => harness.calls.cancel.length === 1)
       await waitFor(() => client.messages.some((message) => message.type === 'block-drop'))
       assert.equal(harness.calls.prompt.length, before)
 
       harness.inject(sessionId, { type: 'turn/end', seq: 1, data: { turn: 1 } })
       await waitFor(() => harness.calls.prompt.length === before + 1)
       assert.equal(harness.calls.prompt.at(-1)?.content?.[0]?.text, '大肥鱼，第二句')
+    } finally {
+      client.socket.destroy()
+    }
+  })
+
+  it('cancels early only for a keyword and reuses that cancellation for the final utterance', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      client.send({ type: 'prompt', text: '查一下今天的天气' })
+      await waitFor(() => harness.calls.prompt.length === 1)
+      const sessionId = harness.calls.prompt[0]?.sessionId
+      assert.ok(sessionId)
+      const before = harness.calls.prompt.length
+      const barge = (context: { reason: 'keyword' | 'vad', turn: number, speechId: string }) =>
+        (harness.runtime as unknown as { onBargeIn(context: typeof context): Promise<void> }).onBargeIn(context)
+
+      await barge({ reason: 'vad', turn: 1, speechId: 's1' })
+      assert.equal(harness.calls.cancel.length, 0, 'ordinary speech only stops playback')
+      await barge({ reason: 'keyword', turn: 1, speechId: 's1' })
+      await waitFor(() => harness.calls.cancel.length === 1)
+      assert.equal(harness.calls.prompt.length, before, 'the early cancel still waits for turn/end')
+
+      await (harness.runtime as unknown as { onInterject(text: string, context: { turn: number, speechId: string }): Promise<void> })
+        .onInterject('阿岚，改查明天', { turn: 1, speechId: 's1' })
+      assert.equal(harness.calls.cancel.length, 1, 'the final ASR must not cancel twice')
+      assert.equal(harness.calls.prompt.length, before)
+      harness.inject(sessionId, { type: 'turn/end', seq: 1, data: { turn: 1 } })
+      await waitFor(() => harness.calls.prompt.length === before + 1)
+      assert.equal(harness.calls.prompt.at(-1)?.content?.[0]?.text, '阿岚，改查明天')
+    } finally {
+      client.socket.destroy()
+    }
+  })
+
+  it('drops a late utterance instead of cancelling the newer turn', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      client.send({ type: 'prompt', text: '第一个任务' })
+      await waitFor(() => harness.calls.prompt.length === 1)
+      const first = harness.calls.prompt[0]?.sessionId
+      assert.ok(first)
+      harness.inject(first, { type: 'turn/end', seq: 1, data: { turn: 1 } })
+      await waitFor(() => client.messages.some((message) => message.type === 'turn' && message.running === false))
+
+      client.send({ type: 'prompt', text: '第二个任务' })
+      await waitFor(() => harness.calls.prompt.length === 2)
+      const cancelsBeforeLate = harness.calls.cancel.length
+      await (harness.runtime as unknown as { onInterject(text: string, context: { turn: number, speechId: string }): Promise<void> })
+        .onInterject('迟到的第一句', { turn: 1, speechId: 'old-speech' })
+      await (harness.runtime as unknown as { onBargeIn(context: { reason: 'keyword', turn: number, speechId: string }): Promise<void> })
+        .onBargeIn({ reason: 'keyword', turn: 1, speechId: 'old-speech' })
+      assert.equal(harness.calls.cancel.length, cancelsBeforeLate, 'an old speech must not cancel the new epoch')
+      assert.equal(harness.calls.prompt.length, 2)
+      assert.equal(client.messages.some((message) => message.type === 'block' && message.text === '迟到的第一句'), false)
+    } finally {
+      client.socket.destroy()
+    }
+  })
+
+  it('does not retry a failed early cancellation when the final utterance arrives', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      client.send({ type: 'prompt', text: '查一下今天的天气' })
+      await waitFor(() => harness.calls.prompt.length === 1)
+      const before = harness.calls.prompt.length
+      harness.failCancel(new Error('cancel refused'))
+      await (harness.runtime as unknown as { onBargeIn(context: { reason: 'keyword', turn: number, speechId: string }): Promise<void> })
+        .onBargeIn({ reason: 'keyword', turn: 1, speechId: 's-fail' })
+      await waitFor(() => harness.calls.cancel.length === 1)
+      const mark = client.messages.length
+      await (harness.runtime as unknown as { onInterject(text: string, context: { turn: number, speechId: string }): Promise<void> })
+        .onInterject('阿岚，改查明天', { turn: 1, speechId: 's-fail' })
+      await waitFor(() => client.messages.slice(mark).some((message) => message.type === 'block-drop'))
+      assert.equal(harness.calls.cancel.length, 1)
+      assert.equal(harness.calls.prompt.length, before)
+    } finally {
+      client.socket.destroy()
+    }
+  })
+
+  it('also drops a late utterance after the newer turn has already finished', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      client.send({ type: 'prompt', text: '第一个任务' })
+      await waitFor(() => harness.calls.prompt.length === 1)
+      const first = harness.calls.prompt[0]?.sessionId
+      assert.ok(first)
+      harness.inject(first, { type: 'turn/end', seq: 1, data: { turn: 1 } })
+      await waitFor(() => client.messages.some((message) => message.type === 'turn' && message.running === false))
+      client.send({ type: 'prompt', text: '第二个任务' })
+      await waitFor(() => harness.calls.prompt.length === 2)
+      const second = harness.calls.prompt[1]?.sessionId
+      assert.ok(second)
+      harness.inject(second, { type: 'turn/end', seq: 2, data: { turn: 2 } })
+      await waitFor(() => client.messages.filter((message) => message.type === 'turn' && message.running === false).length >= 2)
+      const cancelsBeforeLate = harness.calls.cancel.length
+
+      await (harness.runtime as unknown as { onInterject(text: string, context: { turn: number, speechId: string }): Promise<void> })
+        .onInterject('新回合结束后才识别完的旧话', { turn: 1, speechId: 'old-speech' })
+      assert.equal(harness.calls.cancel.length, cancelsBeforeLate)
+      assert.equal(harness.calls.prompt.length, 2)
+      assert.equal(client.messages.some((message) => message.type === 'block' && message.text === '新回合结束后才识别完的旧话'), false)
     } finally {
       client.socket.destroy()
     }
