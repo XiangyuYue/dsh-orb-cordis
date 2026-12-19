@@ -198,6 +198,26 @@ describe('windows desktop backend', () => {
     expect(host.calls.at(-1)).toBe('clip-restore:13')
   })
 
+  it('posts no new input when the caller is already aborted', async () => {
+    const screen = { index: 0, bounds, scale: 1 }
+    const actions = [
+      (backend: ReturnType<typeof createWindowsDesktopBackend>, signal: AbortSignal) => backend.click({ screen, position: [0, 0], button: 'left', count: 1 }, signal),
+      (backend: ReturnType<typeof createWindowsDesktopBackend>, signal: AbortSignal) => backend.typeText({ screen, position: [0, 0], text: 'x', replace: true, submit: false }, signal),
+      (backend: ReturnType<typeof createWindowsDesktopBackend>, signal: AbortSignal) => backend.scroll({ screen, position: [0, 0], direction: 'down', scrollLevel: 2 }, signal),
+      (backend: ReturnType<typeof createWindowsDesktopBackend>, signal: AbortSignal) => backend.hotkey({ keys: ['ctrl', 'c'] }, signal),
+      (backend: ReturnType<typeof createWindowsDesktopBackend>, signal: AbortSignal) => backend.longPress({ screen, position: [0, 0], durationSeconds: 1 }, signal),
+      (backend: ReturnType<typeof createWindowsDesktopBackend>, signal: AbortSignal) => backend.drag({ startScreen: screen, startPosition: [0, 0], endScreen: screen, endPosition: [1, 1] }, signal),
+    ]
+    for (const act of actions) {
+      const host = ops()
+      const backend = createWindowsDesktopBackend(host)
+      const controller = new AbortController()
+      controller.abort()
+      await expect(act(backend, controller.signal)).rejects.toThrow()
+      expect(host.calls).toEqual([])
+    }
+  })
+
   it('puts every saved clipboard format back after a paste', async () => {
     // CF_UNICODETEXT, CF_DIB, and CF_HDROP: a copied image or file list survives input_text.
     const saved = {

@@ -159,6 +159,12 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 取消返回 `code:'aborted'`、`cancelled:true`、`completionUnknown:true`。COM 动作可能已经发生，杀死助手不是回滚，模型必须重新读取目标窗口状态。
 - 新增预取消、执行中取消、排队取消、signal 转发等 16 项 UIA 测试；其余去重后 638 项相关测试通过，build/pack/install 完成，未自动重启。真实工具取消时延和其他 HID 路径仍需后续验收。
 
+**HID 入口也堵住取消前输入（`0.2.0-dsh.152`，2026-12-19）**：
+
+- 点击、文字输入、滚动、热键、长按、拖拽在入口处先 `throwIfAborted()`：调用前已取消时不再移动指针、切前台或按键。
+- 中途取消仍走原有 finally 松键保护；预取消的 6 条 HID 路径都验证 `host.calls=[]`。UIA/Windows 共 45 项测试通过，其余去重后 638 项相关测试通过。
+- `screen_watch` 已确认在 `waitForSheet()` 轮询里直接检查 `exec.signal`，最长 60 秒的等待也能被中止。已 build/pack/install，未自动重启；真实 Windows 连续操作与取消时延仍待实测。
+
 ### M4：可选实时模型后端
 
 - 只有 M1–M3 的控制面可验证后，才评估 Gemini Live 等后端是否带来额外收益。

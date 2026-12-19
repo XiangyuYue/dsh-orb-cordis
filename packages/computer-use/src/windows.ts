@@ -421,10 +421,12 @@ async function clickAt(
   point: { x: number; y: number },
   signal: AbortSignal,
 ): Promise<void> {
+  signal.throwIfAborted()
   ops.movePointer(point.x, point.y)
   await delay(POINTER_MOVE_SETTLE_MS, signal)
   assertPointInput(ops, point)
   for (let index = 0; index < count; index += 1) {
+    signal.throwIfAborted()
     ops.mouseButton(button, true)
     // A press always gets its release: the hold delay rejects on abort, and a button left
     // down would turn the next click into a drag.
@@ -442,6 +444,7 @@ async function chord(
   keys: readonly PostedKey[],
   signal: AbortSignal,
 ): Promise<void> {
+  signal.throwIfAborted()
   const modifiers = keys.filter(key => MODIFIER_VKS.has(key.vk))
   const rest = keys.filter(key => !MODIFIER_VKS.has(key.vk))
   const pressed: PostedKey[] = []
@@ -472,6 +475,7 @@ async function withHeldKeys<T>(
   signal: AbortSignal,
   run: () => Promise<T>,
 ): Promise<T> {
+  signal.throwIfAborted()
   const pressed: PostedKey[] = []
   try {
     for (const key of keys) {
@@ -570,6 +574,7 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
       const host = await use()
       const point = pointOf(input.position, input.screen)
       const abort = liveSignal(signal)
+      abort.throwIfAborted()
       // 目标不在最前时点击会被遮挡者吃掉，先把它推到前台；推不动就明确报错。
       restoreClickFocus(host, input.screen)
       const modifiers = (input.modifiers ?? []).map(postedKey)
@@ -585,6 +590,7 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
     async typeText(input: TypeInput, signal) {
       const host = await use()
       const abort = liveSignal(signal)
+      abort.throwIfAborted()
       // 打字是「先点一下定位、再粘贴」，那一下同样会被遮挡者吃掉。
       restoreClickFocus(host, input.screen)
       await clickAt(host, 'left', 1, pointOf(input.position, input.screen), abort)
@@ -612,6 +618,7 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
       assertPointInput(host, point)
       const abort = liveSignal(signal)
       const step = (input.direction === 'up' ? 1 : -1) * SCROLL_NOTCH
+      abort.throwIfAborted()
       for (let index = 0; index < input.scrollLevel; index += 1) {
         host.scrollWheel(point.x, point.y, step)
         await delay(SCROLL_STEP_MS, abort)
@@ -633,6 +640,7 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
       const host = await use()
       const point = pointOf(input.position, input.screen)
       const abort = liveSignal(signal)
+      abort.throwIfAborted()
       host.movePointer(point.x, point.y)
       await delay(POINTER_MOVE_SETTLE_MS, abort)
       assertPointInput(host, point)
@@ -649,6 +657,7 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
       const start = pointOf(input.startPosition, input.startScreen)
       const end = pointOf(input.endPosition, input.endScreen)
       const abort = liveSignal(signal)
+      abort.throwIfAborted()
       host.movePointer(start.x, start.y)
       await delay(POINTER_MOVE_SETTLE_MS, abort)
       assertPointInput(host, start)
