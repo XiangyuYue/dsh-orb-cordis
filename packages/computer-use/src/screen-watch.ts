@@ -456,9 +456,16 @@ export async function withWatchDeadline<T>(
     }
     const timer = setTimeout(() => { stop(new ScreenWatchDeadlineError()) }, Math.max(0, deadline - Date.now()))
     timer.unref?.()
-    if (signal.aborted) onAbort()
-    else signal.addEventListener('abort', onAbort, { once: true })
-    void run().then(
+    if (signal.aborted) {
+      onAbort()
+      return
+    }
+    if (deadline <= Date.now()) {
+      stop(new ScreenWatchDeadlineError())
+      return
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void Promise.resolve().then(run).then(
       value => { finish(resolve, value) },
       (error: unknown) => { finish(reject, error) },
     )

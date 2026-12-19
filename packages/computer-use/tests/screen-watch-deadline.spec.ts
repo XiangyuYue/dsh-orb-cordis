@@ -30,6 +30,17 @@ describe('screen_watch total deadline', () => {
     expect(stop).toHaveBeenCalledOnce()
   })
 
+  it('never starts work after a pre-existing cancel or an expired queue budget', async () => {
+    const controller = new AbortController()
+    controller.abort(new Error('already cancelled'))
+    const run = vi.fn(async () => 'unexpected')
+    const stop = vi.fn()
+    await expect(withWatchDeadline(Date.now() + 1000, controller.signal, run, stop)).rejects.toThrow('already cancelled')
+    await expect(withWatchDeadline(Date.now() - 1, new AbortController().signal, run, stop)).rejects.toBeInstanceOf(ScreenWatchDeadlineError)
+    expect(run).not.toHaveBeenCalled()
+    expect(stop).toHaveBeenCalledTimes(2)
+  })
+
   it('does not leave a timer that can kill a later capture after success', async () => {
     vi.useFakeTimers()
     const stop = vi.fn()
