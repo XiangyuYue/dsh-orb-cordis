@@ -419,6 +419,52 @@ function round1(value: number): number {
   return Math.round(value * 10) / 10
 }
 
+export class ScreenWatchDeadlineError extends Error {
+  constructor() {
+    super('看屏幕超过总时限，已停止采集；请缩短 seconds 或降低 quality 后重试。')
+    this.name = 'ScreenWatchDeadlineError'
+  }
+}
+
+/**
+ * Bound the whole tool call, not only the frame wait. Password inspection and attachment saving
+ * must share the same budget as ffmpeg startup/capture; a stalled stage stops the owned capture
+ * instead of leaving the model waiting for minutes. The original seconds clock starts before the
+ * serial queue, so a queued call also spends its own budget rather than getting a fresh timeout.
+ */
+export async function withWatchDeadline<T>(
+  deadline: number,
+  signal: AbortSignal,
+  run: () => Promise<T>,
+  onTimeout: () => void = stopCapture,
+): Promise<T> {
+  return await new Promise<T>((resolve, reject) => {
+    let settled = false
+    const finish = (callback: (value: any) => void, value: any): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      callback(value)
+    }
+    const stop = (error: unknown): void => {
+      try { onTimeout() } catch { /* Cleanup failure must not replace the real timeout/abort. */ }
+      finish(reject, error)
+    }
+    const onAbort = (): void => {
+      stop(signal.reason instanceof Error ? signal.reason : new Error('看屏幕已取消。'))
+    }
+    const timer = setTimeout(() => { stop(new ScreenWatchDeadlineError()) }, Math.max(0, deadline - Date.now()))
+    timer.unref?.()
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+    void run().then(
+      value => { finish(resolve, value) },
+      (error: unknown) => { finish(reject, error) },
+    )
+  })
+}
+
 function summary(value: WatchValue): string {
   const frames = value.frames ?? []
   const waited = ((value.waitedMs ?? 0) / 1000).toFixed(1)
@@ -435,7 +481,8 @@ function summary(value: WatchValue): string {
 const DESCRIPTION = 'Watch the screen for a while and return ONE picture made of the frames where the '
   + 'picture changed: left to right, top to bottom, and the last cell is the newest. '
   + 'Use it when the user asks you to look at the screen, watch something with them, or check what is on it now. '
-  + 'The call BLOCKS until it has a picture (up to `seconds`, default 20, max 60), so call it at most once per turn. '
+  + 'The call BLOCKS until it has a picture. The WHOLE call, including startup, safety checks and saving, '
+  + 'has a hard cap of `seconds` (default 20, max 60), so call it at most once per turn. '
   + 'A one-cell picture means the screen barely changed.'
 
 export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryUiaSecureRegions): void {
@@ -519,7 +566,7 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
       const seconds = normalizeSeconds(args.seconds)
       const quality = normalizeQuality(args.quality)
       const deadline = Date.now() + seconds * 1000
-      return serialize(async (): Promise<WatchValue> => {
+      return serialize(async (): Promise<WatchValue> => withWatchDeadline(deadline, exec.signal, async (): Promise<WatchValue> => {
         disarmIdleStop()
         try {
           // This path produces a full-desktop contact sheet, not a masked window
@@ -567,7 +614,7 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
           // 这一次看完了，重新开始计空闲。
           if (capture !== null) armIdleStop()
         }
-      })
+      }).catch((error: unknown): WatchValue => ({ ok: false, error: describe(error) })))
     },
   }))
 }

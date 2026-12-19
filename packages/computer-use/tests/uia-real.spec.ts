@@ -216,7 +216,7 @@ describe('real Windows UIA privacy and action readback', () => {
         attachments: { saveImage: async () => { saves += 1 } },
       }
       applyScreenWatch(ctx as any)
-      const result = await tools[0].execute({ seconds: 1 }, { signal: new AbortController().signal })
+      const result = await tools[0].execute({ seconds: 2 }, { signal: new AbortController().signal })
       expect(result).toMatchObject({ ok: false })
       expect(result.error).toContain('密码输入框')
       expect(saves).toBe(0)
