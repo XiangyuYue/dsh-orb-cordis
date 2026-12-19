@@ -24,11 +24,13 @@ import { isRecoverableSpeakerError } from './speaker.ts'
 import { DEFAULT_TTS_VOLUME, scaledSample } from './volume.ts'
 import { captureBinary, CpalCapture, NativeCapture, type CaptureSource } from './capture.ts'
 import { type VoiceSettings } from './settings.ts'
+import { VoiceTrace } from './trace.ts'
 
 /** 云端识别失败过一次之后，这一句改走本机模型重解。 */
 interface Job {
   samples: Float32Array
   mode: ListenMode
+  speechId: string
   from: number
   to: number
   keyword: boolean
@@ -300,9 +302,12 @@ class Engine {
   private jobs: Job[] = []
   private decoding = false
   private jobId = 0
-  private readonly pending = new Map<number, { mode: ListenMode, from: number, to: number, keyword: boolean }>()
+  private readonly pending = new Map<number, { mode: ListenMode, speechId: string, from: number, to: number, keyword: boolean }>()
   /** The mode at the moment this utterance opened. command and interject share one segment. */
   private segmentMode: ListenMode = 'off'
+  /** Correlates this VAD phrase with ASR, host intent and the resulting Agent turn. */
+  private segmentSpeechId: string | undefined
+  private readonly trace = new VoiceTrace('child')
   private capture: CaptureSource | undefined
   /** False until the host's first listen, so a restart during a question card does not flash the mic. */
   private hostDevice = false
@@ -671,13 +676,15 @@ class Engine {
       this.bargeInTimer = undefined
       if (this.player !== player || this.vad?.speaking !== true) return
       debug('barge-in: user speech stops playback')
+      const speechId = this.segmentSpeechId
+      this.trace.mark('barge-in', { speechId, mode: 'vad' })
       this.stopSpeak()
       // 打断之后这句话是直接对它说的，不是背景插话：模式和转写标签都切成 command。
       // 否则这段音频会带着 interject 标签出去，宿主当它没在叫自己，直接丢掉。
       this.mode = 'command'
       this.segmentMode = 'command'
       this.meter.reset()
-      emit({ type: 'barge-in' })
+      emit({ type: 'barge-in', ...(speechId ? { speechId } : {}) })
     }, 250)
     this.bargeInTimer.unref?.()
   }
@@ -691,6 +698,14 @@ class Engine {
     const player = this.player
     this.player = undefined
     this.ring.clear()
+    if (player || armed) {
+      this.trace.mark('playback-stop', {
+        speechId: this.segmentSpeechId,
+        playbackId: player === undefined ? armed?.id : undefined,
+        hadPlayer: player !== undefined,
+        hadArmed: armed !== undefined,
+      })
+    }
     if (player) player.stop()
     else if (armed) emit({ type: 'playback', id: armed.id, phase: 'end', stopped: true })
   }
@@ -1081,10 +1096,12 @@ class Engine {
       // 这条路径是「叫它名字就能打断」，和 VAD 那条「随便说话就能打断」互补。
       if (this.player !== undefined && this.settings?.bargeIn !== false) {
         debug(`kws interject stops playback label=${label}`)
+        const speechId = this.segmentSpeechId
+        this.trace.mark('barge-in', { speechId, mode: 'keyword' })
         this.stopSpeak()
         this.mode = 'command'
         this.segmentMode = 'command'
-        emit({ type: 'barge-in' })
+        emit({ type: 'barge-in', ...(speechId ? { speechId } : {}) })
       }
       if (this.vad?.speaking !== true) continue
       if (!this.armedKeyword) debug(`kws armed label=${label} mode=${this.mode}`)
@@ -1216,7 +1233,13 @@ class Engine {
           debug: 0,
         }, 31.5)
         this.vad = new VadEar(detector, 0.3, silence, (open) => {
-          if (open) this.segmentMode = this.mode
+          if (open) {
+            this.segmentMode = this.mode
+            this.segmentSpeechId = this.trace.nextSpeechId()
+            this.trace.mark('vad-open', { speechId: this.segmentSpeechId, mode: this.mode })
+          } else {
+            this.trace.mark('vad-close', { speechId: this.segmentSpeechId, mode: this.segmentMode })
+          }
           debug(`vad open=${open} mode=${this.mode} segment=${this.segmentMode}`)
           this.watchBargeIn(open)
           emit({ type: 'speech', open })
@@ -1301,6 +1324,7 @@ class Engine {
     const copy = new Float32Array(samples)
     this.recordSegment(copy)
     const mode = transcribing(this.segmentMode) ? this.segmentMode : this.mode
+    const speechId = this.segmentSpeechId ?? this.trace.nextSpeechId()
     const keyword = this.armedKeyword
     this.armedKeyword = false
     debug(`segment mode=${mode} samples=${copy.length} keyword=${keyword}`)
@@ -1308,6 +1332,7 @@ class Engine {
     this.jobs.push({
       samples: copy,
       mode,
+      speechId,
       from: Date.now() - samples.length / 16 - 500,
       to: Date.now(),
       keyword,
@@ -1392,7 +1417,10 @@ class Engine {
     this.decoding = false
     const meta = typeof message.id === 'number' ? this.pending.get(message.id) : undefined
     if (typeof message.id === 'number') this.pending.delete(message.id)
-    if (message.error) fail(message.error)
+    if (message.error) {
+      this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: false, outcome: 'error' })
+      fail(message.error)
+    }
     else if (message.text) {
       // An acoustic keyword hit inside this segment is the user, not the speaker:
       // the echo canceller already removed the playback before the spotter saw it.
@@ -1401,21 +1429,25 @@ class Engine {
         ...(this.settings?.dismissPhrases ?? []),
       ])
       if (echo) {
+        this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: false, outcome: 'echo' })
         debug(`asr echo-dropped mode=${meta?.mode} text=${message.text.slice(0, 60)}`)
         process.stderr.write('echo dropped\n')
       } else {
         const clean = message.text.trim()
       // 噪声经常被识别成一两个字，这种结果不该进对话。
       if (clean.length < 2 && meta?.keyword !== true) {
+        this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: false, outcome: 'short' })
         emit({ type: 'speech', open: false })
         this.pump()
         return
       }
       const text = this.correctNames(message.text)
+        this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: true, outcome: 'ok' })
         debug(`asr text mode=${meta?.mode} keyword=${meta?.keyword === true} text=${text.slice(0, 80)}`)
         emit({
           type: 'utterance',
           text,
+          ...(meta?.speechId ? { speechId: meta.speechId } : {}),
           ...(meta ? { mode: meta.mode } : {}),
           ...(meta?.keyword === true ? { keyword: true } : {}),
         })
@@ -1432,14 +1464,14 @@ class Engine {
     if (!job.local && this.useCloudAsr()) {
       this.decoding = true
       const cloudId = ++this.jobId
-      this.pending.set(cloudId, { mode: job.mode, from: job.from, to: job.to, keyword: job.keyword })
+      this.pending.set(cloudId, { mode: job.mode, speechId: job.speechId, from: job.from, to: job.to, keyword: job.keyword })
       void this.transcribeCloud(job, cloudId)
       return
     }
     if (!this.workerReady || !this.worker) return
     this.decoding = true
     const id = ++this.jobId
-    this.pending.set(id, { mode: job.mode, from: job.from, to: job.to, keyword: job.keyword })
+    this.pending.set(id, { mode: job.mode, speechId: job.speechId, from: job.from, to: job.to, keyword: job.keyword })
     const bytes = new ArrayBuffer(job.samples.byteLength)
     new Uint8Array(bytes).set(new Uint8Array(job.samples.buffer, job.samples.byteOffset, job.samples.byteLength))
     this.worker.postMessage({ id, samples: bytes }, [bytes])

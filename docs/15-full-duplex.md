@@ -85,6 +85,22 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 测现有两条停播路径、AEC 降级恢复、取消旧轮的等待，以及哪些工具真正响应 `AbortSignal`。
 - 产出基线数据后再调整第 3 节的性能门槛。
 
+**已落地的观测入口（2026-12-19，尚未代表真机指标已测完）**：
+
+- `packages/voice/src/trace.ts` 提供 `VoiceTrace` 与 `measureDuplexTrace()`；语句使用 `speechId`，回合继续使用 `turnEpoch`。跨进程排序用 wall time，进程内计时长用 monotonic time。
+- 子进程记录 `vad-open`、`vad-close`、`barge-in`、`playback-stop`、`asr-final`；宿主记录 `barge-in`、`utterance`、`intent-interject`；Orb 记录 `cancel-request`、`cancel-return`、`turn-begin`、`turn-end`、`prompt-return`。
+- 在 `%TEMP%` 建立空文件 `dsh-orb-voice-trace.on` 才启用，输出到同目录 `dsh-orb-voice-trace.jsonl`；删除 marker 即关闭。事件结构不接受识别文本、回复正文或错误原文。
+- 从仓库根目录运行报表：
+
+  ```powershell
+  node --experimental-transform-types --disable-warning=ExperimentalWarning packages/voice/scripts/trace-report.mjs
+  ```
+
+  也可把另一个 JSONL 文件作为第一个参数。报表分别给出停播、开口到 ASR、开口到取消、ASR 到取消、取消到新轮的样本数、P50、P95 和最大值；缺阶段不补零，时序异常保留负值。
+
+- **安装状态**：观测能力已构建并安装为 `0.2.0-dsh.146`，待下次 DSH 重启后生效；没有自动重启，也没有默认创建 marker。全量类型检查、build、pack 均通过。非手机/WebSocket 的 610 项与手机/WebSocket 的 11 项测试全部通过（去重后 621 项）；computer-use 套件当前为 297 过 / 71 失败，失败集中在旧 `dsh-tools.execute` 测试契约和旧提示词期望，UIA、工具白名单、read-feed 等相关用例通过。该既有红灯不写成「全仓库全绿」。
+- **尚未完成**：真实麦克风和扬声器的同时工作、五段延迟基线、附和/背景仲裁、部分 ASR、工具取消语义都还没验收。下一轮先在重启后的真实语音链路上采集追踪，不先改打断策略。
+
 ### M1：让打断不只停声音
 
 - 在宿主建立唯一的打断仲裁器：一次用户意图对应一个 epoch，一次旧轮取消；最新指令赢。
@@ -119,4 +135,3 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 不把完整 VAD 段结束后的识别包装成流式识别。
 - 不为了降低延迟而取消旧轮后立即并发提交两个同会话回合；仍遵守 DSH 的会话约束。
 - 不在验证完成前宣称已经全双工，也不把一次 fixture 通过当作真人体验验收。
-

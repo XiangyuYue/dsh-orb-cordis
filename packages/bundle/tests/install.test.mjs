@@ -40,6 +40,8 @@ function checkInstalled(profile, root) {
     'dsh-orb/computer-use',
     'dsh-orb/computer-use/code-agent',
     'dsh-orb/computer-use/code-agent-registry',
+    'dsh-orb/computer-use/read-feed',
+    'dsh-orb/computer-use/screen-watch',
     'dsh-orb/host',
   ])
   for (const specifier of names) {

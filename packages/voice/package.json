@@ -13,6 +13,7 @@
     "./dismiss": "./src/dismiss.ts",
     "./idle": "./src/idle.ts",
     "./level": "./src/level.ts",
+    "./trace": "./src/trace.ts",
     "./speak-text": "./src/speak-text.ts",
     "./package.json": "./package.json"
   },

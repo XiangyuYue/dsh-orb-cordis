@@ -1,4 +1,6 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,7 +11,23 @@ import { linkProcess, VoiceController, type VoiceLink, type VoicePageMessage } f
 
 const root = mkdtempSync(join(tmpdir(), 'orb-voice-'))
 const script = join(import.meta.dirname, 'fixtures', 'voice-child.mjs')
-after(() => { rmSync(root, { recursive: true, force: true }) })
+const children = new Set<ChildProcess>()
+after(async () => {
+  const pending = [...children]
+  for (const child of pending) child.kill()
+  await Promise.all(pending.map((child) => new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve()
+    child.once('exit', () => resolve())
+  })))
+  rmSync(root, { recursive: true, force: true })
+})
+
+function spawnVoice(env: NodeJS.ProcessEnv): ChildProcess {
+  const child = spawn(process.execPath, [script], { env, stdio: ['pipe', 'pipe', 'inherit'] })
+  children.add(child)
+  child.once('exit', () => { children.delete(child) })
+  return child
+}
 
 function traceOf(file: string): unknown[] {
   try {
@@ -58,10 +76,7 @@ describe('voice controller with a script child', () => {
       wakeWords: [...DEFAULT_VOICE_SETTINGS.wakeWords],
       dismissPhrases: [...DEFAULT_VOICE_SETTINGS.dismissPhrases],
     }
-    const child = spawn(process.execPath, [script], {
-      env: { ...process.env, VOICE_INJECT: inject, VOICE_TRACE: trace },
-      stdio: ['pipe', 'pipe', 'inherit'],
-    })
+    const child = spawnVoice({ ...process.env, VOICE_INJECT: inject, VOICE_TRACE: trace })
     const voice = new VoiceController({
       settings: () => settings,
       presence: () => ({ wake: true, asr: true, tts: true }),
@@ -155,10 +170,7 @@ describe('voice controller with a script child', () => {
     writeFileSync(trace, '')
     const settings = settingsWith()
     let asr = true
-    const child = spawn(process.execPath, [script], {
-      env: { ...process.env, VOICE_INJECT: inject, VOICE_TRACE: trace },
-      stdio: ['pipe', 'pipe', 'inherit'],
-    })
+    const child = spawnVoice({ ...process.env, VOICE_INJECT: inject, VOICE_TRACE: trace })
     const voice = new VoiceController({
       settings: () => settings,
       presence: () => ({ wake: true, asr, tts: true }),
@@ -444,6 +456,42 @@ describe('voice lifecycle', () => {
     voice.close()
   })
 
+  it('keeps one speech id from the audio edge through the interjection callback', () => {
+    const settings = settingsWith()
+    const child = fakeChild()
+    const heard: { text: string, speechId?: string }[] = []
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send() {},
+      open: () => child.link,
+      interject: (text, context) => { heard.push({ text, speechId: context?.speechId }) },
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    child.emit({ type: 'barge-in', speechId: 's-test-7' })
+    child.emit({ type: 'utterance', text: '大肥鱼，新任务', mode: 'interject', speechId: 's-test-7' })
+    assert.deepEqual(heard, [{ text: '大肥鱼，新任务', speechId: 's-test-7' }])
+    voice.close()
+  })
+
+  it('treats a stdin pipe failure as a link exit, not an uncaught exception', () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+    }) as unknown as ChildProcess
+    const link = linkProcess(child)
+    let exits = 0
+    link.onExit(() => { exits += 1 })
+    assert.doesNotThrow(() => child.stdin?.emit('error', new Error('EPIPE')))
+    assert.equal(exits, 1)
+    assert.doesNotThrow(() => link.send({ type: 'listen', mode: 'command' }))
+    child.stdin?.emit('error', new Error('late EPIPE'))
+    assert.equal(exits, 1, 'the exit callback is idempotent')
+  })
+
   it('speaks the part of a settled message that rewrites the streamed text', () => {
     const settings = settingsWith()
     const child = fakeChild()
@@ -671,10 +719,7 @@ describe('utterance judging', () => {
     const heard: string[] = []
     let stops = 0
     const settings = settingsWith()
-    const child = spawn(process.execPath, [script], {
-      env: { ...process.env, VOICE_INJECT: inject, VOICE_TRACE: trace },
-      stdio: ['pipe', 'pipe', 'inherit'],
-    })
+    const child = spawnVoice({ ...process.env, VOICE_INJECT: inject, VOICE_TRACE: trace })
     const voice = new VoiceController({
       settings: () => settings,
       presence: () => ({ wake: true, asr: true, tts: true }),
@@ -834,10 +879,7 @@ describe('utterance judging', () => {
     mkdirSync(quietDir, { recursive: true })
     writeFileSync(quietInject, '')
     writeFileSync(quietTrace, '')
-    const quietChild = spawn(process.execPath, [script], {
-      env: { ...process.env, VOICE_INJECT: quietInject, VOICE_TRACE: quietTrace, VOICE_AEC: '0' },
-      stdio: ['pipe', 'pipe', 'inherit'],
-    })
+    const quietChild = spawnVoice({ ...process.env, VOICE_INJECT: quietInject, VOICE_TRACE: quietTrace, VOICE_AEC: '0' })
     const quiet = new VoiceController({
       settings: () => settingsWith(),
       presence: () => ({ wake: true, asr: true, tts: true }),
@@ -1096,4 +1138,3 @@ describe('qwen speech readiness', () => {
     voice.close()
   })
 })
-

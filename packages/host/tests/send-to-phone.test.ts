@@ -131,6 +131,13 @@ async function connectPhone(port: number): Promise<{ socket: WebSocket; hello: R
   return { socket, hello }
 }
 
+async function closePhone(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.CLOSED) return
+  const closed = once(socket, 'close')
+  socket.close()
+  await closed
+}
+
 /** The assistant message one snapshot carries for a sent file. */
 function sentMessage(messages: unknown): Record<string, unknown> {
   assert.ok(Array.isArray(messages))
@@ -203,7 +210,7 @@ describe('send_to_phone', () => {
     )
     assert.equal(response.status, 200)
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes)
-    socket.close()
+    await closePhone(socket)
   })
 
   it('keeps the picture in the snapshot when no phone is connected at send time', async () => {
@@ -222,7 +229,7 @@ describe('send_to_phone', () => {
     assert.equal(attachment.name, 'late.png')
     // 没有 caption 时文本只是标签，手机画卡片时会把它藏掉，但块本身必须非空。
     assert.match(String(sent.text), /^\[图片\] late\.png$/)
-    socket.close()
+    await closePhone(socket)
   })
 
   it('sends a document as a file, resolving a relative path inside her workspace', async () => {
@@ -255,6 +262,6 @@ describe('send_to_phone', () => {
     )
     assert.equal(response.status, 200)
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), body)
-    socket.close()
+    await closePhone(socket)
   })
 })

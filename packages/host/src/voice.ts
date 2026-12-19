@@ -26,6 +26,7 @@ import {
   type QueueState,
 } from '@dsh-orb/voice/queue'
 import { hasWakeWord, ttsReady, type VoiceSettings } from '@dsh-orb/voice/settings'
+import { VoiceTrace } from '@dsh-orb/voice/trace'
 
 export interface VoicePresence {
   readonly wake: boolean
@@ -61,9 +62,9 @@ export interface VoiceControllerOptions {
   /** Fork the voice child. Undefined means this host has no voice runtime. */
   open(): VoiceLink | undefined
   /** 插话原话。orb 会硬停旧轮，再把这句话当作新任务发送。 */
-  interject?(text: string): void
+  interject?(text: string, context?: { speechId?: string }): void
   /** 和点「停止」相同的执行停止。没有在执行时不做事。 */
-  stopTurn?(): void
+  stopTurn?(context?: { speechId?: string }): void
   /** A second consumer for the exact PCM the child is already playing; no extra synthesis. */
   audio?(frame: { id: string, rate: number, frames: number, pcm: string, key?: string, text?: string }): void
   /** Desktop stop/interject also stops any phone playing the mirrored clip. */
@@ -124,6 +125,8 @@ export class VoiceController {
   private micOpen = false
   private micKnown = false
   private mode: ListenMode = 'off'
+  private readonly trace = new VoiceTrace('host')
+  private activeSpeechId: string | undefined
   /** 子进程最近一次采集带不带回声消除。还没收到 mic 时按没有算。 */
   private echoCancel = false
   /**
@@ -506,6 +509,9 @@ export class VoiceController {
       // Dropping the queue here is what keeps the ball from starting the next sentence
       // on top of the person who just interrupted it.
       debug('barge-in: dropping the speaking queue')
+      const speechId = typeof record?.speechId === 'string' ? record.speechId : undefined
+      if (speechId) this.activeSpeechId = speechId
+      this.trace.mark('barge-in', { speechId })
       this.apply({ type: 'stop' })
       return
     }
@@ -519,7 +525,10 @@ export class VoiceController {
       return
     }
     if (type === 'utterance' && typeof record?.text === 'string') {
-      this.onUtterance(record.text, record.mode, record.keyword === true)
+      const speechId = typeof record?.speechId === 'string' ? record.speechId : undefined
+      if (speechId) this.activeSpeechId = speechId
+      this.trace.mark('utterance', { speechId, mode: typeof record.mode === 'string' ? record.mode : undefined })
+      this.onUtterance(record.text, record.mode, record.keyword === true, speechId)
       return
     }
     if (type === 'audio' && typeof record?.id === 'string' && typeof record.pcm === 'string') {
@@ -566,7 +575,7 @@ export class VoiceController {
     this.poll()
   }
 
-  private onUtterance(text: string, tagged: unknown, keyword = false): void {
+  private onUtterance(text: string, tagged: unknown, keyword = false, speechId?: string): void {
     const mode: ListenMode = tagged === 'command' || tagged === 'interject' ? tagged : this.mode
     this.setSpeech(false)
     if (mode !== 'command' && mode !== 'interject') return this.poll()
@@ -587,7 +596,7 @@ export class VoiceController {
     if (isDismiss(spoken, settings.dismissPhrases)) return this.dismiss()
     // `keyword` is the acoustic spotter's evidence that the name was actually spoken;
     // the transcript mangles it («下培鱼» for «大肥鱼») often enough to need both.
-    if (keyword || isInterject(spoken, settings.interjectKeyword)) return this.interject(spoken)
+    if (keyword || isInterject(spoken, settings.interjectKeyword)) return this.interject(spoken, speechId)
     this.poll()
   }
 
@@ -611,7 +620,7 @@ export class VoiceController {
     if (this.agentBusy) {
       this.muted = true
       this.stopping = true
-      this.options.stopTurn?.()
+      this.options.stopTurn?.({ speechId: this.activeSpeechId })
     }
     this.apply({ type: 'stop' })
     const reply = this.localReply(this.settings().dismissReply)
@@ -620,7 +629,7 @@ export class VoiceController {
     this.poll()
   }
 
-  private interject(text: string): void {
+  private interject(text: string, speechId?: string): void {
     debug(`interject busy=${this.agentBusy} live=${this.live}`)
     // The old turn is about to be cancelled. Re-entering transcription must not seed the
     // speaker tail of the task that is being stopped.
@@ -631,7 +640,8 @@ export class VoiceController {
     }
     for (const key of this.seen.keys()) this.silencedSteps.add(stepOf(key))
     this.apply({ type: 'stop' })
-    this.options.interject?.(text)
+    this.trace.mark('intent-interject', { speechId, accepted: true })
+    this.options.interject?.(text, { speechId })
     this.poll()
   }
 
@@ -944,9 +954,12 @@ export function linkProcess(child: ChildProcess): VoiceLink {
       else pending.push(message)
     })
   }
-  // A spawn failure may never produce `exit`. Both mean the link is gone.
+  // A spawn failure may never produce `exit`. A closing child can also race a queued
+  // listen/speak write and raise EPIPE on stdin instead of on the ChildProcess itself.
+  // All three mean the link is gone; none may become an uncaught exception.
   child.once('error', finish)
   child.once('exit', finish)
+  child.stdin?.on('error', finish)
   return {
     send(message) {
       if (exited || child.stdin === null || child.stdin.destroyed) return

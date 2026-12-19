@@ -188,7 +188,9 @@ function boot(extra: {
         if (cancelGate !== undefined) await cancelGate
         if (cancelError !== undefined) throw cancelError
       },
-      modelCatalog: () => ({ groups: catalogGroups }),
+    },
+    modelController: {
+      catalog: async () => ({ groups: catalogGroups }),
     },
     sessions: {
       get(id: string) {
@@ -206,6 +208,7 @@ function boot(extra: {
     effect() {},
     get(name: string) {
       if (name === 'sessions') return ctx.sessions
+      if (name === 'modelController') return ctx.modelController
       if (name === 'codeAgentRegistry') return extra.agentRegistry
       if (name === 'permissionPresets') {
         return {

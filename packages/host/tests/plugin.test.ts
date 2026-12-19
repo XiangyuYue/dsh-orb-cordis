@@ -64,7 +64,17 @@ describe('orb-host plugin', () => {
       console.error = original
     }
     assert.equal(name, 'orb-host')
-    assert.deepEqual(inject, ['webServer', 'connection', 'sessionController', 'workspaceController', 'sessions', 'agentDefaultModel'])
+    assert.deepEqual(inject, [
+      'webServer',
+      'connection',
+      'connection.authentication',
+      'sessionController',
+      'workspaceController',
+      'sessions',
+      'agentDefaultModel',
+      'attachments',
+      'tools',
+    ])
     assert.deepEqual(started.routes, [{ kind: 'prefix', path: '/.dsh-orb' }])
     assert.deepEqual(started.provided, ['computerUseOverlayGuard', 'orbCodeAgentModel', 'orbCoordinateMode', 'orbChatStyle'])
     assert.equal(started.listeners.some((item) => item.name === 'user-questions/request' && item.prepend === true), true)

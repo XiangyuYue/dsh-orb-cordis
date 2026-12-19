@@ -47,6 +47,7 @@ import { refreshModelFallback } from './model-defaults.ts'
 import { openMainWindow } from './open-main.ts'
 import { isDesktopHost, isTccRight, TccMonitor, type TccRight, type TccStatus } from './tcc.ts'
 import { openVoiceChild, VoiceController } from './voice.ts'
+import { VoiceTrace } from '@dsh-orb/voice/trace'
 import { officialAsrFrom, VoiceDownloads } from './voice-download.ts'
 import { voicePresence } from './voice-models.ts'
 import {
@@ -421,8 +422,10 @@ export class OrbRuntime {
   private readonly recentReplies: string[] = []
   /** Bumped every time a turn starts; stopTurn uses it to spot a turn that replaced its own. */
   private turnEpoch = 0
+  private turnSpeechId: string | undefined
+  private readonly voiceTrace = new VoiceTrace('orb')
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
-  private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[] } | undefined
+  private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[]; speechId?: string } | undefined
   /** Steps whose first tool-call delta already told voice that the preceding text was mid-turn. */
   private readonly toolVoiceSteps = new Set<string>()
   private child: ChildProcess | undefined
@@ -598,11 +601,11 @@ export class OrbRuntime {
       }),
       send: (message) => this.broadcast(message),
       open: () => openVoiceChild(),
-      interject: (text) => { void this.onInterject(text) },
-      stopTurn: () => {
+      interject: (text, context) => { void this.onInterject(text, context) },
+      stopTurn: (context) => {
         if (!this.turnRunning) return
         const epoch = this.turnEpoch
-        this.run('stop', () => this.stopTurn(epoch))
+        this.run('stop', () => this.stopTurn(epoch, context?.speechId))
       },
       audio: (frame) => {
         const clip = this.mobileAudio?.write(frame)
@@ -1222,7 +1225,7 @@ export class OrbRuntime {
   }
 
   /** Start one new turn on the current session. The caller owns the user bubble. */
-  private async submitPrompt(rawTrimmed: string, parts: readonly PromptPart[] = []): Promise<void> {
+  private async submitPrompt(rawTrimmed: string, parts: readonly PromptPart[] = [], speechId?: string): Promise<void> {
     // 幂等：同一句话被重复提交时，不要把记忆前缀再叠一层。
     const trimmed = this.stripMemoryPrefix(rawTrimmed)
     this.lastPromptText = trimmed
@@ -1242,7 +1245,7 @@ export class OrbRuntime {
     // 聊得太久就先归档再换会话：这一步必须在 beginTurn 之前，否则新会话拿到的是上一轮的状态。
     await this.maybeRotateSession()
     // 不再换会话：前台留在原地，重活交给 code_agent 派出去的 Worker（文章第 2 节）。
-    this.beginTurn()
+    this.beginTurn(speechId)
     // 手机发起的回合只让手机出声：电脑这边静音，音频照旧镜像进手机出箱。
     this.voice.setSilent(this.turnSource === 'mobile')
     // 记忆必须先落进 AGENTS.md 再发这条消息：模型的指令是在回合开始时读的。
@@ -1277,8 +1280,10 @@ export class OrbRuntime {
         ],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, new AbortController().signal)
+      this.voiceTrace.mark('prompt-return', { speechId, turn: this.turnEpoch, outcome: 'ok' })
       this.drain()
     } catch (error) {
+      this.voiceTrace.mark('prompt-return', { speechId, turn: this.turnEpoch, outcome: 'error' })
       this.finishTurn()
       const message = error instanceof Error ? error.message : String(error)
       console.error(`dsh-orb: prompt failed: ${message}`)
@@ -1290,23 +1295,25 @@ export class OrbRuntime {
    * 一句最新的用户命令：停掉旧轮和旧语音，等旧轮真正结束后，把这句话当成新消息另起一轮。
    * 打字、语音命令和插话都走这里；旧轮还在跑时不能立刻开始下一轮（官方要求同一会话只有一轮）。
    */
-  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = []): Promise<void> {
+  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = [], speechId?: string): Promise<void> {
     // The latest command wins while the old turn is being stopped.
     this.settlePendingPrompt()
     this.voice.activity()
 
     if (!this.turnRunning || this.sessionId === undefined) {
-      await this.submitPrompt(trimmed, parts)
+      await this.submitPrompt(trimmed, parts, speechId)
       return
     }
 
-    const pending = { text: trimmed, key, sessionId: this.sessionId, parts }
+    const pending = { text: trimmed, key, sessionId: this.sessionId, parts, speechId }
     this.pendingPrompt = pending
     // Stop the old speaker immediately, before cancel() and the eventual turn/end. The
     // remaining old-turn text stays muted until beginTurn rebuilds the queue.
     this.voice.prepareNewTurn()
     try {
+      this.voiceTrace.mark('cancel-request', { speechId, turn: this.turnEpoch })
       await this.ctx.sessionController.cancel({ sessionId: pending.sessionId })
+      this.voiceTrace.mark('cancel-return', { speechId, turn: this.turnEpoch, outcome: 'ok' })
       // The official cancel aborts the current step; turn/end lands after in-flight tools
       // settle. Drain once now so the normal 400 ms transcript poll is not the floor.
       this.drain()
@@ -1316,18 +1323,19 @@ export class OrbRuntime {
       this.pendingPrompt = undefined
       this.dropBlock(key)
       this.voice.resumeAfterInterjectFailure()
+      this.voiceTrace.mark('cancel-return', { speechId, turn: this.turnEpoch, outcome: 'error' })
       const message = error instanceof Error ? error.message : String(error)
       console.error(`dsh-orb: prompt cancel failed: ${message}`)
       this.status(message)
     }
   }
 
-  private async onInterject(text: string): Promise<void> {
+  private async onInterject(text: string, context: { speechId?: string } = {}): Promise<void> {
     const trimmed = text.trim()
     if (!trimmed) return
     const key = `user:${randomUUID()}`
     this.block(key, 'user', trimmed, false, 'set')
-    await this.preempt(trimmed, key)
+    await this.preempt(trimmed, key, [], context.speechId)
   }
 
   /** Start the command waiting for the old turn's turn/end. */
@@ -1339,7 +1347,7 @@ export class OrbRuntime {
       this.dropBlock(pending.key)
       return
     }
-    void this.submitPrompt(pending.text, pending.parts)
+    void this.submitPrompt(pending.text, pending.parts, pending.speechId)
   }
 
   /** Drop a waiting command because a newer input or a stop replaced it. */
@@ -2414,8 +2422,10 @@ export class OrbRuntime {
     this.status(`这条请求挂了 ${Math.round(quiet / 1000)} 秒，没有回音`)
   }
 
-  private beginTurn(): void {
+  private beginTurn(speechId?: string): void {
     this.turnEpoch += 1
+    this.turnSpeechId = speechId
+    this.voiceTrace.mark('turn-begin', { speechId, turn: this.turnEpoch })
     this.turnRunning = true
     this.armStall()
     this.selection.setSessionRunning(true)
@@ -2424,6 +2434,7 @@ export class OrbRuntime {
   }
 
   private finishTurn(): void {
+    this.voiceTrace.mark('turn-end', { speechId: this.turnSpeechId, turn: this.turnEpoch })
     this.turnRunning = false
     this.idleWarned = false
     this.stopStall()
@@ -3237,19 +3248,22 @@ export class OrbRuntime {
     await this.publishChrome()
   }
 
-  private async stopTurn(epoch: number): Promise<void> {
+  private async stopTurn(epoch: number, speechId?: string): Promise<void> {
     // Stop and dismiss own the turn now; a command waiting for its turn/end must not
     // start a new task after this.
     this.settlePendingPrompt()
     const sessionId = this.sessionId
     if (!sessionId || !this.turnRunning) return
     try {
+      this.voiceTrace.mark('stop-request', { speechId, turn: epoch })
       await this.ctx.sessionController.cancel({ sessionId })
+      this.voiceTrace.mark('cancel-return', { speechId, turn: epoch, outcome: 'ok' })
     } catch (error) {
       // A failing cancel must not paint the ball as stopped: the turn keeps running and
       // its own turn/end stays the authoritative close.
       const message = error instanceof Error ? error.message : String(error)
       console.error(`dsh-orb: cancel failed: ${message}`)
+      this.voiceTrace.mark('cancel-return', { speechId, turn: epoch, outcome: 'error' })
       this.status(message)
       return
     }

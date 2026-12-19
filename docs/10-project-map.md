@@ -42,6 +42,7 @@
 ### 当前长期目标
 
 - **Windows 全双工（goal `goal-1d68798c-065c-47dc-95b1-f6e578eacc1e`，2026-12-19 建立）**：最终体验是播放中持续听、插话能停语音并取消/改派旧任务、听说看执行并行。不要把已有的 AEC + barge-in 当成已完成。`docs/15-full-duplex.md` 记录真实基线、M0–M4 路线和验收；先做统一时间线与延迟测量，再做部分 ASR、意图仲裁和工具取消。Freefall 只作参照，WGC 本机不可用，继续用 DXGI；Live 云模型不是第一阶段依赖。
+- **M0 观测已装 `0.2.0-dsh.146`**：`speechId` 已从 VAD/停播/ASR 贯通到宿主与 Orb 的取消/新轮；显式创建 `%TEMP%/dsh-orb-voice-trace.on` 后写无正文 JSONL，`packages/voice/scripts/trace-report.mjs` 出五段 P50/P95。另修复语音子进程退出时 stdin `EPIPE` 未捕获。类型检查、build、pack 通过；非手机/WebSocket 的 610 项 + 手机 11 项全过（去重后 621 项），computer-use 仍有旧内核测试契约的 71 个既有失败，不能声称全仓库全绿。待 DSH 重启后采真实语音基线。
 
 ### 已完成
 

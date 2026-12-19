@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -87,15 +87,19 @@ describe('the after-exit script', () => {
     const bin = join(root, 'bin')
     mkdirSync(bin, { recursive: true })
     // Stands in for pnpm: records whether the status file was already in place.
-    const fake = join(bin, 'pnpm')
-    writeFileSync(fake, '#!/bin/sh\n'
-      + 'if [ -f .dsh-orb-update/status.json ]; then echo present > .dsh-orb-update/pnpm-saw-status.txt; '
-      + 'else echo absent > .dsh-orb-update/pnpm-saw-status.txt; fi\n'
-      + 'exit 0\n')
+    const fake = join(bin, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
+    writeFileSync(fake, process.platform === 'win32'
+      ? '@echo off\r\n'
+        + 'if exist .dsh-orb-update\\status.json (echo present > .dsh-orb-update\\pnpm-saw-status.txt) else (echo absent > .dsh-orb-update\\pnpm-saw-status.txt)\r\n'
+        + 'exit /b 0\r\n'
+      : '#!/bin/sh\n'
+        + 'if [ -f .dsh-orb-update/status.json ]; then echo present > .dsh-orb-update/pnpm-saw-status.txt; '
+        + 'else echo absent > .dsh-orb-update/pnpm-saw-status.txt; fi\n'
+        + 'exit 0\n')
     chmodSync(fake, 0o755)
     writeFileSync(join(dir, 'pnpm-workspace.yaml'), 'packages:\n  - .\nminimumReleaseAgeExclude:\n  - dsh-orb\n')
     const previousPath = process.env.PATH
-    process.env.PATH = `${bin}:${previousPath ?? ''}`
+    process.env.PATH = `${bin}${delimiter}${previousPath ?? ''}`
     const job: DeferredInstall = {
       profileDir: dir,
       spec: 'dsh-orb@0.2.0',
