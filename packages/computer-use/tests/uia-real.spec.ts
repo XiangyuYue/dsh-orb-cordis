@@ -1,8 +1,11 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { inflateSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { UiaClient } from '../src/uia.ts'
+import { queryUiaSecureRegions } from '../src/capture-privacy.ts'
+import { createProductionWindowsOps } from '../src/windows-native.ts'
 
 const SECRET = 'fixture-secret-7f3a'
 const fixtureExe = 'D:/dsh/freefall/clients/target/debug/freefall-fixture.exe'
@@ -13,6 +16,20 @@ async function until(check: () => boolean, detail: () => string, timeout = 15_00
     if (Date.now() - started > timeout) throw new Error(detail())
     await new Promise((resolve) => setTimeout(resolve, 40))
   }
+}
+
+function rgba(data: Uint8Array): { width: number, height: number, pixels: Buffer } {
+  const bytes = Buffer.from(data)
+  const width = bytes.readUInt32BE(16)
+  const height = bytes.readUInt32BE(20)
+  const chunks: Buffer[] = []
+  for (let offset = 8; offset < bytes.length;) {
+    const length = bytes.readUInt32BE(offset)
+    const type = bytes.toString('ascii', offset + 4, offset + 8)
+    if (type === 'IDAT') chunks.push(bytes.subarray(offset + 8, offset + 8 + length))
+    offset += 12 + length
+  }
+  return { width, height, pixels: inflateSync(Buffer.concat(chunks)) }
 }
 
 describe('real Windows UIA privacy and action readback', () => {
@@ -88,6 +105,49 @@ describe('real Windows UIA privacy and action readback', () => {
       const pressed = await client.request('act', { ref: freshButton, action: 'click', refresh: false, settle: 0 }, 20_000)
       expect(pressed.ok).toBe(true)
       await until(() => stdout.includes('pressed name='), () => `fresh button did not report: ${stdout}`)
+    } finally {
+      client.dispose()
+      fixture.kill()
+    }
+  })
+
+  it('blacks out the real password field before PNG encoding', {
+    skip: process.platform !== 'win32' || !existsSync(fixtureExe),
+    timeout: 40_000,
+  }, async () => {
+    const fixture = spawn(fixtureExe, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    const client = new UiaClient({ timeoutMs: 15_000 })
+    let stdout = ''
+    fixture.stdout.setEncoding('utf8')
+    fixture.stdout.on('data', (chunk: string) => { stdout += chunk })
+    try {
+      await until(() => /ready pid=\d+/.test(stdout), () => `fixture did not open: ${stdout}`)
+      const listed = await client.request('windows', {}, 8000)
+      const target = listed.windows?.find((window) => window.title === 'Freefall Fixture')
+      expect(target).toBeTruthy()
+      const regions = await queryUiaSecureRegions(target!.hwnd)
+      expect(regions.length).toBe(1)
+      expect(JSON.stringify(regions)).not.toContain(SECRET)
+      const ops = createProductionWindowsOps()
+      ops.focusWindow(target!.hwnd)
+      const bounds = ops.listWindows().windows.find(window => window.hwnd === target!.hwnd)?.frame
+      expect(bounds).toBeTruthy()
+      const png = ops.capturePng(bounds!, { sensitiveRegions: regions })
+      const decoded = rgba(png)
+      expect(decoded.width).toBe(bounds.width)
+      expect(decoded.height).toBe(bounds.height)
+      const region = regions[0]!
+      for (let y = Math.floor(region.y); y < Math.ceil(region.y + region.height); y += 1) {
+        for (let x = Math.floor(region.x); x < Math.ceil(region.x + region.width); x += 1) {
+          const offset = (y - bounds.y) * (decoded.width * 4 + 1) + 1 + (x - bounds.x) * 4
+          expect([...decoded.pixels.slice(offset, offset + 4)], `password pixel ${x},${y}`).toEqual([0, 0, 0, 255])
+        }
+      }
+      let preserved = 0
+      for (let offset = 1; offset < decoded.pixels.length; offset += 4) {
+        if (decoded.pixels[offset] !== 0 || decoded.pixels[offset + 1] !== 0 || decoded.pixels[offset + 2] !== 0) preserved += 1
+      }
+      expect(preserved).toBeGreaterThan(0)
     } finally {
       client.dispose()
       fixture.kill()

@@ -191,6 +191,13 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 真实移动窗口验证旧 ref 不触发按钮，重新读树后的新 ref 正常执行。UIA/Windows/隐私/身份共 47 项测试通过，非手机 627 项、手机 11 项全部通过。
 - 已 build/pack/install，未自动重启。本轮结束后按用户要求暂停后续阶段，真实语音基线仍待采集。
 
+**截图密码保护已落地（`0.2.0-dsh.156`，2026-12-19）**：
+
+- UIA 新增 `secure_regions`，只按 `IsPassword=true` 返回控件 `BoundingRectangle`，不读取 `ValuePattern.Value`。普通 Windows 截图在采集前后各查一次目标窗口及 family windows；区域变化、UIA 失败或取消都 fail closed，不返回原图。
+- `windows-native.capturePng` 在 BGRA 编码 PNG 前把密码区域涂黑，支持物理屏幕坐标、窗口裁剪和缩放，向外扩 2 个输出像素避免边缘重采样泄露。真实 150% DPI Win32 fixture 逐像素验证密码区域全黑、其他区域保留。
+- 持续 `screen_watch` 的全桌面拼图不做不可靠的逐窗口推断：开始和结束都检测密码字段，发现密码或检查失败时不生成/保存附件。查询与 BitBlt 非原子，极端瞬时变化仍需真实应用回归；自定义控件若不暴露 `IsPassword`，也不能假装已识别。
+- 相关 4 个套件 **56/56** 通过，computer-use 类型检查通过；旧内核契约测试的既有失败不写成全仓库全绿。已 build/pack/install，profile 备份为 `package.json.bak-dsh156-20261219-115140`，未自动重启 DSH。
+
 ### M4：可选实时模型后端
 
 - 只有 M1–M3 的控制面可验证后，才评估 Gemini Live 等后端是否带来额外收益。

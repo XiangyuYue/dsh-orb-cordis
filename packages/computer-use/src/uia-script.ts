@@ -221,6 +221,42 @@ namespace DshOrbUia
       return "{\"id\":" + id + ",\"ok\":true,\"text\":" + Js(t.ToString()) + ",\"windows\":[" + arr + "]}";
     }
 
+    public static string SecureRegions(int id, long hwnd)
+    {
+      try
+      {
+        AutomationElement root = hwnd == 0
+          ? AutomationElement.RootElement
+          : AutomationElement.FromHandle(new IntPtr(hwnd));
+        AutomationElementCollection fields = root.FindAll(
+          TreeScope.Descendants,
+          new PropertyCondition(AutomationElement.IsPasswordProperty, true));
+        StringBuilder arr = new StringBuilder();
+        for (int i = 0; i < fields.Count; i++)
+        {
+          AutomationElement field = fields[i];
+          try
+          {
+            if (field.Current.IsOffscreen) continue;
+            System.Windows.Rect rect = field.Current.BoundingRectangle;
+            if (Double.IsNaN(rect.X) || Double.IsNaN(rect.Y) || Double.IsInfinity(rect.X) || Double.IsInfinity(rect.Y)) continue;
+            if (rect.Width <= 0 || rect.Height <= 0 || Double.IsNaN(rect.Width) || Double.IsNaN(rect.Height)) continue;
+            if (arr.Length > 0) arr.Append(",");
+            arr.Append("{\"x\":").Append(Num(rect.X))
+              .Append(",\"y\":").Append(Num(rect.Y))
+              .Append(",\"width\":").Append(Num(rect.Width))
+              .Append(",\"height\":").Append(Num(rect.Height)).Append("}");
+          }
+          catch { }
+        }
+        return "{\"id\":" + id + ",\"ok\":true,\"regions\":[" + arr + "]}";
+      }
+      catch (Exception error)
+      {
+        return Err(id, "secure_regions_failed", error.Message);
+      }
+    }
+
     static string PatternList(AutomationElement el)
     {
       try
@@ -768,6 +804,9 @@ while ($true) {
       $raw = [bool](Get-Field $p 'raw' $false)
       $maxChars = [int](Get-Field $p 'maxChars' 12000)
       $resp = [DshOrbUia.Engine]::Tree($id, $hwnd, $depth, $limit, $filter, $raw, $maxChars)
+    } elseif ($method -eq 'secure_regions') {
+      $hwnd = [long](Get-Field $p 'hwnd' 0)
+      $resp = [DshOrbUia.Engine]::SecureRegions($id, $hwnd)
     } elseif ($method -eq 'act') {
       $refName = [string](Get-Field $p 'ref' '')
       $action = [string](Get-Field $p 'action' '')

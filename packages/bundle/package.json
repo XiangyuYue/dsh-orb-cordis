@@ -1,6 +1,6 @@
 {
   "name": "dsh-orb",
-  "version": "0.2.0-dsh.155",
+  "version": "0.2.0-dsh.156",
   "type": "module",
   "description": "Installable Orb bundle. Inserts the Computer Use preset and the floating-ball host.",
   "keywords": [

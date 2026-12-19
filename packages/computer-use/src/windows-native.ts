@@ -16,6 +16,7 @@ import { appOwnerPid } from './windows-foreground.ts'
 import type { WindowsDesktopSnapshot, WindowsWindowFact } from './windows-foreground.ts'
 import { clipboardRestoreIncomplete, encodeBgraPng, type ClipboardSnapshot, type WindowsDesktopOps, type WindowsRect } from './windows.ts'
 import { clampedLongEdgeSize } from './raster.ts'
+import { maskBgraRegions } from './capture-privacy.ts'
 
 const SRCCOPY = 0x00CC0020
 const HALFTONE = 4
@@ -948,6 +949,15 @@ export function createProductionWindowsOps(): WindowsDesktopOps {
             target.width,
             target.height,
             region,
+            target.width / width,
+            target.height / height,
+          )
+          maskBgraRegions(
+            pixels,
+            target.width,
+            target.height,
+            region,
+            options?.sensitiveRegions ?? [],
             target.width / width,
             target.height / height,
           )

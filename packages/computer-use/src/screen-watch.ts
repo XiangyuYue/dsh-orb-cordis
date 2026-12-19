@@ -37,6 +37,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-attachment'
 import { imageRefFromObserved } from './observe.ts'
 import type { ObservedImage } from './observe.ts'
+import { queryUiaSecureRegions, type SecureRegionProvider } from './capture-privacy.ts'
 
 export const name = 'tool-screen-watch'
 
@@ -437,7 +438,7 @@ const DESCRIPTION = 'Watch the screen for a while and return ONE picture made of
   + 'The call BLOCKS until it has a picture (up to `seconds`, default 20, max 60), so call it at most once per turn. '
   + 'A one-cell picture means the screen barely changed.'
 
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryUiaSecureRegions): void {
   // 插件卸载时必须把 ffmpeg 收掉，否则它活过整个会话。
   ctx.effect(() => () => { stopCapture() })
   if (!exitHookInstalled) {
@@ -521,6 +522,10 @@ export function apply(ctx: Context): void {
       return serialize(async (): Promise<WatchValue> => {
         disarmIdleStop()
         try {
+          // This path produces a full-desktop contact sheet, not a masked window
+          // crop. Never turn an uncertain password inspection into an original frame.
+          const secureBefore = await secureRegions(undefined, exec.signal)
+          if (secureBefore.length > 0) throw new Error('检测到密码输入框，已停止看屏，未生成图片。')
           const waited = await captureOnce(quality, deadline, exec.signal)
           const sheet = waited.sheet
           if (sheet === null) {
@@ -529,6 +534,8 @@ export function apply(ctx: Context): void {
               error: '一帧都没解出来：确认 ffmpeg 可用、屏幕录制权限已给，或换一个更低的 quality 再试。',
             }
           }
+          const secureAfter = await secureRegions(undefined, exec.signal)
+          if (secureAfter.length > 0) throw new Error('看屏期间出现密码输入框，这次画面已丢弃，未保存附件。')
           const saved = await ctx.attachments.saveImage({
             data: sheet.png,
             mediaType: 'image/png',

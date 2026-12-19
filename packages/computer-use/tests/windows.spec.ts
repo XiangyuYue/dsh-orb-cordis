@@ -684,6 +684,48 @@ describe('windows desktop backend', () => {
     await expect(backend.listScreens()).resolves.toEqual([])
     expect(produced.count).toBe(1)
   })
+
+  it('passes verified password bounds to the raster mask, including family windows', async () => {
+    const sensitiveRegions = [{ x: 20, y: 30, width: 40, height: 12 }]
+    const seen: number[] = []
+    const host = ops({
+      capturePng: (_bounds, options) => {
+        expect(options?.sensitiveRegions).toEqual(sensitiveRegions)
+        return png
+      },
+    })
+    const backend = createWindowsDesktopBackend(host, {
+      secureRegions: async (hwnd) => {
+        seen.push(hwnd ?? 0)
+        return hwnd === 5 ? sensitiveRegions : []
+      },
+    })
+    await expect(backend.capture({ index: 0, bounds, scale: 1, windowId: 5, transientWindowIds: [6] }))
+      .resolves.toEqual({ data: png, mediaType: 'image/png' })
+    expect(seen).toEqual([5, 6, 5, 6])
+  })
+
+  it('withholds the raster when password state changes during capture', async () => {
+    let calls = 0
+    const backend = createWindowsDesktopBackend(ops(), {
+      secureRegions: async () => {
+        calls += 1
+        return calls === 1 ? [] : [{ x: 20, y: 30, width: 40, height: 12 }]
+      },
+    })
+    await expect(backend.capture({ index: 0, bounds, scale: 1, windowId: 5 }))
+      .rejects.toThrow('password fields changed during capture')
+  })
+
+  it('does not capture at all when password inspection fails', async () => {
+    const capturePng = vi.fn(() => png)
+    const backend = createWindowsDesktopBackend(ops({ capturePng }), {
+      secureRegions: async () => { throw new Error('computer-use: could not verify password fields; screenshot withheld') },
+    })
+    await expect(backend.capture({ index: 0, bounds, scale: 1, windowId: 5 }))
+      .rejects.toThrow('screenshot withheld')
+    expect(capturePng).not.toHaveBeenCalled()
+  })
 })
 
 describe('clipboard restore completeness', () => {

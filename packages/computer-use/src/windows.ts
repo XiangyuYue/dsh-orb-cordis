@@ -26,6 +26,7 @@ import type {
 } from './backend.ts'
 import { FOCUS_FALLBACK_FOREGROUND, UNFOCUSED_WINDOW_NOTE } from './backend.ts'
 import { activeCaptureExcludeWindowIds } from './capture-exclude.ts'
+import { queryUiaSecureRegions, sameCaptureRects, type CaptureRect, type SecureRegionProvider } from './capture-privacy.ts'
 import { mapNormalizedToGlobal } from './coordinates.ts'
 import { delay } from './wait.ts'
 import {
@@ -87,7 +88,7 @@ export interface WindowsDesktopOps {
    * @param bounds - region in physical pixels.
    * @param options - optional longer-edge cap; the raster is scaled during the blit.
    */
-  capturePng(bounds: WindowsRect, options?: { readonly maxLongEdge?: number }): Uint8Array
+  capturePng(bounds: WindowsRect, options?: { readonly maxLongEdge?: number, readonly sensitiveRegions?: readonly CaptureRect[] }): Uint8Array
   /**
    * True when the window `hwnd` is elevated above this process (UIPI), so posted input
    * would be dropped. `0` and windows that are no longer on screen are never blocked;
@@ -156,6 +157,10 @@ export interface WindowsDesktopOps {
    * @returns the folder path, or undefined when it cannot be read.
    */
   explorerFolder(hwnd: number): string | undefined
+}
+
+export interface WindowsCapturePrivacy {
+  readonly secureRegions?: SecureRegionProvider
 }
 
 const ELEVATED_WINDOW = 'computer-use: the target window is running elevated, so this process cannot click or type into it'
@@ -516,8 +521,17 @@ async function production(): Promise<WindowsDesktopOps> {
  * @param ops - injected host operations. Omit to use Win32 on the first call.
  * @returns capture and HID input against the host desktop.
  */
-export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBackend {
+export function createWindowsDesktopBackend(ops?: WindowsDesktopOps, privacy: WindowsCapturePrivacy = {}): DesktopBackend {
   const use = async (): Promise<WindowsDesktopOps> => ops ?? await production()
+  const provider = privacy.secureRegions ?? (ops === undefined ? queryUiaSecureRegions : undefined)
+  const secureRegions = async (screen: ScreenInfo, signal?: AbortSignal): Promise<readonly CaptureRect[]> => {
+    if (provider === undefined) return []
+    const ids = [screen.windowId, ...(screen.transientWindowIds ?? [])].filter((id): id is number => id !== undefined)
+    if (ids.length === 0) return provider(undefined, signal)
+    const regions: CaptureRect[] = []
+    for (const id of ids) regions.push(...await provider(id, signal))
+    return regions
+  }
 
   return {
     withGuiTurn: run => run(),
@@ -532,7 +546,12 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps): DesktopBac
     async capture(screen, signal, options): Promise<CapturedScreen> {
       signal?.throwIfAborted()
       try {
-        const data = (await use()).capturePng(screen.bounds, options)
+        const before = await secureRegions(screen, signal)
+        const data = (await use()).capturePng(screen.bounds, { ...options, sensitiveRegions: before })
+        const after = await secureRegions(screen, signal)
+        if (!sameCaptureRects(before, after)) {
+          throw new Error('computer-use: password fields changed during capture; screenshot withheld, please retry')
+        }
         return { data, mediaType: 'image/png' }
       } catch (error: unknown) {
         if (error instanceof Error && error.message.startsWith('computer-use:')) throw error

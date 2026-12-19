@@ -21,6 +21,13 @@ export interface UiaWindowInfo {
   type?: string
 }
 
+export interface UiaScreenRegion {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 export interface UiaResponse {
   ok: boolean
   id?: number
@@ -40,6 +47,7 @@ export interface UiaResponse {
   note?: string
   cancelled?: boolean
   completionUnknown?: boolean
+  regions?: UiaScreenRegion[]
 }
 
 export interface UiaClientOptions {
