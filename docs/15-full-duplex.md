@@ -204,6 +204,12 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 本次从 mic ready 到取消 **1952ms**（包含 VAD 与整段 ASR，不是快速通道指标）；取消后 **2ms** 动作收尾，`GetAsyncKeyState(VK_LBUTTON)` 确认鼠标已松开。取消后的松键是必要的 OS 输入，不把“取消”误写成底层事件全部未发生。
 - `uia-real.spec.ts` 新增真实长按取消回归；相关 4 个套件现在 **57/57** 通过。该结果证明 `VoiceController → AbortSignal → HID finally release`，**不代表 Orb 的 session cancel、旧轮 turn/end 和新指令接管已验收**，这些仍需单独采样。
 
+**Orb 取消/新轮与幂等收尾（`0.2.0-dsh.157`，2026-12-19）**：
+
+- 真实 `OrbRuntime` + 可控 `sessionController` 的三条仲裁路径通过：插话先取消、关键词提前取消与最终 ASR 复用同一 Promise、cancel pending 时新 prompt 必须等旧轮 `turn/end`。独立 trace 的 `cancel-reuse` 与顺序一致；当前可控测试的新轮样本为 **385ms**，只验证测量链，不当作生产 P95。
+- 修复 `stopTurn()` 与真实 `turn/end` 都能调用 `finishTurn()` 造成的重复关闭：`finishTurn()` 现在在 `turnRunning=false` 时直接返回，避免重复 `turn-end`、重复广播和重复语音/日记收尾；`turn/end` 后 `startPendingPrompt()` 不变，新指令接管不受影响。
+- 完整 Orb runtime **46/46** 通过，host 类型检查通过。测试运行器有既有未释放句柄，定向 trace 在断言完成后人工停止；完整套件用 `--test-force-exit` 收尾，不能把测试进程句柄问题写成已修复。已 build/pack/install，profile 备份为 `package.json.bak-dsh157-20261219-120631`，未自动重启 DSH。
+
 ### M4：可选实时模型后端
 
 - 只有 M1–M3 的控制面可验证后，才评估 Gemini Live 等后端是否带来额外收益。

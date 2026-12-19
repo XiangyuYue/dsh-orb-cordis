@@ -454,6 +454,7 @@ describe('ball control socket', { concurrency: 1 }, () => {
       assert.equal(client.messages.filter((message) => message.type === 'voice-prompt').length, voicePrompts)
     } finally {
       client.socket.destroy()
+      harness.runtime.halt()
     }
   })
 
@@ -476,6 +477,7 @@ describe('ball control socket', { concurrency: 1 }, () => {
       assert.equal(harness.calls.prompt.at(-1)?.content?.[0]?.text, '改成明天的')
     } finally {
       client.socket.destroy()
+      harness.runtime.halt()
     }
   })
 
@@ -576,6 +578,7 @@ describe('ball control socket', { concurrency: 1 }, () => {
       assert.equal(harness.calls.prompt.at(-1)?.content?.[0]?.text, '阿岚，改查明天')
     } finally {
       client.socket.destroy()
+      harness.runtime.halt()
     }
   })
 
@@ -1810,6 +1813,7 @@ describe('ball control socket', { concurrency: 1 }, () => {
       harness.inject(sessionId, { type: 'turn/end', seq: 1, data: { turn: 1 } })
       await waitFor(() => harness.calls.prompt.length >= 2)
       const flags = turnFlags(client.messages.slice(mark))
+      assert.equal(flags.filter((running) => !running).length, 1, 'stop and turn/end close the old turn only once')
       assert.equal(flags.at(-1), true, 'the new prompt opens its own turn after the old one closes')
     } finally {
       harness.releasePrompt()

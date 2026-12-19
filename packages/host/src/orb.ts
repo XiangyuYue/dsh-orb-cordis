@@ -2487,6 +2487,10 @@ export class OrbRuntime {
   }
 
   private finishTurn(): void {
+    // stopTurn can close the turn before the controller's own turn/end arrives.
+    // The later event must still start a pending prompt, but it must not close,
+    // trace, diary, or end the voice queue a second time.
+    if (!this.turnRunning) return
     this.voiceTrace.mark('turn-end', { speechId: this.turnSpeechId, turn: this.turnEpoch })
     this.turnRunning = false
     this.idleWarned = false
