@@ -198,6 +198,12 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 持续 `screen_watch` 的全桌面拼图不做不可靠的逐窗口推断：开始和结束都检测密码字段，发现密码或检查失败时不生成/保存附件。查询与 BitBlt 非原子，极端瞬时变化仍需真实应用回归；自定义控件若不暴露 `IsPassword`，也不能假装已识别。
 - 相关 4 个套件 **56/56** 通过，computer-use 类型检查通过；旧内核契约测试的既有失败不写成全仓库全绿。已 build/pack/install，profile 备份为 `package.json.bak-dsh156-20261219-115140`，未自动重启 DSH。
 
+**语音到真实 HID 取消已核验（`0.2.0-dsh.156`，2026-12-19）**：
+
+- 用真实 `VoiceController`、安装版语音 child、AEC 后近端“停”音频和真实 Windows `longPress` 组成闭环，在专用 fixture 空白区开始 10 秒长按。最终停止文本经宿主触发 `AbortSignal`，长按提前返回 `AbortError`；没有点击 fixture 按钮，语音 child 正常退出。
+- 本次从 mic ready 到取消 **1952ms**（包含 VAD 与整段 ASR，不是快速通道指标）；取消后 **2ms** 动作收尾，`GetAsyncKeyState(VK_LBUTTON)` 确认鼠标已松开。取消后的松键是必要的 OS 输入，不把“取消”误写成底层事件全部未发生。
+- `uia-real.spec.ts` 新增真实长按取消回归；相关 4 个套件现在 **57/57** 通过。该结果证明 `VoiceController → AbortSignal → HID finally release`，**不代表 Orb 的 session cancel、旧轮 turn/end 和新指令接管已验收**，这些仍需单独采样。
+
 ### M4：可选实时模型后端
 
 - 只有 M1–M3 的控制面可验证后，才评估 Gemini Live 等后端是否带来额外收益。

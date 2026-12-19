@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { inflateSync } from 'node:zlib'
@@ -6,9 +6,16 @@ import { describe, expect, it } from 'vitest'
 import { UiaClient } from '../src/uia.ts'
 import { queryUiaSecureRegions } from '../src/capture-privacy.ts'
 import { createProductionWindowsOps } from '../src/windows-native.ts'
+import { createWindowsDesktopBackend } from '../src/windows.ts'
 
 const SECRET = 'fixture-secret-7f3a'
 const fixtureExe = 'D:/dsh/freefall/clients/target/debug/freefall-fixture.exe'
+let nativeOps: ReturnType<typeof createProductionWindowsOps> | undefined
+
+function productionOps(): ReturnType<typeof createProductionWindowsOps> {
+  nativeOps ??= createProductionWindowsOps()
+  return nativeOps
+}
 
 async function until(check: () => boolean, detail: () => string, timeout = 15_000): Promise<void> {
   const started = Date.now()
@@ -128,7 +135,7 @@ describe('real Windows UIA privacy and action readback', () => {
       const regions = await queryUiaSecureRegions(target!.hwnd)
       expect(regions.length).toBe(1)
       expect(JSON.stringify(regions)).not.toContain(SECRET)
-      const ops = createProductionWindowsOps()
+      const ops = productionOps()
       ops.focusWindow(target!.hwnd)
       const bounds = ops.listWindows().windows.find(window => window.hwnd === target!.hwnd)?.frame
       expect(bounds).toBeTruthy()
@@ -150,6 +157,42 @@ describe('real Windows UIA privacy and action readback', () => {
       expect(preserved).toBeGreaterThan(0)
     } finally {
       client.dispose()
+      fixture.kill()
+    }
+  })
+
+  it('aborts a real long press and releases the mouse button', {
+    skip: process.platform !== 'win32' || !existsSync(fixtureExe),
+    timeout: 20_000,
+  }, async () => {
+    const fixture = spawn(fixtureExe, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let stdout = ''
+    fixture.stdout.setEncoding('utf8')
+    fixture.stdout.on('data', (chunk: string) => { stdout += chunk })
+    const controller = new AbortController()
+    try {
+      await until(() => /ready pid=\d+/.test(stdout), () => `fixture did not open: ${stdout}`)
+      const ops = productionOps()
+      const target = ops.listWindows().windows.find(window => window.title === 'Freefall Fixture')
+      expect(target).toBeTruthy()
+      const backend = createWindowsDesktopBackend(ops)
+      const started = Date.now()
+      setTimeout(() => controller.abort(), 400)
+      await expect(backend.longPress({
+        screen: { index: 0, bounds: target!.frame, scale: 1, windowId: target!.hwnd, appName: 'freefall-fixture' },
+        position: [110, 900],
+        durationSeconds: 10,
+      }, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+      expect(Date.now() - started).toBeLessThan(3000)
+      const powershell = join(process.env.SystemRoot ?? 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe')
+      const mouse = execFileSync(powershell, [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        `Add-Type -Namespace OrbTestCancel -Name Mouse -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);'; [OrbTestCancel.Mouse]::GetAsyncKeyState(1) -lt 0`,
+      ], { encoding: 'utf8', windowsHide: true }).trim()
+      expect(mouse).toBe('False')
+      expect(stdout).not.toContain('pressed name=')
+    } finally {
+      controller.abort()
       fixture.kill()
     }
   })
