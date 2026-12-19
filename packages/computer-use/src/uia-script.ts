@@ -33,6 +33,10 @@ namespace DshOrbUia
   {
     public AutomationElement El;
     public long Hwnd;
+    public int Pid;
+    public string Type;
+    public string Name;
+    public System.Windows.Rect Rect;
   }
 
   public class WinInfo
@@ -242,6 +246,8 @@ namespace DshOrbUia
       public string Sig;
       public string Type;
       public string Name;
+      public int Pid;
+      public System.Windows.Rect Rect;
     }
 
     static NodeInfo Describe(AutomationElement el, WalkState st)
@@ -363,6 +369,8 @@ namespace DshOrbUia
       info.Line = line.ToString();
       info.Type = type;
       info.Name = name;
+      try { info.Pid = el.Current.ProcessId; } catch { }
+      try { info.Rect = el.Current.BoundingRectangle; } catch { }
       // Sibling-run signature: digits collapsed so "加载并跳转到第 73 轮" and "...第 74 轮" match.
       StringBuilder sig = new StringBuilder(type);
       sig.Append('|');
@@ -441,6 +449,10 @@ namespace DshOrbUia
             Entry e = new Entry();
             e.El = child;
             e.Hwnd = st.Hwnd;
+            e.Type = nd.Type;
+            e.Name = nd.Name;
+            e.Pid = nd.Pid;
+            e.Rect = nd.Rect;
             refs[r] = e;
             st.Sb.Append(new string(' ', printDepth * 2)).Append(r).Append(' ').Append(nd.Line).Append('\n');
             st.Printed++;
@@ -536,14 +548,35 @@ namespace DshOrbUia
       AutomationElement el = ent.El;
       string actionLow = (action ?? "").Trim().ToLowerInvariant();
 
-      string elName = "";
-      string elType = "";
-      try { elName = Clean(el.Current.Name, 80); elType = TypeName(el.Current.ControlType); } catch { }
       try
       {
         if (el.Current.IsPassword) return Err(id, "secure_field", "密码字段不可读、不可写，也不可点击。");
       }
       catch { }
+
+      // The element object may be alive while the UI has moved or changed owner. Reject
+      // a stale ref before any focus, invoke, or value write rather than acting elsewhere.
+      string elName = "";
+      string elType = "";
+      bool stale = false;
+      try
+      {
+        elName = Clean(el.Current.Name, 80);
+        elType = TypeName(el.Current.ControlType);
+        System.Windows.Rect now = el.Current.BoundingRectangle;
+        stale = el.Current.ProcessId != ent.Pid
+          || elType != ent.Type
+          || elName != ent.Name
+          || Math.Abs(now.X - ent.Rect.X) > 1
+          || Math.Abs(now.Y - ent.Rect.Y) > 1
+          || Math.Abs(now.Width - ent.Rect.Width) > 1
+          || Math.Abs(now.Height - ent.Rect.Height) > 1;
+      }
+      catch (ElementNotAvailableException)
+      {
+        return Err(id, "stale_ref", "控件已不可用（界面变了或该元素已消失）。重新调用 ui_tree。");
+      }
+      if (stale) return Err(id, "stale_ref", "控件的进程、类型、名称或位置已变化。先重新调用 ui_tree 获取新编号，再执行动作。");
 
       string done = "";
       try
