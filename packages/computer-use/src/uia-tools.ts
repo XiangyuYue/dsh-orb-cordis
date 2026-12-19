@@ -38,6 +38,8 @@ const OUTPUT_SCHEMA = {
     ref: { type: 'string' },
     element: { type: 'string' },
     refreshed: { type: 'boolean' },
+    cancelled: { type: 'boolean' },
+    completionUnknown: { type: 'boolean' },
     window: { type: 'number' },
     note: { type: 'string' },
     windows: {
@@ -107,7 +109,7 @@ export function registerUiaTools(ctx: Context, deps: UiaToolDeps = {}): void {
       render: (_args: unknown, value: UiaResponse) => [{ type: 'text' as const, text: renderUiaResponse(value) }],
     },
     isConcurrencySafe: () => false,
-    async execute(args: { window?: string; filter?: string; depth?: number; limit?: number; raw?: boolean }) {
+    async execute(args: { window?: string; filter?: string; depth?: number; limit?: number; raw?: boolean }, exec?: { signal?: AbortSignal }) {
       const uia = client()
       const rawWindow = typeof args.window === 'string' ? args.window.trim() : (args.window === undefined ? '' : String(args.window))
       const selector = parseWindowSelector(rawWindow)
@@ -118,13 +120,13 @@ export function registerUiaTools(ctx: Context, deps: UiaToolDeps = {}): void {
       if (selector.kind === 'hwnd') {
         hwnd = selector.hwnd
       } else if (selector.kind === 'text') {
-        const listed = await uia.request('windows', {}, 8000)
+        const listed = await uia.request('windows', {}, 8000, exec?.signal)
         if (listed.ok !== true) return listed
         const resolved = resolveWindow(listed.windows ?? [], selector)
         if (!resolved.ok) return { ok: false, code: 'no_window', error: resolved.error }
         hwnd = resolved.hwnd
       } else {
-        return await uia.request('windows', {}, 8000)
+        return await uia.request('windows', {}, 8000, exec?.signal)
       }
       const depth = clampInt(args.depth, 2, 60, 18)
       const limit = clampInt(args.limit, 10, 800, 220)
@@ -136,7 +138,7 @@ export function registerUiaTools(ctx: Context, deps: UiaToolDeps = {}): void {
         filter,
         raw: args.raw === true,
         maxChars: 12000,
-      }, 20000)
+      }, 20000, exec?.signal)
     },
   }))
 
@@ -169,7 +171,7 @@ export function registerUiaTools(ctx: Context, deps: UiaToolDeps = {}): void {
       render: (_args: unknown, value: UiaResponse) => [{ type: 'text' as const, text: renderUiaResponse(value) }],
     },
     isConcurrencySafe: () => false,
-    async execute(args: { ref: string; action: string; value?: string; number?: number; refresh?: boolean; settle?: number }) {
+    async execute(args: { ref: string; action: string; value?: string; number?: number; refresh?: boolean; settle?: number }, exec?: { signal?: AbortSignal }) {
       const ref = typeof args.ref === 'string' ? args.ref.trim() : ''
       if (ref === '') return { ok: false, code: 'bad_args', error: 'ref 不能为空；先调用 ui_tree 看控件编号。' }
       const action = typeof args.action === 'string' ? args.action.trim() : ''
@@ -182,7 +184,7 @@ export function registerUiaTools(ctx: Context, deps: UiaToolDeps = {}): void {
       }
       if (args.value !== undefined && args.value !== null) params.value = String(args.value)
       if (typeof args.number === 'number' && Number.isFinite(args.number)) params.number = args.number
-      return await client().request('act', params, 25000)
+      return await client().request('act', params, 25000, exec?.signal)
     },
   }))
 }

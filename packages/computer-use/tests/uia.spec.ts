@@ -3,6 +3,7 @@ import {
   parseWindowSelector,
   renderUiaResponse,
   resolveWindow,
+  UiaClient,
   type UiaWindowInfo,
 } from '../src/uia.ts'
 import { registerUiaTools } from '../src/uia-tools.ts'
@@ -123,6 +124,65 @@ describe('uia tool registration', () => {
     // The tool framework validates the action enum before execute() is reached.
     await expect(uiAct.execute({ ref: 'e1', action: '' })).rejects.toThrow()
     await expect(uiAct.execute({ ref: 'e1', action: 'bogus' })).rejects.toThrow()
+  })
+
+  it('forwards the agent abort signal into the UIA request', async () => {
+    const tools: any[] = []
+    let seenSignal: AbortSignal | undefined
+    const client = {
+      async request(_method: string, _params: Record<string, unknown>, _timeout?: number, signal?: AbortSignal) {
+        seenSignal = signal
+        return { ok: true, refreshed: false }
+      },
+    }
+    registerUiaTools({ tools: { register: (candidate: any) => { tools.push(candidate) } } } as any, { client: client as any })
+    const controller = new AbortController()
+    const uiAct = tools.find(t => t.name === 'ui_act')
+    await uiAct.execute({ ref: 'e1', action: 'click', refresh: false }, { signal: controller.signal })
+    expect(seenSignal).toBe(controller.signal)
+  })
+})
+
+describe('uia cancellation', () => {
+  it('does not start a helper for an already aborted request', async () => {
+    const client = new UiaClient()
+    const controller = new AbortController()
+    controller.abort()
+    const result = await client.request('act', {}, 1000, controller.signal)
+    expect(result).toMatchObject({ ok: false, code: 'aborted', cancelled: true, completionUnknown: true })
+    expect((client as any).child).toBeNull()
+  })
+
+  it('kills an in-flight helper and reports completion as unknown', { skip: process.platform !== 'win32' }, async () => {
+    const client = new UiaClient({ timeoutMs: 10_000 })
+    const controller = new AbortController()
+    try {
+      const pending = client.request('act', { ref: 'e1', action: 'click' }, 10_000, controller.signal)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      controller.abort()
+      const result = await pending
+      expect(result).toMatchObject({ ok: false, code: 'aborted', cancelled: true, completionUnknown: true })
+      expect((client as any).child).toBeNull()
+    } finally {
+      client.dispose()
+    }
+  })
+
+  it('does not start a queued request after it was aborted', { skip: process.platform !== 'win32' }, async () => {
+    const client = new UiaClient({ timeoutMs: 10_000 })
+    const first = new AbortController()
+    const second = new AbortController()
+    try {
+      const active = client.request('act', { ref: 'e1', action: 'click' }, 10_000, first.signal)
+      const queued = client.request('act', { ref: 'e2', action: 'click' }, 10_000, second.signal)
+      second.abort()
+      first.abort()
+      expect(await queued).toMatchObject({ ok: false, code: 'aborted', cancelled: true })
+      expect(await active).toMatchObject({ ok: false, code: 'aborted', cancelled: true })
+      expect((client as any).child).toBeNull()
+    } finally {
+      client.dispose()
+    }
   })
 })
 

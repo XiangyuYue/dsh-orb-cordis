@@ -153,6 +153,12 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 允许安全的只读观察与语音并行；危险动作仍需确认，取消后不得继续坐标输入。
 - 做真实 Windows 应用中的连续指令、改口、打断和恢复测试。
 
+**工具取消的第一块（`0.2.0-dsh.151`，2026-12-19）**：
+
+- `ui_tree` / `ui_act` 现在把 Agent 的 `AbortSignal` 传入 `UiaClient.request()`；排队时已取消不再启动请求，执行中取消会终止 UIA 助手并阻止后续排队动作。
+- 取消返回 `code:'aborted'`、`cancelled:true`、`completionUnknown:true`。COM 动作可能已经发生，杀死助手不是回滚，模型必须重新读取目标窗口状态。
+- 新增预取消、执行中取消、排队取消、signal 转发等 16 项 UIA 测试；其余去重后 638 项相关测试通过，build/pack/install 完成，未自动重启。真实工具取消时延和其他 HID 路径仍需后续验收。
+
 ### M4：可选实时模型后端
 
 - 只有 M1–M3 的控制面可验证后，才评估 Gemini Live 等后端是否带来额外收益。

@@ -38,6 +38,8 @@ export interface UiaResponse {
   refreshed?: boolean
   window?: number
   note?: string
+  cancelled?: boolean
+  completionUnknown?: boolean
 }
 
 export interface UiaClientOptions {
@@ -61,6 +63,7 @@ export class UiaClient {
     resolve: (value: UiaResponse) => void
     reject: (error: Error) => void
     timer: ReturnType<typeof setTimeout>
+    cleanup: () => void
   } | null = null
   private seq = 0
   private queue: Promise<unknown> = Promise.resolve()
@@ -139,6 +142,7 @@ export class UiaClient {
     if (pending === null) return
     if (typeof parsed.id === 'number' && parsed.id !== 0 && parsed.id !== pending.id) return
     clearTimeout(pending.timer)
+    pending.cleanup()
     this.pending = null
     pending.resolve(parsed)
   }
@@ -147,6 +151,7 @@ export class UiaClient {
     const pending = this.pending
     if (pending === null) return
     clearTimeout(pending.timer)
+    pending.cleanup()
     this.pending = null
     pending.reject(error)
   }
@@ -162,14 +167,15 @@ export class UiaClient {
   }
 
   /** Queue one request; never runs two requests concurrently. */
-  request(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<UiaResponse> {
+  request(method: string, params: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<UiaResponse> {
     const run = async (): Promise<UiaResponse> => {
+      if (signal?.aborted) return abortedUiaResponse()
       if (process.platform !== 'win32') {
         return { ok: false, code: 'unsupported', error: 'ui_tree / ui_act 目前只支持 Windows。' }
       }
       // Reject stray bytes from any previous crashed process before starting a new one.
       try {
-        return await this.send(method, params, timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+        return await this.send(method, params, timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS, signal)
       } finally {
         // Nothing to clean up on success; failures already reset `child`.
       }
@@ -179,7 +185,8 @@ export class UiaClient {
     return next
   }
 
-  private send(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<UiaResponse> {
+  private send(method: string, params: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<UiaResponse> {
+    if (signal?.aborted) return Promise.resolve(abortedUiaResponse())
     if (this.child === null) {
       if (this.pending !== null) {
         clearTimeout(this.pending.timer)
@@ -198,6 +205,7 @@ export class UiaClient {
         if (this.pending === null || this.pending.id !== id) return
         const pending = this.pending
         this.pending = null
+        pending.cleanup()
         // A hung UIA call can block the helper indefinitely: kill it and let the next call respawn.
         const hung = this.child
         this.child = null
@@ -206,15 +214,44 @@ export class UiaClient {
         }
         pending.reject(new Error(`ui_tree/ui_act 等待 ${timeoutMs} ms 无响应，已重启 UIA 助手。目标窗口可能卡住了；稍后重试或改用截图。`))
       }, timeoutMs)
-      this.pending = { id, resolve, reject, timer }
+      const onAbort = (): void => {
+        if (this.pending?.id !== id) return
+        const pending = this.pending
+        this.pending = null
+        pending.cleanup()
+        // A COM call cannot be interrupted reliably. Kill the helper to prevent later
+        // requests, but tell the model the target may already have changed.
+        const current = this.child
+        this.child = null
+        if (current !== null) {
+          try { current.kill() } catch { /* already gone */ }
+        }
+        resolve(abortedUiaResponse())
+      }
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      this.pending = { id, resolve, reject, timer, cleanup }
+      signal?.addEventListener('abort', onAbort, { once: true })
       try {
         child.stdin.write(payload + '\n')
       } catch (error) {
-        clearTimeout(timer)
+        cleanup()
         this.pending = null
         reject(error instanceof Error ? error : new Error(String(error)))
       }
     })
+  }
+}
+
+function abortedUiaResponse(): UiaResponse {
+  return {
+    ok: false,
+    code: 'aborted',
+    cancelled: true,
+    completionUnknown: true,
+    error: '这次 UIA 请求已取消。底层动作可能已经完成，不能据此判断目标未改变；请重新读取窗口状态。',
   }
 }
 
