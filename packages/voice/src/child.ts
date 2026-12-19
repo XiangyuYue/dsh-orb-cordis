@@ -88,6 +88,10 @@ interface ConfigureMessage {
     readonly asrTokens?: string
     readonly asrVad?: string
     readonly tts?: string
+    readonly onlineEncoder?: string
+    readonly onlineDecoder?: string
+    readonly onlineJoiner?: string
+    readonly onlineTokens?: string
   }
 }
 
@@ -298,6 +302,7 @@ class Engine {
   private armedKeyword = false
   private vad: VadEar | undefined
   private worker: Worker | undefined
+  private onlineWorker: Worker | undefined
   private workerReady = false
   private jobs: Job[] = []
   private decoding = false
@@ -1041,9 +1046,13 @@ class Engine {
       const open = this.vad.speaking === true || this.voiceRun >= OPEN_VOICE_RUN
       if (open) {
         // 开口了：先把之前扣下的那几帧补回去，否则每次开头都缺 60ms，声母会糊。
-        for (const frame of this.pendingFrames) this.vad.push(frame)
+        for (const frame of this.pendingFrames) {
+          this.vad.push(frame)
+          this.onlineAudio(frame)
+        }
         this.pendingFrames = []
         this.vad.push(samples)
+        this.onlineAudio(samples)
       } else {
         if (framePeak >= NOISE_GATE_PEAK) {
           this.pendingFrames.push(samples.slice())
@@ -1248,8 +1257,10 @@ class Engine {
             this.segmentMode = this.mode
             this.segmentSpeechId = this.trace.nextSpeechId()
             this.trace.mark('vad-open', { speechId: this.segmentSpeechId, mode: this.mode })
+            this.onlineWorker?.postMessage({ type: 'start', speechId: this.segmentSpeechId })
           } else {
             this.trace.mark('vad-close', { speechId: this.segmentSpeechId, mode: this.segmentMode })
+            this.onlineWorker?.postMessage({ type: 'finish' })
           }
           debug(`vad open=${open} mode=${this.mode} segment=${this.segmentMode}`)
           this.watchBargeIn(open)
@@ -1280,6 +1291,48 @@ class Engine {
       if (this.worker === worker) fail(error)
     })
     this.worker = worker
+    this.startOnline()
+  }
+
+  /** Optional local Zipformer stream; absence never disables the established final-ASR path. */
+  private startOnline(): void {
+    if (this.onlineWorker) return
+    const encoder = this.paths?.onlineEncoder
+    const decoder = this.paths?.onlineDecoder
+    const joiner = this.paths?.onlineJoiner
+    const tokens = this.paths?.onlineTokens
+    if (!encoder || !decoder || !joiner || !tokens) return
+    if (![encoder, decoder, joiner, tokens].every((file) => existsSync(file))) return
+    try {
+      const worker = new Worker(new URL('./online-decode-worker.mjs', import.meta.url), {
+        workerData: { encoder, decoder, joiner, tokens },
+      })
+      worker.on('message', (message: { type?: string, speechId?: string, text?: string, error?: string }) => {
+        if (this.onlineWorker !== worker) return
+        if (message.type === 'partial' && message.text) {
+          this.trace.mark('online-partial', { speechId: message.speechId })
+          emit({ type: 'partial', speechId: message.speechId, text: message.text })
+        } else if (message.type === 'final') {
+          this.trace.mark('online-final', { speechId: message.speechId })
+        } else if (message.type === 'error') {
+          fail(message.error ?? 'online ASR failed')
+        }
+      })
+      worker.on('error', (error) => {
+        if (this.onlineWorker === worker) fail(error)
+      })
+      this.onlineWorker = worker
+    } catch (error) {
+      fail(error)
+    }
+  }
+
+  private onlineAudio(samples: Float32Array): void {
+    const worker = this.onlineWorker
+    if (!worker) return
+    const bytes = new ArrayBuffer(samples.byteLength)
+    new Uint8Array(bytes).set(new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength))
+    worker.postMessage({ type: 'audio', samples: bytes }, [bytes])
   }
 
   /** Drop the recognizer and its queued segments; a later enable rebuilds them. */
@@ -1292,6 +1345,9 @@ class Engine {
     this.decoding = false
     this.pending.clear()
     if (worker) void worker.terminate()
+    const online = this.onlineWorker
+    this.onlineWorker = undefined
+    if (online) void online.terminate()
   }
 
   /**

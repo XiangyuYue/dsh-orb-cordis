@@ -5,6 +5,7 @@
  */
 
 import { pinyin } from 'pinyin-pro'
+import { DEFAULT_STOP_PHRASES } from './keywords.ts'
 
 const IGNORED = /[\s\p{P}\p{S}]+/gu
 
@@ -86,6 +87,26 @@ export function mentions(text: string, phrase: string): boolean {
 export function isDismiss(text: string, phrases: readonly string[]): boolean {
   return containsAny(text, phrases)
     || phrases.some((phrase) => syllables(phrase).length >= 2 && containsPhonetic(text, phrase))
+}
+
+/**
+ * Conservative stop intent for a *partial* transcript. Longer stop phrases are
+ * exact, with an optional wake prefix; a single 停 never matches 停车场/暂停.
+ */
+export function isExplicitStop(text: string, wakeWords: readonly string[] = []): boolean {
+  let spoken = normalizeUtterance(text)
+  if (!spoken) return false
+  const prefixes = [...wakeWords].map(normalizeUtterance).filter(Boolean).sort((a, b) => b.length - a.length)
+  for (const prefix of prefixes) {
+    if (spoken.startsWith(prefix)) {
+      spoken = spoken.slice(prefix.length)
+      break
+    }
+  }
+  return DEFAULT_STOP_PHRASES.some((phrase) => {
+    const stop = normalizeUtterance(phrase)
+    return spoken === stop || spoken === `${stop}了`
+  })
 }
 
 /**

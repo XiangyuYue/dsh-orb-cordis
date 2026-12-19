@@ -519,6 +519,84 @@ describe('voice lifecycle', () => {
     voice.close()
   })
 
+  it('uses partial text only for a conservative stop candidate', () => {
+    const settings = settingsWith({ interjectKeyword: '阿岚', wakeWords: ['阿岚', '你好阿岚'] })
+    const child = fakeChild()
+    const stops: { speechId?: string, turn?: number }[] = []
+    const prompts: string[] = []
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send() {},
+      open: () => child.link,
+      stopTurn: (context) => { stops.push({ speechId: context?.speechId, turn: context?.turn }) },
+      interject: (text) => { prompts.push(text) },
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    child.emit({ type: 'partial', speechId: 's-partial-1', text: '停车场' })
+    assert.deepEqual(stops, [], 'a stop substring inside another word must not stop')
+    child.emit({ type: 'partial', speechId: 's-partial-1', text: '阿岚' })
+    child.emit({ type: 'partial', speechId: 's-partial-1', text: '阿岚停' })
+    child.emit({ type: 'partial', speechId: 's-partial-1', text: '阿岚停' })
+    child.emit({ type: 'utterance', text: '阿岚停', mode: 'interject', keyword: true, speechId: 's-partial-1' })
+    assert.deepEqual(stops, [{ speechId: 's-partial-1', turn: 1 }], 'partial stop fires once')
+    assert.deepEqual(prompts, [], 'the final stopped text is not a new prompt')
+    voice.close()
+  })
+
+  it('lets an unstable partial stop retract before the debounce fires', async () => {
+    const settings = settingsWith({ interjectKeyword: '阿岚', wakeWords: ['阿岚'] })
+    const child = fakeChild()
+    let stops = 0
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send() {},
+      open: () => child.link,
+      stopTurn: () => { stops += 1 },
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    child.emit({ type: 'partial', speechId: 's-retract', text: '停' })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    child.emit({ type: 'partial', speechId: 's-retract', text: '停车场' })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(stops, 0, '停 → 停车场 must not stop the turn')
+    voice.close()
+  })
+
+  it('waits briefly for a stable partial stop, but accepts a final stop at once', async () => {
+    const settings = settingsWith({ interjectKeyword: '阿岚', wakeWords: ['阿岚'] })
+    const child = fakeChild()
+    let stops = 0
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send() {},
+      open: () => child.link,
+      stopTurn: () => { stops += 1 },
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    child.emit({ type: 'partial', speechId: 's-stable', text: '阿岚停' })
+    assert.equal(stops, 0)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(stops, 1)
+    child.emit({ type: 'partial', speechId: 's-final', text: '停' })
+    child.emit({ type: 'utterance', text: '停', mode: 'interject', speechId: 's-final' })
+    assert.equal(stops, 2, 'a final stop need not wait for the partial debounce')
+    child.emit({ type: 'utterance', text: '停', mode: 'interject', speechId: 's-final' })
+    assert.equal(stops, 2, 'the already-stopped phrase is consumed once')
+    voice.close()
+  })
+
   it('speaks the part of a settled message that rewrites the streamed text', () => {
     const settings = settingsWith()
     const child = fakeChild()

@@ -132,6 +132,13 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 
 当前本地 SenseVoice 是整段离线识别，现有云端请求也是整段 JSON，**没有部分文本流可包装**。`dsh.148` 完成的是独立的声学停止通道，不是 M2 的部分 ASR。下一步需要单独选择真正的增量识别路径，不能用提前结束 VAD 冒充。
 
+**真正的部分 ASR 已接通（`0.2.0-dsh.149`，2026-12-19）**：
+
+- 新增本地 `sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`（Apache-2.0，来源与 revision 记录在 `D:\dsh-home\speech-to-text\streaming-zipformer-zh-14M\SOURCE.md`）。无需新增云端 Workspace ID，也不把持续麦克风控交给新的云服务。
+- `online-decode-worker.mjs` 使用 sherpa `OnlineRecognizer`：官方 WAV 在结束前产生 partial，结束只有一次 final。`online-child.test.ts` 进一步证明同一 VAD 句子的 partial 与原 `utterance` 共享 `speechId`，原整段识别链不受替代。
+- 部分文本只做停止/插话候选；提交新指令仍由原来的整段 ASR 决定。`isExplicitStop()` 只接受完整停止短语和允许的名字前缀，`停车场`、背景附和和长新指令不能误停。部分停止另有 250ms 撤回窗，`停 → 停车场` 已做负例；最终停止文本立即执行，声学 `stop-intent` 不增加这段等待。
+- 去重后 635 项相关测试通过，类型检查/build/pack/install 全过，未自动重启。部分 ASR 已落地，但**附和/背景语义仲裁、真实声学命中/误触发、五段延迟基线和工具取消仍未完成**，M2 不能整体标记完成。
+
 ### M3：听、说、看、执行并行
 
 - 继续复用 DXGI/ffmpeg，不依赖本机已被拒绝的 WGC。

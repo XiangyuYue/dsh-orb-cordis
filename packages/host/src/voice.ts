@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { isDismiss, isInterject, normalizeUtterance } from '@dsh-orb/voice/dismiss'
+import { isDismiss, isExplicitStop, isInterject, normalizeUtterance } from '@dsh-orb/voice/dismiss'
 import { createIdle, stepIdle, type IdleClock } from '@dsh-orb/voice/idle'
 import { holdsDevice, listenMode, transcribing, type ListenMode } from '@dsh-orb/voice/listen'
 import {
@@ -92,6 +92,8 @@ const RESTART_LIMIT = 3
  * is restarted.
  */
 const SLOW_RETRY_MS = 30_000
+/** Let an unstable partial like 停 → 停车场 retract before it cancels work. */
+const PARTIAL_STOP_DEBOUNCE_MS = 250
 
 const VOICE_DEBUG_MARKER = join(tmpdir(), 'dsh-orb-voice-debug.on')
 const VOICE_DEBUG_LOG = join(tmpdir(), 'dsh-orb-voice-debug.log')
@@ -142,6 +144,7 @@ export class VoiceController {
   private activeSpeechTurn: number | undefined
   /** Speech consumed as a stop intent must never come back as a new user prompt. */
   private readonly stoppedSpeechIds = new Set<string>()
+  private readonly pendingStops = new Map<string, { text: string, timer: ReturnType<typeof setTimeout> }>()
   /** Mirrors Orb.turnEpoch because beginTurn is called for every new Orb turn. */
   private voiceTurn = 0
   /** 子进程最近一次采集带不带回声消除。还没收到 mic 时按没有算。 */
@@ -214,6 +217,7 @@ export class VoiceController {
    */
   close(): void {
     this.closing = true
+    this.clearPendingStops()
     this.live = false
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
@@ -307,6 +311,7 @@ export class VoiceController {
   beginTurn(): void {
     debug('beginTurn')
     this.voiceTurn += 1
+    this.clearPendingStops()
     this.agentBusy = true
     this.muted = false
     this.stopping = false
@@ -553,25 +558,31 @@ export class VoiceController {
         this.poll()
         return
       }
+      this.cancelPendingStop(speechId)
       if (speechId !== this.activeSpeechId) this.activeSpeechTurn = this.voiceTurn
       if (speechId) this.activeSpeechId = speechId
       this.activeSpeechTurn ??= this.voiceTurn
       this.trace.mark('utterance', { speechId, turn: this.activeSpeechTurn, mode: typeof record.mode === 'string' ? record.mode : undefined })
+      const settings = this.settings()
+      if (isExplicitStop(record.text, [...settings.wakeWords, settings.interjectKeyword])) {
+        this.consumeStopIntent(speechId, 'partial')
+        return
+      }
       this.onUtterance(record.text, record.mode, record.keyword === true, speechId, this.activeSpeechTurn)
+      return
+    }
+    if (type === 'partial' && typeof record?.text === 'string') {
+      const speechId = typeof record.speechId === 'string' ? record.speechId : undefined
+      if (speechId !== this.activeSpeechId) this.activeSpeechTurn = this.voiceTurn
+      if (speechId) this.activeSpeechId = speechId
+      this.activeSpeechTurn ??= this.voiceTurn
+      this.trace.mark('partial', { speechId, turn: this.activeSpeechTurn })
+      this.deferPartialStop(speechId, record.text)
       return
     }
     if (type === 'stop-intent') {
       const speechId = typeof record?.speechId === 'string' ? record.speechId : undefined
-      if (speechId) {
-        this.activeSpeechId = speechId
-        this.stoppedSpeechIds.add(speechId)
-      }
-      this.activeSpeechTurn ??= this.voiceTurn
-      this.trace.mark('intent-stop', { speechId, turn: this.activeSpeechTurn, accepted: true })
-      this.stopping = this.agentBusy
-      this.apply({ type: 'stop' })
-      this.options.stopTurn?.({ speechId, turn: this.activeSpeechTurn })
-      this.poll()
+      this.consumeStopIntent(speechId, 'keyword')
       return
     }
     if (type === 'audio' && typeof record?.id === 'string' && typeof record.pcm === 'string') {
@@ -593,6 +604,53 @@ export class VoiceController {
       this.apply({ type: 'playback-ended', id: record.id })
       this.poll()
     }
+  }
+
+  private consumeStopIntent(speechId: string | undefined, source: 'keyword' | 'partial'): void {
+    this.cancelPendingStop(speechId)
+    if (speechId && this.stoppedSpeechIds.has(speechId)) return
+    if (speechId) {
+      this.activeSpeechId = speechId
+      this.stoppedSpeechIds.add(speechId)
+    }
+    this.activeSpeechTurn ??= this.voiceTurn
+    this.trace.mark('intent-stop', { speechId, turn: this.activeSpeechTurn, mode: source, accepted: true })
+    this.stopping = this.agentBusy
+    this.apply({ type: 'stop' })
+    this.options.stopTurn?.({ speechId, turn: this.activeSpeechTurn })
+    this.poll()
+  }
+
+  private deferPartialStop(speechId: string | undefined, text: string): void {
+    if (!speechId || this.stoppedSpeechIds.has(speechId)) return
+    const settings = this.settings()
+    const explicit = isExplicitStop(text, [...settings.wakeWords, settings.interjectKeyword])
+    const existing = this.pendingStops.get(speechId)
+    if (!explicit) {
+      this.cancelPendingStop(speechId)
+      return
+    }
+    if (existing?.text === text) return
+    if (existing) clearTimeout(existing.timer)
+    const timer = setTimeout(() => {
+      this.pendingStops.delete(speechId)
+      this.consumeStopIntent(speechId, 'partial')
+    }, PARTIAL_STOP_DEBOUNCE_MS)
+    timer.unref?.()
+    this.pendingStops.set(speechId, { text, timer })
+  }
+
+  private cancelPendingStop(speechId: string | undefined): void {
+    if (!speechId) return
+    const pending = this.pendingStops.get(speechId)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    this.pendingStops.delete(speechId)
+  }
+
+  private clearPendingStops(): void {
+    for (const pending of this.pendingStops.values()) clearTimeout(pending.timer)
+    this.pendingStops.clear()
   }
 
   /**
