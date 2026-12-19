@@ -137,7 +137,9 @@ class Ring {
 
 class VadEar {
   private detector: { acceptWaveform(samples: Float32Array): void, isDetected(): boolean, isEmpty(): boolean, front(copy: boolean): { start: number, samples: Float32Array }, pop(): void, flush(): void, reset(): void }
-  private readonly frameSize = 512
+  // 50 ms input chunks keep reset/segment boundaries stable for short commands;
+  // 512-sample chunks intermittently skip every other utterance after resets.
+  private readonly frameSize = 800
   private readonly padSamples: number
   private readonly minSilenceSamples: number
   private absFed = 0
@@ -236,12 +238,21 @@ class VadEar {
         if (head.length) speech = concat(head, segment.samples)
       }
       this.lastEnd = end
-      this.detector.pop()
+      // Front() is only valid until Pop/Reset. enqueue() copies the samples
+      // synchronously, so finish that copy before invalidating the native view.
       this.onSegment(speech)
+      this.detector.pop()
       // sherpa VAD otherwise stops opening after four drained segments even
       // though PCM keeps arriving. enqueue() has copied the samples, so the
       // native detector can be reset without invalidating the ASR job.
       this.detector.reset()
+      // Reset also restarts the native sample timeline. Keeping the old
+      // absolute offsets would make the next segment's gap negative and its
+      // preroll come from an unrelated earlier utterance.
+      this.absFed = 0
+      this.history = []
+      this.lastEnd = -Infinity
+      this.preroll = undefined
     }
   }
 
@@ -343,20 +354,11 @@ class Engine {
   /** 心跳窗口内的峰值：有采样不等于有声音，零值流只能靠峰值认出来。 */
   private peakSinceHeartbeat = 0
   private silentHeartbeats = 0
-  /** 起播头两秒的峰值：这台机器的 Intel 智音阵列会给一条零值流，越早认出来越好。 */
-  /** 复用一块零缓冲，避免每帧分配。 */
-  private silent(length: number): Float32Array {
-    if (this.quietFrame.length !== length) this.quietFrame = new Float32Array(length)
-    return this.quietFrame
-  }
-
   private startupPeak = 0
   /** 连续多少帧过门限：用来把键盘敲击这种 1–2 帧的脉冲和真正的说话区分开。 */
   private voiceRun = 0
   /** 开口之前暂时扣下的帧：判定开口后补回去，避免吃掉字头。 */
   private pendingFrames: Float32Array[] = []
-  /** 喂给 VAD 的静音帧缓冲（不足一帧时按长度截取）。 */
-  private quietFrame = new Float32Array(0)
   private startupChecked = false
   private sourceStartedAt = 0
   private spoken: SpokenLine[] = []
@@ -1041,8 +1043,8 @@ class Engine {
     if (this.mode === 'command') this.feedKeywords(samples)
     const level = this.meter.push(samples, Date.now())
     if (level !== undefined) emit({ type: 'level', value: level })
-    // 起句门槛：还没开口时，未达标的帧按静音喂给 VAD —— 键盘敲击开不了句子，
-    // 但 VAD 仍然看得到连续静音，不会因为缺帧把一句话永远判不结束。已经在说话就原样喂。
+    // voiceRun 只用于保留语音头与在线识别门控；真实 PCM 始终进入 VAD，
+    // 由 minSpeechDuration 拒绝孤立键盘声，不能再用静音替换抹掉短命令的开头。
     if (this.vad) {
       const open = this.vad.speaking === true || this.voiceRun >= OPEN_VOICE_RUN
       if (open) {
@@ -1059,7 +1061,10 @@ class Engine {
           this.pendingFrames.push(samples.slice())
           if (this.pendingFrames.length > OPEN_VOICE_RUN) this.pendingFrames.shift()
         }
-        this.vad.push(this.silent(samples.length))
+        // Keep the real onset. Replacing low frames with zeros can erase a
+        // short command after a VAD reset; minSpeechDuration already rejects
+        // isolated keyboard clicks without corrupting the following speech.
+        this.vad.push(samples)
       }
     }
     // The ASR text of a short name is unreliable («下培鱼» for «大肥鱼»), so an

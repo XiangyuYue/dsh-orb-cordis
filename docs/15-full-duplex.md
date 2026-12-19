@@ -210,6 +210,14 @@ Freefall 的 Gemini Live 全双工可以作为后续**可选实验后端**，但
 - 修复 `stopTurn()` 与真实 `turn/end` 都能调用 `finishTurn()` 造成的重复关闭：`finishTurn()` 现在在 `turnRunning=false` 时直接返回，避免重复 `turn-end`、重复广播和重复语音/日记收尾；`turn/end` 后 `startPendingPrompt()` 不变，新指令接管不受影响。
 - 完整 Orb runtime **46/46** 通过，host 类型检查通过。测试运行器有既有未释放句柄，定向 trace 在断言完成后人工停止；完整套件用 `--test-force-exit` 收尾，不能把测试进程句柄问题写成已修复。已 build/pack/install，profile 备份为 `package.json.bak-dsh157-20261219-120631`，未自动重启 DSH。
 
+**短命令与长间隔监听稳定性（`0.2.0-dsh.158`，2026-12-19）**：
+
+- 长间隔压力测试抓到了三个叠加问题：`Front()` 引用在 `pop/reset` 后才交给 ASR；native reset 后 `segment.start` 倒退而 `absFed/history/lastEnd` 仍沿用旧时间线；开口前低帧被替换为静音，导致短「停」丢失或变成「行」。不是麦克风故障，也不是单纯 ASR 随机误判。
+- `VadEar.drain()` 现在先让 `enqueue()` 复制分段再 `pop/reset`，同时重置 native 时间线对应的绝对偏移；`onAudio()` 始终向 VAD 送真实 PCM，`voiceRun` 只保留语音头/在线识别门控，键盘声由 `minSpeechDuration` 拒绝。喂入块使用 50ms（800 采样）。
+- 新增 `vad-audio-integrity.test.ts` 与 `fixtures/stop.wav`：连续 5 次「停」必须全部识别为停，不能只检查分段数。完整语音/宿主 **150 过 / 0 失败 / 6 跳过**，voice 类型检查通过。
+- 源码 27 秒间隔连续 20 轮：**10 停止 + 10 附和 + 0 误插话 + 正常退出**；停止 P50/P95 **2078/2757ms**，附和处理 **2117/2169ms**。安装版 12 轮：**6 + 6 + 0**，停止 **2071/2604ms**，附和 **2134/2156ms**。均含 VAD、整段 ASR 和测试时序，不是快速通道成绩或真人外放指标。
+- 已 build/pack/install，profile 备份为 `package.json.bak-dsh158-20261219-152420`，未自动重启 DSH。首次 pnpm install 返回一次无最终错误的失败，原命令重试成功并核对安装版本；真人独立声源与真实连续播报仍待验收。
+
 ### M4：可选实时模型后端
 
 - 只有 M1–M3 的控制面可验证后，才评估 Gemini Live 等后端是否带来额外收益。
