@@ -136,7 +136,7 @@ class Ring {
 }
 
 class VadEar {
-  private detector: { acceptWaveform(samples: Float32Array): void, isDetected(): boolean, isEmpty(): boolean, front(copy: boolean): { start: number, samples: Float32Array }, pop(): void, flush(): void }
+  private detector: { acceptWaveform(samples: Float32Array): void, isDetected(): boolean, isEmpty(): boolean, front(copy: boolean): { start: number, samples: Float32Array }, pop(): void, flush(): void, reset(): void }
   private readonly frameSize = 512
   private readonly padSamples: number
   private readonly minSilenceSamples: number
@@ -216,6 +216,7 @@ class VadEar {
     // Discard a segment the old mode had already produced; it must not become an utterance
     // after the mode changed.
     while (!this.detector.isEmpty()) this.detector.pop()
+    this.detector.reset()
     if (wasSpeaking) this.onSpeech(false)
   }
 
@@ -237,6 +238,10 @@ class VadEar {
       this.lastEnd = end
       this.detector.pop()
       this.onSegment(speech)
+      // sherpa VAD otherwise stops opening after four drained segments even
+      // though PCM keeps arriving. enqueue() has copied the samples, so the
+      // native detector can be reset without invalidating the ASR job.
+      this.detector.reset()
     }
   }
 
