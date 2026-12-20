@@ -280,6 +280,11 @@ export class VoiceController {
     return this.hold
   }
 
+  /** A co-watch remark uses the same speaker queue; do not inspect the screen over it. */
+  speechBusy(): boolean {
+    return bodyBusy(this.queue) || localBusy(this.queue)
+  }
+
   /** The settings file changed. Switches take effect without reloading a model. */
   applySettings(): void {
     debug(`apply-settings live=${this.live} tts=${this.ttsOn()} enabled=${this.queue.enabled}`)

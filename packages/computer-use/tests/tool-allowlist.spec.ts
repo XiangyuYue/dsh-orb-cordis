@@ -72,6 +72,15 @@ describe('orb ball tool allowlist', () => {
     expect(fake.visibleNow()).toHaveLength(VISIBLE.length)
   })
 
+  it('gives the independent observer screen_watch and nothing else', () => {
+    const fake = fakeAgent('co-watch', ['screen_watch', 'co_watch', 'click', 'read', 'web_search', 'cua_run_code'])
+    const dispose = restrictBallAgentTools(fake.agent)
+    expect(dispose).toBeTypeOf('function')
+    expect(fake.calls[0]!.allow).toEqual(['screen_watch'])
+    expect(fake.visibleNow()).toEqual(['screen_watch'])
+    dispose!()
+  })
+
   it('does nothing when no tools would be hidden', () => {
     const small = ['click', 'ui_tree', 'ui_act']
     const fake = fakeAgent(BALL_PRESET, small)
@@ -121,9 +130,9 @@ describe('installToolAllowlist wiring', () => {
   })
 
   it('allowlist contains the tools the ball persona references', () => {
-    for (const name of ['ui_tree', 'ui_act', 'click', 'hotkey', 'screen_watch', 'web_search', 'web_fetch', 'progress_update', 'read', 'write', 'edit', 'grep', 'glob']) {
+    for (const name of ['ui_tree', 'ui_act', 'click', 'hotkey', 'screen_watch', 'co_watch', 'web_search', 'web_fetch', 'progress_update', 'read', 'write', 'edit', 'grep', 'glob']) {
       expect(ORB_INHERITED_TOOL_ALLOWLIST.has(name)).toBe(true)
     }
-    expect(ORB_INHERITED_TOOL_ALLOWLIST.size).toBe(22)
+    expect(ORB_INHERITED_TOOL_ALLOWLIST.size).toBe(23)
   })
 })

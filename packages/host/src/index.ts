@@ -10,6 +10,7 @@ import { installOrbServices, watchOrbPermissions } from './services.ts'
 import { watchAppearance } from './appearance.ts'
 import { OrbRuntime, type OrbContext } from './orb.ts'
 import { createSendToPhoneTool } from './tool-send-to-phone.ts'
+import { createCoWatchTool } from './tool-co-watch.ts'
 import { exemptReleaseAge, ownPackage, UpdateChecker } from './update.ts'
 import { DEFERRED_INSTALL_CEILING_MS, deferredInstallInProgress } from './deferred-install.ts'
 import { KOFFI_DIR_ENV, ownPackageRoot, removeStaleStages, stageKoffi } from './native-images.ts'
@@ -95,6 +96,7 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
     // 她自己的手机通道：工具挂在全局层，球会话和主窗口会话都看得到——它只是把一个文件递到
     // 他手机上，跟哪个会话无关。注册交给 effect，插件重载时这个工具必须跟着从表里摘掉。
     const detachSendToPhone = registerSendToPhone(ctx, runtime)
+    const detachCoWatch = registerCoWatch(ctx, runtime)
     const detachQuestions = runtime.attachQuestions()
     const detachPermissions = watchOrbPermissions(ctx, store)
     const detachRoutes = registerOrbRoutes({ ctx, store, tcc, control: runtime })
@@ -138,6 +140,7 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
     return () => {
       cancelled = true
       detachSendToPhone?.()
+      detachCoWatch?.()
       detachQuestions()
       detachPermissions()
       detachRoutes()
@@ -149,6 +152,20 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
       runtime.halt()
     }
   })
+}
+
+function registerCoWatch(ctx: OrbContext, runtime: OrbRuntime): (() => void) | undefined {
+  const tools = ctx.get('tools') as { register(definition: unknown): () => void } | undefined
+  if (tools === undefined) {
+    console.error('dsh-orb: tools service is missing; co_watch stays unregistered')
+    return undefined
+  }
+  try {
+    return tools.register(createCoWatchTool(runtime))
+  } catch (error) {
+    console.error(`dsh-orb: co_watch not registered: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
 }
 
 /**

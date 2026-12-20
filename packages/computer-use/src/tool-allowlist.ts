@@ -44,7 +44,11 @@ export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'web_search',
   'web_fetch',
   'screen_watch',
+  'co_watch',
 ])
+
+export const CO_WATCH_PRESET = 'co-watch'
+export const CO_WATCH_TOOL_ALLOWLIST: ReadonlySet<string> = new Set(['screen_watch'])
 
 /** Minimal structural types so the helper works against the real ctx and test fakes alike. */
 export interface ToolScopeLike {
@@ -68,7 +72,11 @@ export interface BallAgentLike {
  * Returns the disposer, or `undefined` when nothing was restricted.
  */
 export function restrictBallAgentTools(agent: BallAgentLike, log?: (message: string) => void): (() => void) | undefined {
-  if (presetOf(agent) !== BALL_PRESET) return undefined
+  const preset = presetOf(agent)
+  const allowlist = preset === BALL_PRESET
+    ? ORB_INHERITED_TOOL_ALLOWLIST
+    : preset === CO_WATCH_PRESET ? CO_WATCH_TOOL_ALLOWLIST : undefined
+  if (allowlist === undefined) return undefined
   const tools = agent.ctx?.tools
   if (tools === undefined) return undefined
   let visible: string[]
@@ -82,15 +90,15 @@ export function restrictBallAgentTools(agent: BallAgentLike, log?: (message: str
     log?.(`orb: reading tool catalog for ${String(agent.id)} failed: ${messageOf(error)}`)
     return undefined
   }
-  const allowed = visible.filter(name => ORB_INHERITED_TOOL_ALLOWLIST.has(name))
+  const allowed = visible.filter(name => allowlist.has(name))
   if (allowed.length === visible.length) return undefined
-  log?.(`orb: ball tool allowlist sees ${visible.length} tools, keeping ${allowed.length}`)
+  log?.(`orb: ${preset} tool allowlist sees ${visible.length} tools, keeping ${allowed.length}`)
   try {
     return tools.restrict({ allow: allowed })
   } catch (error) {
     // `allow` validates names against the inherited catalog; if an entry is agent-owned rather
     // than inherited, fall back to denying everything else (deny accepts any name).
-    const deny = visible.filter(name => !ORB_INHERITED_TOOL_ALLOWLIST.has(name))
+    const deny = visible.filter(name => !allowlist.has(name))
     if (deny.length === 0) return undefined
     try {
       return tools.restrict({ deny })

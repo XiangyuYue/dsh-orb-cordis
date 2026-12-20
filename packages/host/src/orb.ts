@@ -83,6 +83,7 @@ import {
   type MobileMessage,
 } from './mobile.ts'
 import { MobileAudioOutbox, type MobileAudioClip } from './mobile-audio.ts'
+import { CoWatchController, restrictCoWatchAgentTools, type CoWatchStatus } from './co-watch.ts'
 
 /**
  * One piece of a prompt as the session controller admits it: text, an uploaded image
@@ -155,6 +156,13 @@ export interface OrbContext {
       readonly reasoningEffort?: string
     }): Promise<unknown>
     cancel(request: { readonly sessionId: string }): Promise<unknown>
+    state?(request: { readonly sessionId: string }, signal: AbortSignal): Promise<{ readonly cursor: number }>
+    wait?(request: {
+      readonly sessionId: string
+      readonly afterSeq?: number
+      readonly timeoutMs?: number
+      readonly maxMessages?: number
+    }, signal: AbortSignal): Promise<unknown>
   }
   readonly sessions: {
     get(id: string): {
@@ -535,6 +543,8 @@ export class OrbRuntime {
   /** Wake, command, and speech. The child stays down until this install has one. */
   private readonly voice: VoiceController
   private readonly voiceDownloads: VoiceDownloads
+  private readonly coWatch: CoWatchController
+  private coWatchRemarkSerial = 0
   /**
    * Windows only. Clicking the ball makes it the system foreground window, so the window
    * the user was actually working in is remembered and handed back on submit.
@@ -610,9 +620,10 @@ export class OrbRuntime {
       interject: (text, context) => { void this.onInterject(text, context) },
       bargeIn: (context) => { void this.onBargeIn(context) },
       stopTurn: (context) => {
-        if (!this.turnRunning) return
         const epoch = this.turnEpoch
         if (context?.turn !== undefined && context.turn !== epoch) return
+        this.coWatch.stop()
+        if (!this.turnRunning) return
         this.run('stop', () => this.stopTurn(epoch, context?.speechId))
       },
       audio: (frame) => {
@@ -626,6 +637,40 @@ export class OrbRuntime {
       asr: dshHomePath('speech-to-text', 'sensevoice'),
       tts: dshHomePath('dsh-orb', 'voice', 'tts'),
     }), undefined, () => { this.voice.applySettings() }, () => officialAsrFrom(this.ctx.get('speechToText')))
+    this.coWatch = new CoWatchController({
+      bridge: {
+        create: async (agentPreset) => {
+          const session = await this.ctx.sessionController.create({ workspaceId: await this.workspaceId(), agentPreset })
+          const resolved = await this.ctx.sessionController.resolveAgent(session.sessionId)
+          if (!('agent' in resolved)) throw new Error('陪看观察会话无法启动')
+          restrictCoWatchAgentTools(resolved.agent)
+          return session.sessionId
+        },
+        cursor: async (sessionId) => {
+          if (this.ctx.sessionController.state === undefined) throw new Error('当前宿主不支持陪看状态读取')
+          const state = await this.ctx.sessionController.state({ sessionId }, new AbortController().signal)
+          return state.cursor
+        },
+        prompt: async (sessionId, text, signal) => {
+          await this.ctx.sessionController.prompt({
+            requestId: randomUUID(),
+            sessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text }],
+            clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          }, signal)
+        },
+        wait: async (sessionId, afterSeq, timeoutMs, signal) => {
+          if (this.ctx.sessionController.wait === undefined) throw new Error('当前宿主不支持陪看结果等待')
+          return await this.ctx.sessionController.wait({ sessionId, afterSeq, timeoutMs, maxMessages: 30 }, signal)
+        },
+        cancel: async (sessionId) => { await this.ctx.sessionController.cancel({ sessionId }) },
+      },
+      isUserBusy: () => this.turnRunning || this.pending !== undefined || this.pendingPrompt !== undefined || this.voice.speechBusy(),
+      publish: (text) => this.publishWatchRemark(text),
+      onStatus: (text) => { this.status(text) },
+      log: (text) => { console.error(`dsh-orb: ${text}`) },
+    })
     this.listenAssistantStream()
   }
 
@@ -758,6 +803,26 @@ export class OrbRuntime {
     return this.voice.microphone()
   }
 
+  startCoWatch(): CoWatchStatus {
+    return this.coWatch.start()
+  }
+
+  stopCoWatch(): CoWatchStatus {
+    this.coWatch.stop()
+    return this.coWatch.status()
+  }
+
+  coWatchStatus(): CoWatchStatus {
+    return this.coWatch.status()
+  }
+
+  private publishWatchRemark(text: string): boolean {
+    if (this.turnRunning || this.pending !== undefined || this.pendingPrompt !== undefined) return false
+    this.coWatchRemarkSerial += 1
+    this.block(`watch:${Date.now()}:${this.coWatchRemarkSerial}`, 'assistant', text, false, 'set')
+    return true
+  }
+
   /** Short code the settings page can show after the helper gives up. */
   helperStatus(): string {
     return this.helperError ?? ''
@@ -853,6 +918,7 @@ export class OrbRuntime {
 
   /** Stop the helper and the socket. Settings can call {@link start} again. */
   halt(): void {
+    this.coWatch.stop()
     this.generation += 1
     this.halted = true
     this.pendingStart = false
@@ -1018,6 +1084,7 @@ export class OrbRuntime {
   ): Promise<void> {
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return
+    this.coWatch.yieldForUser()
     // 从哪来的决定这一轮往哪说话：手机回合不推面板、不响电脑喇叭，见 broadcast()。
     this.turnSource = source
     // Store the attachments first: the durable ids are what let the phone redraw the message as a
@@ -1343,6 +1410,7 @@ export class OrbRuntime {
       this.voiceTrace.mark('stale-interject', { speechId: context.speechId, turn: context.turn, outcome: 'dropped' })
       return
     }
+    this.coWatch.yieldForUser()
     const key = `user:${randomUUID()}`
     this.block(key, 'user', trimmed, false, 'set')
     await this.preempt(trimmed, key, [], context.speechId, context.turn)
@@ -1350,11 +1418,12 @@ export class OrbRuntime {
 
   /** Only an acoustic keyword cancels before the final utterance; ordinary speech just ducks TTS. */
   private async onBargeIn(context: VoiceBargeContext): Promise<void> {
-    if (context.reason !== 'keyword' || !this.turnRunning) return
     if (context.turn !== undefined && context.turn !== this.turnEpoch) {
       this.voiceTrace.mark('stale-barge-in', { speechId: context.speechId, turn: context.turn, outcome: 'dropped' })
       return
     }
+    if (context.reason === 'keyword') this.coWatch.yieldForUser()
+    if (context.reason !== 'keyword' || !this.turnRunning) return
     try {
       await this.cancelTurnForSpeech(context.speechId)
     } catch (error) {
@@ -2527,6 +2596,7 @@ export class OrbRuntime {
     this.proactiveTurn = false
     this.proactiveSpoke = false
     this.voice.endTurn()
+    this.coWatch.resume()
   }
 
   /**
@@ -2684,6 +2754,7 @@ export class OrbRuntime {
     const id = randomUUID()
     return new Promise((resolve, reject) => {
       this.pending = { id, resolve, reject, next }
+      this.coWatch.yieldForUser()
       this.questionBody = questions
       this.broadcast(this.questionPayload(id))
       this.voice.questionOpened()
@@ -3221,6 +3292,7 @@ export class OrbRuntime {
       return
     }
     if (record.type === 'stop') {
+      this.coWatch.stop()
       this.voice.haltSpeech()
       if (this.turnRunning) {
         const epoch = this.turnEpoch
@@ -3333,6 +3405,7 @@ export class OrbRuntime {
   }
 
   private async newSession(): Promise<void> {
+    this.coWatch.stop()
     this.failQuestion('ask_user_question was aborted before the user answered', 'ASK_ABORTED')
     // 手动「新对话」也要归档：否则只有到 4 万自动轮换才留记忆，用户点一下新建，
     // 上一段对话就凭空消失了。
@@ -3378,6 +3451,7 @@ export class OrbRuntime {
 
   private async openSession(sessionId: string): Promise<void> {
     if (!sessionId.startsWith('session-') || sessionId.length > 80) return
+    this.coWatch.stop()
     const rows = await this.historyRecords()
     const row = rows.find((item) => item.sessionId === sessionId)
     if (!row) return
