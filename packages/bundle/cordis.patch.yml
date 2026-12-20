@@ -77,6 +77,14 @@
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  # Long GUI/game turns must compact at pre-step, not only after the task ends.
+                  # Keep this below the profile-wide 0.5 policy: 0.2 of a 1,048,576-token
+                  # window is 209,715, so a 250k-token turn compacts before its next step.
+                  thresholdRatio: 0.2
+                  retainRatio: 0.12
+                  headroomTokens: 0
+                  maxTokens: 65536
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner

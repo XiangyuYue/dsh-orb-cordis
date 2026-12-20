@@ -73,6 +73,8 @@
 - **语音入口/唤醒状态与持续陪看第一版已装 `0.2.0-dsh.163`（2026-12-20，待重启实测）**：球新增可点击的 `voice-toggle`，点击进入固定/命令输入，再点退回唤醒；helper 在页面 `did-finish-load` 先清 `lastPinned=false` 并报告宿主，避免 collapsed 页面沿用旧 command 态。`screen_watch` 新增显式 `mode:"companion"`（默认 12 秒、low），允许同一 Orb 回合重复看屏；工具结果和 persona 要求无新情况不总结、不结束回合，有重要发现只说一句再看，语音插话沿用现有 AbortSignal 取消/新轮接管。普通 `once` 行为不变；这不是云端视频流或真正音视频同传模型，连续轮次、输出频率和真人插话仍待验收。helper 126 项、语音/监听 44 项、陪看/取消 8 项通过，全仓 typecheck、build、pack 通过；bundle install 两条旧清单测试仍期待已下架的 `code_agent` / `read_feed`，作为既有失败单独记录。已安装到 desktop profile，未自动重启 DSH。
 - **宿主持续陪看已装 `0.2.0-dsh.164`（2026-12-20，待重启实测）**：dsh.163 的主回合 `companion` 试验已移除，改由 `CoWatchController` 按钟驱动独立 `co-watch` 会话；主球只调 `co_watch(start/stop/status)`，观察会话经宿主 resolveAgent 后 fail-closed 限制为仅 `screen_watch`。观察图片、普通回复和工具卡不进主会话；只有实际调用过看屏且最终严格为 `SAY:` 的短句才经 Orb block + 同一 VoiceController 发布，`SILENT`/无看屏证据/迟到输出均丢弃。预算 2 小时/240 次、8 次换观察会话、30 次旁白、15 秒旁白冷却；超时取消并换会话，不往运行中的会话排队。用户插话/提问暂停并取消在途观察，主回合结束恢复；停止按钮、停止词、新建/切换会话和 halt 即使主会话空闲也能终止。纯状态机/工具/真实 Orb 桥接 11 项、语音及该批共 46 项、Orb runtime 46/46、白名单/看屏取消 12 项、bundle 组合 2 项通过；typecheck 通过。仍未做真实视频长时间与真人语音验收，不称真正视频流全双工。
 
+- **长回合压缩阈值与直接语音插话已装 `0.2.0-dsh.165`（2026-12-20，待重启实测）**：当前游戏会话 `session-f04f9d96…` 第 4 回合共 588 步、约 115 分钟，`compaction/*` 为 0；第 588 步 usage 约 250,397 tokens，而 profile 原目标阈值 524,288，证明不是单步未结束或压缩器完全不工作，而是阈值未命中。球的 preset 现显式设 `thresholdRatio=0.2`、`retainRatio=0.12`、`headroomTokens=0`、`maxTokens=65536`，当前 1,048,576 窗口应在 209,715 触发官方 `agent/pre-step` 压缩；真实 checkpoint 仍待重启后验收。语音在 agent 思考/工具执行且无播报时，最终 ASR 的实质新指令不再要求停止词或名字；`speechBodyBusy` 记录开口时是否在播报，当前/开口时有播报仍走关键词和 VAD 防回声，短附和不插话。语音 37 项、压缩/陪看组合 3 项、全仓 typecheck、build、pack 通过；已安装，未自动重启 DSH。
+
 ### 已完成
 
 - **手机中继又停了，已重启并给计划任务加每 5 分钟自愈（2026-12-18）**：

@@ -138,6 +138,8 @@ export class VoiceController {
   private agentBusy = false
   private questionOpen = false
   private speechOpen = false
+  /** Whether the current final utterance started while speaker audio was active. */
+  private speechBodyBusy = false
   private micOpen = false
   private micKnown = false
   private mode: ListenMode = 'off'
@@ -239,6 +241,7 @@ export class VoiceController {
     this.mode = 'off'
     this.hold = false
     this.setSpeech(false)
+    this.speechBodyBusy = false
     this.options.send({ type: 'voice-hold', hold: false })
     this.options.send({ type: 'voice-mode', mode: 'off' })
     this.options.send({ type: 'voice-level', value: 0 })
@@ -533,6 +536,7 @@ export class VoiceController {
       // pause the idle clock forever. A falling edge is what releases a listen change
       // that waited out the rest of the sentence.
       const open = record?.open === true
+      if (open) this.speechBodyBusy = bodyBusy(this.queue)
       if (open) this.activeSpeechTurn = this.voiceTurn
       this.setSpeech(open && transcribing(this.mode))
       if (!open) this.pushListen(false)
@@ -749,6 +753,8 @@ export class VoiceController {
 
   private onUtterance(text: string, tagged: unknown, keyword = false, speechId?: string, speechTurn?: number): void {
     const mode: ListenMode = tagged === 'command' || tagged === 'interject' ? tagged : this.mode
+    const startedWithBody = this.speechBodyBusy
+    this.speechBodyBusy = false
     this.setSpeech(false)
     if (mode !== 'command' && mode !== 'interject') return this.poll()
     const finishable = this.canFinish(mode)
@@ -766,9 +772,14 @@ export class VoiceController {
     // interject：用原话判，不去唤醒词前缀。否则「你好大肥鱼，……」会被剥掉关键词。
     const spoken = text.trim()
     if (isDismiss(spoken, settings.dismissPhrases)) return this.dismiss()
-    // `keyword` is the acoustic spotter's evidence that the name was actually spoken;
-    // the transcript mangles it («下培鱼» for «大肥鱼») often enough to need both.
-    if (keyword || isInterject(spoken, settings.interjectKeyword)) return this.interject(spoken, speechId, speechTurn)
+    // While the agent is thinking or using tools there is no speaker echo to reject, so a
+    // substantive final utterance is already enough: the user need not say «stop» or the
+    // wake name first. During playback keep the acoustic/transcript keyword guard; the
+    // separate VAD-accepted command path still handles ordinary speech over the speaker.
+    // `keyword` also covers transcript mangling of the name itself.
+    if ((!startedWithBody && !bodyBusy(this.queue)) || keyword || isInterject(spoken, settings.interjectKeyword)) {
+      return this.interject(spoken, speechId, speechTurn)
+    }
     this.poll()
   }
 
@@ -865,6 +876,7 @@ export class VoiceController {
     this.agentBusy = initial.agentBusy === true
     this.questionOpen = initial.questionOpen === true
     this.setSpeech(false)
+    this.speechBodyBusy = false
     this.micOpen = false
     this.micKnown = false
     this.echoCancel = false

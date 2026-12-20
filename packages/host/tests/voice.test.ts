@@ -1093,6 +1093,31 @@ describe('utterance judging', () => {
   })
 })
 
+describe('direct voice interjection while working', () => {
+  it('accepts a substantive new instruction without a stop word or wake name', () => {
+    const child = fakeChild()
+    const heard: string[] = []
+    const settings = settingsWith()
+    const voice = new VoiceController({
+      settings: () => settings,
+      presence: () => ({ wake: true, asr: true, tts: true }),
+      now: () => 0,
+      send() {},
+      open: () => child.link,
+      interject: (text) => { heard.push(text) },
+    })
+    voice.start()
+    child.emit({ type: 'mic', open: true, aec: true })
+    voice.beginTurn()
+    assert.equal(voice.listenMode(), 'interject')
+    child.emit({ type: 'utterance', text: '嗯', mode: 'interject' })
+    assert.deepEqual(heard, [])
+    child.emit({ type: 'utterance', text: '换个角色继续打', mode: 'interject' })
+    assert.deepEqual(heard, ['换个角色继续打'])
+    voice.close()
+  })
+})
+
 describe('new turn speech reset', () => {
   function controller(child: ReturnType<typeof fakeChild>): VoiceController {
     const settings = settingsWith()
