@@ -36,6 +36,7 @@ const zh = {
   historyEmpty: '还没有 Computer Use 对话。',
   untitled: '未命名对话',
   placeholder: '向桌面 agent 发送消息…',
+  voiceToggle: '语音聊天：点击说话，再点退回唤醒',
   accessReadOnly: '仅可查看',
   accessWrite: '工作区内修改',
   accessFull: '完全权限',
@@ -93,6 +94,7 @@ const en = {
   historyEmpty: 'No Computer Use chats yet.',
   untitled: 'Untitled',
   placeholder: 'Ask the desktop agent…',
+  voiceToggle: 'Voice chat: click to talk, click again to return to wake word',
   accessReadOnly: 'Read Only',
   accessWrite: 'Workspace Write',
   accessFull: 'Full access',
@@ -285,6 +287,7 @@ function main() {
   const prompt = document.querySelector('#prompt')
   const composer = document.querySelector('#composer')
   const voiceMeter = document.querySelector('#voice-meter')
+  const voiceToggle = document.querySelector('#voice-toggle')
   applyStaticText()
 
   let expanded = false
@@ -358,6 +361,8 @@ function main() {
     historyToggle.title = messages.history
     document.querySelector('#input-label').textContent = messages.placeholder
     prompt.dataset.placeholder = messages.placeholder
+    voiceToggle.setAttribute('aria-label', messages.voiceToggle)
+    voiceToggle.title = messages.voiceToggle
     if (jumpToLatest !== null) {
       jumpToLatest.textContent = messages.jumpToLatest
       jumpToLatest.setAttribute('aria-label', messages.jumpToLatest)
@@ -843,6 +848,12 @@ function main() {
     voiceMeter.style.setProperty('--voice-level', level.toFixed(3))
   }
 
+  function renderVoiceButton() {
+    voiceToggle.classList.toggle('active', pinned)
+    voiceToggle.classList.toggle('speech', pinned && voiceSpeech)
+    voiceToggle.setAttribute('aria-pressed', String(pinned))
+  }
+
   function reportPinned() {
     if (typeof api.reportPinned === 'function') api.reportPinned(pinned)
   }
@@ -851,6 +862,7 @@ function main() {
     if (pinned === next) return
     pinned = next
     document.body.classList.toggle('pinned', pinned)
+    renderVoiceButton()
     reportPinned()
   }
 
@@ -2463,6 +2475,14 @@ function main() {
   ball.addEventListener('pointercancel', () => { void finishGesture() })
   ball.addEventListener('lostpointercapture', () => { void finishGesture() })
 
+  voiceToggle.addEventListener('click', async (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    assignPinned(!pinned)
+    if (pinned) await setExpanded(true)
+    else if (!pointerInside) scheduleCollapse()
+  })
+
   dockTab.addEventListener('pointerdown', (event) => {
     if (!isPrimaryButton(event)) return
     dragging = false
@@ -2806,6 +2826,7 @@ function main() {
     renderQuestion()
   })
   syncGif()
+  renderVoiceButton()
   // A fresh page starts unpinned. Say so even when nothing changed here: the host may still
   // hold the previous page's pin, and a pinned host would listen for commands with no page.
   reportPinned()

@@ -106,6 +106,11 @@ void app.whenReady().then(async () => {
     return { bounds: display.bounds, workArea: display.workArea }
   }, () => screen.getAllDisplays().map((display) => display.bounds))
   win.webContents.on('did-finish-load', () => {
+    // A reloaded renderer always starts unpinned. Clear the cached pin before a socket
+    // reconnect can replay the previous page's value; otherwise the host keeps listening
+    // for commands on a collapsed ball and never returns to wake mode.
+    lastPinned = false
+    write({ type: 'pinned', pinned: false })
     if (win && !win.isVisible()) win.showInactive()
     // The page may have loaded after the last appearance or bookmark change.
     pushAppearance()

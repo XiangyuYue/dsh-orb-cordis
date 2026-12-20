@@ -111,7 +111,7 @@ describe('ball page render guards', () => {
     assert.match(code, /async function syncStrip\(\)/)
     assert.match(code, /await api\.syncStrip\?\.\(\)/)
     // Once on startup, so a state message lost across a page load heals before the first hover.
-    assert.match(code, /syncGif\(\)\n(?:\s*(?:\/\/[^\n]*|reportPinned\(\))\n)*\s+void syncStrip\(\)\n\}/)
+    assert.match(code, /syncGif\(\)\n(?:\s*(?:\/\/[^\n]*|reportPinned\(\)|renderVoiceButton\(\))\n)*\s+void syncStrip\(\)\n\}/)
   })
 
   it('dismisses a finished chip from its own control instead of the chip body', () => {
@@ -247,5 +247,17 @@ describe('agent work keeps the panel on screen', () => {
     assert.match(preload, /onVoiceSpeech\(callback\)/)
     assert.match(preload, /orb:voice-speech/)
     assert.match(main, /orb:voice-speech/)
+  })
+
+  it('ships a clickable voice entry and resets a reloaded page to wake mode', () => {
+    const html = source('../assets/floating.html')
+    const css = source('../assets/floating.css')
+    const main = source('../src/main.ts')
+    assert.match(html, /<button id="voice-toggle" type="button" aria-pressed="false">/)
+    assert.match(css, /#voice-toggle \{[\s\S]*?position: absolute;/)
+    assert.match(code, /voiceToggle\.addEventListener\('click', async \(event\) => \{[\s\S]*?assignPinned\(!pinned\)[\s\S]*?if \(pinned\) await setExpanded\(true\)/)
+    assert.match(code, /voiceToggle\.setAttribute\('aria-pressed', String\(pinned\)\)/)
+    assert.match(code, /syncGif\(\)\n\s+renderVoiceButton\(\)/)
+    assert.match(main, /win\.webContents\.on\('did-finish-load', \(\) => \{[\s\S]*?lastPinned = false[\s\S]*?write\(\{ type: 'pinned', pinned: false \}\)/)
   })
 })

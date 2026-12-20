@@ -60,6 +60,7 @@ type Quality = keyof typeof QUALITY
 
 const FPS = 12
 const DEFAULT_SECONDS = 20
+const COMPANION_SECONDS = 12
 const MIN_SECONDS = 1
 const MAX_SECONDS = 60
 
@@ -385,11 +386,18 @@ async function captureOnce(quality: Quality, deadline: number, signal: AbortSign
 interface WatchArgs {
   readonly seconds?: unknown
   readonly quality?: unknown
+  readonly mode?: unknown
 }
 
-function normalizeSeconds(value: unknown): number {
+export type WatchMode = 'once' | 'companion'
+
+export function normalizeWatchMode(value: unknown): WatchMode {
+  return value === 'companion' ? 'companion' : 'once'
+}
+
+export function normalizeSeconds(value: unknown, mode: WatchMode = 'once'): number {
   const raw = typeof value === 'number' ? value : Number(value)
-  if (!Number.isFinite(raw)) return DEFAULT_SECONDS
+  if (!Number.isFinite(raw)) return mode === 'companion' ? COMPANION_SECONDS : DEFAULT_SECONDS
   return Math.min(MAX_SECONDS, Math.max(MIN_SECONDS, Math.round(raw)))
 }
 
@@ -402,6 +410,7 @@ function normalizeQuality(value: unknown): Quality {
 interface WatchValue {
   ok: boolean
   error?: string
+  mode?: WatchMode
   quality?: string
   seconds?: number
   waitedMs?: number
@@ -472,12 +481,17 @@ export async function withWatchDeadline<T>(
   })
 }
 
-function summary(value: WatchValue): string {
+export function watchSummary(value: WatchValue): string {
   const frames = value.frames ?? []
   const waited = ((value.waitedMs ?? 0) / 1000).toFixed(1)
   const head = `屏幕图 ${String(value.width ?? 0)}×${String(value.height ?? 0)}，`
     + `${String(frames.length)} 帧，覆盖 ${String(value.fromSec ?? 0)}–${String(value.toSec ?? 0)} 秒`
     + `（等了 ${waited} 秒）。`
+  if (value.mode === 'companion') {
+    return `${head}陪看继续：没有值得告诉用户的新情况，就不要总结、不要结束回合，立即再次调用 `
+      + 'screen_watch({mode:"companion", quality:"low"})；有重要发现只说一两句，然后继续看。'
+      + '用户插话会取消这次采集并由新指令接管。'
+  }
   if (frames.length <= 1) return `${head}这段时间画面几乎没变，给的是最近一帧。`
   if (value.forced === true) return `${head}时间到了先给这些；画面还在变就再看一次。`
   return head
@@ -489,7 +503,10 @@ const DESCRIPTION = 'Watch the screen for a while and return ONE picture made of
   + 'picture changed: left to right, top to bottom, and the last cell is the newest. '
   + 'Use it when the user asks you to look at the screen, watch something with them, or check what is on it now. '
   + 'The call BLOCKS until it has a picture. The WHOLE call, including startup, safety checks and saving, '
-  + 'has a hard cap of `seconds` (default 20, max 60), so call it at most once per turn. '
+  + 'has a hard cap of `seconds` (default 20, max 60). In the default `once` mode, call it at most once per turn. '
+  + 'For explicit ongoing companionship use `mode:"companion"` (default 12 seconds): after each picture, '
+  + 'say nothing and immediately call it again when there is nothing worth mentioning; otherwise give one short '
+  + 'comment and continue. Do not finish the turn with a periodic summary. A user interruption cancels the call. '
   + 'A one-cell picture means the screen barely changed.'
 
 export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryUiaSecureRegions): void {
@@ -515,6 +532,12 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
         default: 'low',
         description: 'Picture size: low 798x450 (cheapest), standard 1050x600, high 1260x720 (most detail). Default: low.',
       },
+      mode: {
+        type: 'string',
+        enum: ['once', 'companion'],
+        default: 'once',
+        description: 'once: one observation then answer. companion: keep watching in this turn until the user interrupts or changes task.',
+      },
     },
     output: {
       schema: {
@@ -523,6 +546,7 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
         properties: {
           ok: { type: 'boolean', required: true },
           error: { type: 'string' },
+          mode: { type: 'string', enum: ['once', 'companion'] },
           quality: { type: 'string' },
           seconds: { type: 'number' },
           waitedMs: { type: 'number' },
@@ -563,14 +587,15 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
           return [{ type: 'text' as const, text: `看屏幕失败：${String(result?.error ?? 'unknown')}` }]
         }
         return [
-          { type: 'text' as const, text: summary(result) },
+          { type: 'text' as const, text: watchSummary(result) },
           // 和 observe.ts 完全同一条路：图片引用进 ContentBlock，模型看到的是附件不是路径。
           { type: 'image' as const, attachment: imageRefFromObserved(result.image as unknown as ObservedImage) },
         ]
       },
     },
     async execute(args: WatchArgs, exec: ToolRunContext): Promise<WatchValue> {
-      const seconds = normalizeSeconds(args.seconds)
+      const mode = normalizeWatchMode(args.mode)
+      const seconds = normalizeSeconds(args.seconds, mode)
       const quality = normalizeQuality(args.quality)
       const deadline = Date.now() + seconds * 1000
       return serialize(async (): Promise<WatchValue> => withWatchDeadline(deadline, exec.signal, async (): Promise<WatchValue> => {
@@ -597,6 +622,7 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
           })
           return {
             ok: true,
+            mode,
             quality,
             seconds,
             waitedMs: waited.waitedMs,
