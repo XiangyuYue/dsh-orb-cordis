@@ -2664,7 +2664,12 @@ function main() {
     api.newSession()
     prompt.focus()
   })
-  stop.addEventListener('click', () => { api.stop() })
+  stop.addEventListener('click', () => {
+    // The host may already be idle (or a turn:false may have been missed). Stop must still
+    // release this window's own lock; otherwise the timer and disabled controls never recover.
+    setRunning(false, true)
+    api.stop()
+  })
   questionCancel.addEventListener('click', cancelQuestion)
   questionSkip.addEventListener('click', skipQuestion)
   questionContinue.addEventListener('click', continueFlow)

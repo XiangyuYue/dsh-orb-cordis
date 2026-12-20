@@ -193,6 +193,10 @@ describe('agent work keeps the panel on screen', () => {
     assert.match(code, /function refreshAllText\(\) \{\n\s+applyStaticText\(\)\n\s+applyLockedLabels\(\)/)
   })
 
+  it('releases a stale running lock locally when stop is clicked', () => {
+    assert.match(code, /stop\.addEventListener\('click', \(\) => \{\n[\s\S]{0,300}setRunning\(false, true\)\n\s+api\.stop\(\)/)
+  })
+
   it('ships the notice element and its styles', () => {
     const html = source('../assets/floating.html')
     const css = source('../assets/floating.css')
