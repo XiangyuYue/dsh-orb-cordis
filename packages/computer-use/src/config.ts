@@ -12,16 +12,20 @@ export interface Config {
    * Default: 600.
    */
   readonly postActionWaitMs?: number
+  /** Opt-in legacy shortcuts. Off by default to keep one clear desktop execution path. */
+  readonly legacyTools?: boolean
 }
 
 /** Config after defaults and load-time validation. */
 export interface ResolvedComputerUseConfig {
   readonly postActionWaitMs: number
+  readonly legacyTools: boolean
 }
 
 /** Loader schema for the Computer Use plugin. */
 export const Config: z<Config> = z.object({
   postActionWaitMs: z.number().default(600),
+  legacyTools: z.boolean().default(false),
 })
 
 function requireFiniteNonNegative(value: number, name: string): number {
@@ -39,5 +43,6 @@ function requireFiniteNonNegative(value: number, name: string): number {
 export function resolveComputerUseConfig(config: Config = {}): ResolvedComputerUseConfig {
   return {
     postActionWaitMs: requireFiniteNonNegative(config.postActionWaitMs ?? 600, 'postActionWaitMs'),
+    legacyTools: config.legacyTools === true,
   }
 }

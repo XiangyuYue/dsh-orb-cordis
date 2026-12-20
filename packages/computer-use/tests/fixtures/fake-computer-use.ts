@@ -25,5 +25,6 @@ export { Config } from '../../src/index.ts'
 export function apply(ctx: Context, config: Config = {}): void {
   applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({
     postActionWaitMs: config.postActionWaitMs ?? 0,
+    legacyTools: config.legacyTools === true,
   }))
 }

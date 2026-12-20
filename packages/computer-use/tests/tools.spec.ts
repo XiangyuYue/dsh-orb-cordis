@@ -108,6 +108,7 @@ async function setup(options: {
   screens?: readonly ScreenInfo[]
   apps?: readonly string[]
   postActionWaitMs?: number
+  legacyTools?: boolean
   png?: Uint8Array
 } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-cu-'))
@@ -138,6 +139,7 @@ async function setup(options: {
   })
   applyComputerUse(ctx, backend, resolveComputerUseConfig({
     postActionWaitMs: options.postActionWaitMs ?? 0,
+    legacyTools: options.legacyTools ?? true,
   }))
   return { ctx, backend }
 }
@@ -147,13 +149,23 @@ describe('plugin metadata', () => {
     expect(name).toBe('tool-computer-use')
     expect(inject).toEqual(['tools', 'systemPrompt', 'attachments'])
     expect(Config({}).postActionWaitMs).toBe(600)
+    expect(Config({}).legacyTools).toBe(false)
     expect(resolveComputerUseConfig({}).postActionWaitMs).toBe(600)
+    expect(resolveComputerUseConfig({}).legacyTools).toBe(false)
+    expect(resolveComputerUseConfig({ legacyTools: true }).legacyTools).toBe(true)
     expect(() => resolveComputerUseConfig({ postActionWaitMs: -1 })).toThrow(/postActionWaitMs/u)
     expect('default' in ComputerUse).toBe(false)
   })
 })
 
 describe('computer-use tools', () => {
+  it('keeps legacy shortcuts unregistered by default', async () => {
+    const { ctx } = await setup({ legacyTools: false })
+    for (const name of ['long_wait', 'open_in_browser', 'open_in_finder', 'list_apps']) {
+      expect(ctx.tools.get(name)).toBeUndefined()
+    }
+  })
+
   it('records a click and returns image blocks without a filesystem path', async () => {
     const { ctx, backend } = await setup()
     const result = await execute(ctx, 'click', { screen_index: 0, position: [100, 200] })
@@ -844,8 +856,8 @@ describe('computer-use tools', () => {
     )
     const fiber = await ctx.plugin(computerUse)
     expect(ctx.tools.getAll().map(schema => schema.name).sort()).toEqual([
-      'click', 'drag', 'hotkey', 'input_text', 'list_apps', 'long_press', 'long_wait',
-      'open_app', 'open_in_browser', 'open_in_finder', 'screenshot', 'scroll', 'wait',
+      'click', 'drag', 'hotkey', 'input_text', 'long_press',
+      'open_app', 'screenshot', 'scroll', 'ui_act', 'ui_tree', 'wait',
     ])
     expect(ctx.tools.getAll().map(schema => schema.name)).not.toContain('code_agent')
     await fiber.dispose()
@@ -881,8 +893,8 @@ describe('computer-use tools', () => {
     ]))
     apply(host, { postActionWaitMs: 0 })
     expect(host.tools.getAll().map(schema => schema.name).sort()).toEqual([
-      'click', 'drag', 'hotkey', 'input_text', 'list_apps', 'long_press', 'long_wait',
-      'open_app', 'open_in_browser', 'open_in_finder', 'screenshot', 'scroll', 'wait',
+      'click', 'drag', 'hotkey', 'input_text', 'long_press',
+      'open_app', 'screenshot', 'scroll', 'ui_act', 'ui_tree', 'wait',
     ])
     expect(host.tools.getAll().map(schema => schema.name)).not.toContain('code_agent')
     if (process.platform === 'darwin' || process.platform === 'win32') return

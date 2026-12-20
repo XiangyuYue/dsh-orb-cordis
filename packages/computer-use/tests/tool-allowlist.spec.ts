@@ -88,7 +88,7 @@ describe('orb ball tool allowlist', () => {
     const deny = fake.calls[1]!.deny!
     expect(deny).toContain('mcp__rea__inspect_firmware_mmio')
     expect(deny).not.toContain('ui_tree')
-    expect(fake.visibleNow()).toEqual(['click', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep', 'apply_patch', 'web_search'])
+    expect(fake.visibleNow()).toEqual(['click', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep', 'web_search'])
   })
 })
 
@@ -121,8 +121,9 @@ describe('installToolAllowlist wiring', () => {
   })
 
   it('allowlist contains the tools the ball persona references', () => {
-    for (const name of ['ui_tree', 'ui_act', 'click', 'hotkey', 'screen_watch', 'code_agent', 'web_search', 'web_fetch', 'progress_update', 'read', 'write', 'edit', 'grep', 'glob']) {
+    for (const name of ['ui_tree', 'ui_act', 'click', 'hotkey', 'screen_watch', 'web_search', 'web_fetch', 'progress_update', 'read', 'write', 'edit', 'grep', 'glob']) {
       expect(ORB_INHERITED_TOOL_ALLOWLIST.has(name)).toBe(true)
     }
+    expect(ORB_INHERITED_TOOL_ALLOWLIST.size).toBe(22)
   })
 })

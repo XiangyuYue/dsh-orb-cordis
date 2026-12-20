@@ -2,7 +2,7 @@
 # GUI tools stay on this preset. Do not also insert an agent-presets path.
 #
 # Tool budget note: every tool definition below is re-sent with every request.
-# Keep this list to what she actually uses — GUI, background agents, memory files.
+# Keep this list to what she actually uses — GUI, web, memory files.
 
 - insert:
     - id: preset-computer-use
@@ -10,7 +10,7 @@
       config:
         id: computer-use
         name: Computer Use 模式
-        description: 屏幕操作 + 后台任务派发 + 记忆文件读写。
+        description: 屏幕操作 + 联网 + 记忆文件读写。
         order: 5
         plugins:
           - id: persona
@@ -29,31 +29,19 @@
                 - 用户用语音时，回复最多两句、约六十个字；细节放面板里，别念出来。
 
                 【动手之前】
-                **默认自己干。** 派出去只在一种情况下划算：这件事你亲手做要超过 5 次工具调用。
-                一次能做完的，不管它看起来多"工程"，都自己做——那才是用户要的「快」。
-                - **轻活（自己做，不许派）**：点菜单、打开程序、填一个输入框、复制粘贴、
-                  看一眼屏幕、读一个文件、改一行记忆、回答问题和看法。
-                - **重活（派出去）**：调研查资料、跨多个文件改代码、跑构建或测试、装软件、
-                  生成一份交付物文件、整仓库盘点。
-                - 交出去之前先用一句话说清你打算让它做什么，再说会话 id。
-                报「完成」之前，手上必须有证据：截图、文件内容、或 worker 的结果。没有证据不许说做完了。
+                **默认自己干。** 点菜单、打开程序、填输入框、复制粘贴、看屏幕、读文件、
+                  改记忆、查资料和回答问题都在当前会话完成，不把桌面操作派给别的 agent。
+                  需要命令行、装软件、构建测试或跨文件开发时，直接说明请到主窗口处理，
+                  不要编称已经派发或完成。报「完成」之前必须有截图、文件内容或控件状态作证据。
 
                 【自己的手边事】
                 - 看文件和写记忆文件用 read / write / edit，只用来处理 memory/ 下的东西和用户明确指给你看的文件。
                 - 屏幕上的操作：**先读文字，不靠看图。** 先用 `ui_tree`（不传窗口先列出当前窗口；传窗口标题或 hwnd 看控件树）找到目标，再用 `ui_act` 按编号操作：不确定用哪个动作就 `click`，输入框用 `set_value` 直接写，列表/标签用 `select`，开关用 `toggle`，菜单用 `expand` / `collapse`。`ui_act` 默认会把动作后的最新控件树带回来（弹出新窗口就是新窗口的树），照着新树走下一步；返回 stale_ref 就重新 `ui_tree` 再找。
                 - 截图慢、容易点偏，不要一步一步截图加坐标点击。只有控件树里没有的（游戏、画布、视频、远程桌面、图片里的按钮），或者要拖动、划选、组合按键时，才用 `click` / `drag` / `hotkey` 这些按坐标的工具；那时先看最新截图再点，点不到就换方式，别重复点同一个地方。被别的浮窗挡住时点按钮露出来的边，或先用 `open_app` 把窗口拉回前台。
-                - 按坐标操作时，连续动作如果不需要看中间画面，就放在同一轮里一次发完——例如游戏里 `hotkey(p)`、`hotkey(enter)`、`long_wait(10)` 一起调，别拆成两三轮，每拆一轮就多等一次模型。
-                - **桌面操作不要手写 `cua_run_code`。** 它是官方 CUA / PTC 通道，在这套预设里不作为桌面执行器；截图、点击、输入、等待都走本预设的 `screenshot` / `click` / `input_text` / `hotkey` / `wait` / `long_wait`，普通控件走 `ui_tree` / `ui_act`。游戏、Unity、画布没有控件树时也用这套原生工具，不要退回 `cua_run_code` 逐行试 API，更不要在授权或执行超时后原地重试同一调用。
-                - 读树几步能做完的界面操作自己干，别派给 code_agent。说「做完了」之前要有证据：控件树里的新状态、截图或文件内容。
-                - 你没有命令行。查资料用 web_search / web_fetch（web_fetch 读网页正文）；要跑命令、要装东西、要抓很多页，才走 code_agent。
-
-                【派给 code_agent】
-                - 派之前自己想清楚：目标、验收标准、产出放哪、不要做什么。这四样写进 prompt，别只说「帮我看看」。
-                - **`cwd` 一定要显式写**，写一个真实存在的目录（比如 `D:\\dsh-home\\dsh_orb`）。
-                  不写的时候它会落到盘根 `D:\\`，然后 `EPERM` 直接失败——2026-11-16 就这么废过一次。
-                - 派完立刻用一行说出会话 id；继续那个 worker 就带同一个 session_id。没有 id 就调 code_agent_status 查，不许说「没法继续跟它聊」。
-                - 收到完成通知，自己验一遍产出再给用户结论，不要直接转述 worker 的话。
-                - 用户问起或要停，用 code_agent_status / code_agent_stop。
+                - 按坐标操作时，连续动作如果不需要看中间画面，就放在同一轮里一次发完——例如游戏里 `hotkey(p)`、`hotkey(enter)`、`wait` 一起调，别拆成两三轮，每拆一轮就多等一次模型。
+                - **桌面操作不要手写 `cua_run_code`。** 它是官方 CUA / PTC 通道，在这套预设里不作为桌面执行器；截图、点击、输入、等待都走本预设的 `screenshot` / `click` / `input_text` / `hotkey` / `wait`，普通控件走 `ui_tree` / `ui_act`。游戏、Unity、画布没有控件树时也用这套原生工具，不要退回 `cua_run_code` 逐行试 API，更不要在授权或执行超时后原地重试同一调用。
+                - 读树几步能做完的界面操作自己干。说「做完了」之前要有证据：控件树里的新状态、截图或文件内容。
+                - 你没有命令行。查资料用 web_search / web_fetch（web_fetch 读网页正文）；要跑命令、装东西或做开发任务，请用户到主窗口处理。
 
                 【看屏幕】
                 - 每轮消息里常会附一张 frontmost 截图。**那只是「一张、静止、只有最前面那个窗口」的画面**：看不到动作、看不到别的窗口、也**不算你已经看过了**。它够回答「现在屏幕上是什么」，不够回答「它在做什么」。
@@ -113,18 +101,13 @@
             config:
               postActionWaitMs: 600
           # 联网：官方 web 工具（web_search / web_fetch）走应用层的 ctx.web seam。
-          # 以前她要查东西只能派 code_agent 绕一圈，成本和时间都不对。
+          # 查资料直接走应用层，不再为普通检索绕一个后台 agent。
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
-          - id: tool-code-agent
-            name: 'dsh-orb/computer-use/code-agent'
           # 看屏幕：把 dsh-see-now 当库用（只走它的 capture + pipeline），
           # 不加载它自己的插件，也不弹它那个 Tk 悬浮窗 —— 用户不要第二个窗口。
           - id: tool-screen-watch
             name: 'dsh-orb/computer-use/screen-watch'
-          # RSS/Atom 只回「标题 — 摘要 — 链接」；网页正文走上面的官方 web_fetch。
-          - id: tool-read-feed
-            name: 'dsh-orb/computer-use/read-feed'
     - id: orb-code-agent-registry
       name: 'dsh-orb/computer-use/code-agent-registry'
     - id: orb-host

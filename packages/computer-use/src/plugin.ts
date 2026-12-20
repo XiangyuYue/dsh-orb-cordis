@@ -704,7 +704,7 @@ export function applyComputerUse(
     },
   }))
 
-  ctx.tools.register(defineTool({
+  if (config.legacyTools === true) ctx.tools.register(defineTool({
     name: 'long_wait',
     description:
       'Pause 10, 30, 60, or 120 seconds, then return a fresh frontmost-window screenshot without moving the pointer. '
@@ -995,7 +995,7 @@ export function applyComputerUse(
     },
   })))
 
-  ctx.tools.register(defineTool({
+  if (config.legacyTools === true) ctx.tools.register(defineTool({
     name: 'open_in_browser',
     description:
       'Open the default browser, or a full http(s) URL in it, then return the post-action screenshot. '
@@ -1045,7 +1045,7 @@ export function applyComputerUse(
     },
   }))
 
-  ctx.tools.register(defineTool({
+  if (config.legacyTools === true) ctx.tools.register(defineTool({
     name: 'open_in_finder',
     description:
       'Open a folder in Finder, open a file with its default app, or reveal a file in Finder, then return the post-action screenshot. '
@@ -1108,7 +1108,7 @@ export function applyComputerUse(
     },
   }))
 
-  ctx.tools.register(defineTool({
+  if (config.legacyTools === true) ctx.tools.register(defineTool({
     name: 'list_apps',
     description:
       'List running regular (Dock-visible) applications by display name, then return the current frontmost-window screenshot. '

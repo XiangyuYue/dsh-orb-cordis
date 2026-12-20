@@ -80,8 +80,8 @@ describe('computer-use overlay and extra root', () => {
     expect(built).toContain('id: preset-computer-use')
     expect(built).toContain('name: \'@deepseek-ai/dsh-agent-preset\'')
     expect(built).toContain('name: \'dsh-orb/computer-use\'')
-    expect(built).toContain('name: \'dsh-orb/computer-use/code-agent\'')
-    expect(built).toContain('name: \'dsh-orb/computer-use/read-feed\'')
+    expect(built).not.toContain('name: \'dsh-orb/computer-use/code-agent\'')
+    expect(built).not.toContain('name: \'dsh-orb/computer-use/read-feed\'')
     expect(built).toContain('name: \'@deepseek-ai/dsh-tool-web\'')
     expect(built).not.toContain('computer-use-preset-root')
   })
@@ -147,8 +147,9 @@ describe('computer-use scoped registration', () => {
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     const { scope, key } = await mintAgentScope(ctx, 'computer-use-scope')
     applyComputerUse(scope.ctx, createFakeDesktopBackend(), resolveComputerUseConfig({
-      postActionWaitMs: 0,
-    }))
+    postActionWaitMs: 0,
+    legacyTools: true,
+  }))
     expect(ctx.tools.getAll().map(schema => schema.name).some(tool => GUI_TOOLS.includes(tool)))
       .toBe(false)
     expect(ctx.tools.schemas(key).map(schema => schema.name).sort()).toEqual(GUI_TOOLS)
