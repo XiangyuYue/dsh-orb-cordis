@@ -1,12 +1,12 @@
 # 项目地图：自维护的悬浮球分支
 
-> 建立于 2026-10-31。上下文被压缩后先读这一页；它替代「回忆」。
+> 建立于 2026-10-31，最近整理 2026-12-22（远端/分支清理、加载版本核对与过时状态归档）。上下文被压缩后先读这一页；它替代「回忆」。
 
 ## 1. 定位
 
 - 仓库：`D:\dsh\dsh-orb-cordis`，上游 `mini-yifan/dsh-orb-cordis`，**MIT**（版权归 mini-yifan，保留 LICENSE 与声明）。
-- 自 2026-10-30 起按**自维护分支**推进：不再向上游提 PR，也不让官方更新覆盖本地构建。
-- 用户账号：`xianyuyijinban`（对上游只有 pull 权限，本来也推不上去）。
+- 自 2026-10-30 起按**自维护分支**推进：不再向上游提 PR、不推上游，也不让官方更新覆盖本地构建；自维护提交只推到 `fork`。
+- 用户 GitHub 账号现登录名为 `XiangyuYue`（旧登录名 `xianyuyijinban`，同一账号 ID `U_kgDOBxoLMA` 改名；本机 `gh auth status` 有时仍显示旧登录名）。对上游 `mini-yifan/dsh-orb-cordis` 只有只读权限。
 - 机器：Intel Core Ultra X7 358H + **Arc B390**（Xe3 核显）+ 32 GB，Windows。
 
 ## 2. 路径地图
@@ -14,9 +14,9 @@
 | 用途 | 路径 |
 | --- | --- |
 | 源码 | `D:\dsh\dsh-orb-cordis` |
-| 构建产物 | `D:\dsh\dsh-orb-cordis\dsh-orb-0.2.0.tgz` |
+| 构建产物 | `D:\dsh\dsh-orb-cordis\dsh-orb-<version>.tgz`（`pack.mjs` 不自动改版本；当前为 `dsh-orb-0.2.0-dsh.165.tgz`） |
 | DSH profile | `D:\dsh-home\profiles\desktop` |
-| profile 依赖声明 | 同上 `package.json` → `"dsh-orb": "file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0.tgz"` |
+| profile 依赖声明 | 同上 `package.json` → 当前 `"dsh-orb": "file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.165.tgz"`（每次出新包先改成新文件名） |
 | 已安装插件 | `D:\dsh-home\profiles\desktop\node_modules\dsh-orb` |
 | 插件数据 | `D:\dsh-home\dsh-orb`（`electron-runtime/`、`voice/`、`helper-data/`） |
 | 设置文件 | profile 目录：`orb-voice.json`、`chat-style.json`、`orb-agent-models.json`、`observation-frame.json` … |
@@ -27,17 +27,40 @@
 | 设计文档 | `docs\01-analysis.md` … `docs\09-voice-tts.md`；手机端见 `docs\12-mobile.md`；**拟人化工程见 `docs\14-humanize.md`；Windows 全双工见 `docs\15-full-duplex.md`** |
 | HarmonyOS 手机工程 | `apps\alan-mobile`（DevEco 打开这个目录本身） |
 
-## 3. 分支
+## 3. 远端与分支（2026-12-22 清理后实测）
 
-| 分支 | 内容 |
-| --- | --- |
-| `main` | 上游 0.2.0（`0655743`），未加任何本地改动 |
-| `feat/orb-chat-style` | 对话风格（L1 朋友模式） |
-| `local/orb-build` | **本地构建分支**：chat style + 语音菜单开关 + 自建 TTS 后端 + 更新渠道开关 + TTS 中文摘要 |
-| `fix/tts-zh-model-digest` | 上游 PR #89（未合，摘要已含在 local/orb-build） |
-| `fix/orb-turn-watch-lifecycle` / `fix/pack-windows-and-platform-tests` | 上游 PR #35 / #36（开着，未被合） |
+### 远端（`git remote -v`）
+
+| 远端名 | URL | 用途与红线 |
+| --- | --- | --- |
+| `origin` | `https://github.com/mini-yifan/dsh-orb-cordis.git` | **上游**：只读参考、对比代码；**禁止 push、不提 PR**（除非用户明确要求） |
+| `fork` | `https://github.com/XiangyuYue/dsh-orb-cordis.git` | **自维护主远端**：日常 commit / push 都推这里（是上游仓库的 fork） |
+| `private` | `https://github.com/XiangyuYue/dsh-orb.git` | 旧私有留档仓库（2026-11-28 建）：不再往里推新构建，剩余分支仅作历史保留 |
+
+> **删分支红线**：`fork` 上的分支若被上游 PR 当作 head 引用，删掉该远端分支会让 GitHub **自动关闭对应上游 PR**。删远端分支前先查：`gh pr list --repo mini-yifan/dsh-orb-cordis --state open --json number,headRefName,headRepository`。
+
+### 现存分支
+
+| 分支 | 所在位置 | 内容 / 状态 |
+| --- | --- | --- |
+| `feat/kernel-0.3-migration` | 本地 + `fork`（同步，tip `f940c28`） | **唯一活跃开发分支**：0.3 内核适配、语音全双工、持续陪看、压缩与插话等都在这条线上；已删的 `local/orb-build` 的全部提交也都是它的祖先 |
+| `main` | 本地 + `origin`/`fork`/`private` | 上游 0.2.0 基线（`0655743`），保持不动 |
+| `fix/orb-turn-watch-lifecycle` | 本地 + `fork` + `private` | 上游 PR #35（`94da11e`，仍 **OPEN**）；改动**未**在当前开发分支里（当前 `halt()` 仍未复位 `turnRunning`） |
+| `fix/pack-windows-and-platform-tests` | 本地 + `fork` + `private` | 上游 PR #36（`197dc11`，仍 **OPEN**）；新增 `.gitattributes`（当前开发分支仍无此文件，本地 `core.autocrlf=true`） |
+| `fix/ball-ui-render-and-dock-animation` | 仅 `fork` 远端（`aaefc76`） | 旧工具卡复制按钮/展开动画修复；`model.url` 那项已进当前代码，工具卡复制按钮部分未进。本地原先同名分支指向 `0655743`（= `main`），清理时已删 |
+
+### 2026-12-22 分支清理记录
+
+- **远端共删 9 条**：
+  - `private`（6）：`feat/orb-chat-style`、`local/orb-build`、`fix/ball-ui-render-and-dock-animation`（当时 = `main`）、`fix/line-endings-crlf`、`fix/tts-zh-model-digest`、`fix/windows-release-input-on-abort` → `private` 由 9 条降到 3 条。
+  - `fork`（3）：`feat/transcript-harness-style`、`fix/tts-zh-model-digest`、`fix/windows-release-input-on-abort` → `fork` 由 8 条降到 5 条。
+- **本地共删 6 条**：与已删远端对应且无独立未留档改动的本地分支，本地由 10 条降到 4 条（剩上表 4 条本地分支）。工作树干净，仍在 `feat/kernel-0.3-migration`。
+- **安全依据与备份**：`feat/orb-chat-style`、`local/orb-build` 的 tip 都是当前 HEAD 的祖先；TTS 中文摘要 `78a9fd17…`、取消时释放按键/修饰键（`withHeldKeys` 及 click/drag/chord `try/finally`）已在当前代码里。被删的非祖先提交补丁与删除前远端清单备份在 `D:\dsh\.scratch\branch-backup-20261222`。
+- **已知副作用（上游 PR #89 被自动关闭）**：删除 `fork/fix/tts-zh-model-digest`（`055a373`）时，GitHub 自动关闭了上游 PR #89（未合并关闭，2026-12-22 20:18:37 +08:00）。该摘要已含在当前代码，符合不回推上游策略。若以后要恢复该 PR：把 `055a373` 推回 `fork` 的同名分支，再 `gh pr reopen 89 --repo mini-yifan/dsh-orb-cordis`。上游 PR #35/#36 的 head 分支均保留未删，仍正常 OPEN。
 
 ## 4. 任务地图
+
+> **当前装机与运行版本（2026-12-22 20:23 核对）**：profile 已安装 `0.2.0-dsh.165`（`node_modules/dsh-orb` 版本确认，2026-12-20 23:53 装入）。当前 DSH Host（`host.js`，PID 27036）、球的语音子进程与 Electron helper 均启动于 **2026-12-22 14:23**，即**当前运行实例已加载 dsh.165**（此前各条目里「待重启实测 / 未自动重启」指的是打包当时未替用户重启）。另注：`ORB_INHERITED_TOOL_ALLOWLIST` 在 dsh.164 加入 `co_watch` 后为 23 项（下方 dsh.162 条目写的 22 个是当时口径）。
 
 ### 当前长期目标
 
@@ -70,10 +93,10 @@
 - **球旧会话图片预算已定位，下次启动换新会话（2026-12-19）**：第一次重启后的只读 `ui_tree` 探测没有走到工具；turn 35 第一次 assistant attempt 约 41 秒后以 `IMAGE_OFFLOAD_REQUIRED` 失败（DeepSeek Messages base64 request images exceed route budget，需卸载最旧 61 张图），随后 seq 1933 `image/offload` 已在 1ms 内标记这 61 张并发起新 request/header，证明官方卸载插件正常接管、无需重写；第二次 attempt 又约 91 秒空流后 user abort，不能记成成功或模型自然耗时。已把 `D:\dsh-home\dsh-orb\floating-session.json` 保留为 `floating-session.json.bak-latency-20261219-195143` 并移开原指针，下次重启创建新球会话，旧日志不删；用同一句话只列窗口测新路由，判断长历史与网络/路由谁占主导。
 - **重启验收补齐 fold 全消息 JSON（`dsh-context` 本地提交 `3ab5322`，2026-12-19）**：19:36 重启已加载 `dsh.160`，模型日志未再出现前次 `model selection took 28406ms` 或 overlay 失败；但 Host 仍两次 `DataCloneError`，证明仅 chunk JSON 不够，`begin.config` / `done` 仍能带 runtime-only 函数。现 begin/chunk/done 全部 JSON 化并保留旧消息兼容，compat 同时覆盖 config 与事件的 `current` 函数，畸形/非对象 done 和未 begin 的 end 都有回归；lint、类型、3434 项测试、253 文件 100% 覆盖全绿，已装 profile，待再次重启验证。19:36 这次 Host 仍有 5,818ms stall，不能宣称 Host 已提速。
 - **看屏预取消/排队到期不再启动（`0.2.0-dsh.160`，2026-12-19，待重启实测）**：复查发现 `withWatchDeadline` 在 signal 已 aborted 或排队已耗尽 seconds 时仍调用 `run()`，可能返回失败后后台又启动采集。现在预取消/已到期直接失败且不执行 run，同步异常也进入同一收尾；新增 1 个双边界回归，相关 15 项（含真实密码 fixture）通过，CUA 类型检查干净。
-- **语音入口/唤醒状态与持续陪看第一版已装 `0.2.0-dsh.163`（2026-12-20，待重启实测）**：球新增可点击的 `voice-toggle`，点击进入固定/命令输入，再点退回唤醒；helper 在页面 `did-finish-load` 先清 `lastPinned=false` 并报告宿主，避免 collapsed 页面沿用旧 command 态。`screen_watch` 新增显式 `mode:"companion"`（默认 12 秒、low），允许同一 Orb 回合重复看屏；工具结果和 persona 要求无新情况不总结、不结束回合，有重要发现只说一句再看，语音插话沿用现有 AbortSignal 取消/新轮接管。普通 `once` 行为不变；这不是云端视频流或真正音视频同传模型，连续轮次、输出频率和真人插话仍待验收。helper 126 项、语音/监听 44 项、陪看/取消 8 项通过，全仓 typecheck、build、pack 通过；bundle install 两条旧清单测试仍期待已下架的 `code_agent` / `read_feed`，作为既有失败单独记录。已安装到 desktop profile，未自动重启 DSH。
-- **宿主持续陪看已装 `0.2.0-dsh.164`（2026-12-20，待重启实测）**：dsh.163 的主回合 `companion` 试验已移除，改由 `CoWatchController` 按钟驱动独立 `co-watch` 会话；主球只调 `co_watch(start/stop/status)`，观察会话经宿主 resolveAgent 后 fail-closed 限制为仅 `screen_watch`。观察图片、普通回复和工具卡不进主会话；只有实际调用过看屏且最终严格为 `SAY:` 的短句才经 Orb block + 同一 VoiceController 发布，`SILENT`/无看屏证据/迟到输出均丢弃。预算 2 小时/240 次、8 次换观察会话、30 次旁白、15 秒旁白冷却；超时取消并换会话，不往运行中的会话排队。用户插话/提问暂停并取消在途观察，主回合结束恢复；停止按钮、停止词、新建/切换会话和 halt 即使主会话空闲也能终止。纯状态机/工具/真实 Orb 桥接 11 项、语音及该批共 46 项、Orb runtime 46/46、白名单/看屏取消 12 项、bundle 组合 2 项通过；typecheck 通过。仍未做真实视频长时间与真人语音验收，不称真正视频流全双工。
+- **语音入口/唤醒状态已装（`0.2.0-dsh.163`，2026-12-20 装机；其中 companion 模式已被 dsh.164 撤回，12-22 14:23 重启后加载的是 dsh.165）**：球新增可点击的 `voice-toggle`，点击进入固定/命令输入，再点退回唤醒；helper 在页面 `did-finish-load` 先清 `lastPinned=false` 并报告宿主，避免 collapsed 页面沿用旧 command 态。~~`screen_watch` 的 `mode:"companion"`~~ 只是本版短暂试验，已在 dsh.164 删除，勿再使用。语音插话沿用现有 AbortSignal 取消/新轮接管。helper 126 项、语音/监听 44 项等测试通过，全仓 typecheck、build、pack 通过；bundle install 两条旧清单测试仍期待已下架的 `code_agent` / `read_feed`，作为既有失败单独记录。voice-toggle 固定/唤醒切换的真实点击体验仍待验收。
+- **宿主持续陪看已装 `0.2.0-dsh.164`（2026-12-20 装机；2026-12-22 14:23 已随 dsh.165 一起加载）**：dsh.163 的主回合 `companion` 试验已移除，改由 `CoWatchController` 按钟驱动独立 `co-watch` 会话；主球只调 `co_watch(start/stop/status)`，观察会话经宿主 resolveAgent 后 fail-closed 限制为仅 `screen_watch`。观察图片、普通回复和工具卡不进主会话；只有实际调用过看屏且最终严格为 `SAY:` 的短句才经 Orb block + 同一 VoiceController 发布，`SILENT`/无看屏证据/迟到输出均丢弃。预算 2 小时/240 次、8 次换观察会话、30 次旁白、15 秒旁白冷却；超时取消并换会话，不往运行中的会话排队。用户插话/提问暂停并取消在途观察，主回合结束恢复；停止按钮、停止词、新建/切换会话和 halt 即使主会话空闲也能终止。纯状态机/工具/真实 Orb 桥接 11 项、语音及该批共 46 项、Orb runtime 46/46、白名单/看屏取消 12 项、bundle 组合 2 项通过；typecheck 通过。版本已加载，但真实长时间陪看与真人语音验收仍未做，不称真正视频流全双工。
 
-- **长回合压缩阈值与直接语音插话已装 `0.2.0-dsh.165`（2026-12-20，待重启实测）**：当前游戏会话 `session-f04f9d96…` 第 4 回合共 588 步、约 115 分钟，`compaction/*` 为 0；第 588 步 usage 约 250,397 tokens，而 profile 原目标阈值 524,288，证明不是单步未结束或压缩器完全不工作，而是阈值未命中。球的 preset 现显式设 `thresholdRatio=0.2`、`retainRatio=0.12`、`headroomTokens=0`、`maxTokens=65536`，当前 1,048,576 窗口应在 209,715 触发官方 `agent/pre-step` 压缩；真实 checkpoint 仍待重启后验收。语音在 agent 思考/工具执行且无播报时，最终 ASR 的实质新指令不再要求停止词或名字；`speechBodyBusy` 记录开口时是否在播报，当前/开口时有播报仍走关键词和 VAD 防回声，短附和不插话。语音 37 项、压缩/陪看组合 3 项、全仓 typecheck、build、pack 通过；已安装，未自动重启 DSH。
+- **长回合压缩阈值与直接语音插话已装 `0.2.0-dsh.165`（2026-12-20 装机；2026-12-22 14:23 已随重启加载）**：此前游戏会话 `session-f04f9d96…` 第 4 回合共 588 步、约 115 分钟，`compaction/*` 为 0；第 588 步 usage 约 250,397 tokens，而 profile 原目标阈值 524,288，证明不是单步未结束或压缩器完全不工作，而是阈值未命中。球的 preset 现显式设 `thresholdRatio=0.2`、`retainRatio=0.12`、`headroomTokens=0`、`maxTokens=65536`，当前 1,048,576 窗口应在 209,715 触发官方 `agent/pre-step` 压缩。语音在 agent 思考/工具执行且无播报时，最终 ASR 的实质新指令不再要求停止词或名字；`speechBodyBusy` 记录开口时是否在播报，当前/开口时有播报仍走关键词和 VAD 防回声，短附和不插话。语音 37 项、压缩/陪看组合 3 项、全仓 typecheck、build、pack 通过；12-22 重启后版本已加载，但**尚未采集到新的真实 `compaction/start` 事件或真人插话验收记录**。
 
 ### 已完成
 
@@ -308,9 +331,9 @@
   - 顺带修：渲染端诊断不再读窗口屏幕原点（`drag-input.test.ts` 的不变量），`getContentBounds`/`getPosition` 的类型缺口用窄化断言补上，`tsc` 全绿。
   - 新增用例 `expand preview`（四个象限：预告方向 == 实际展开方向，且预告不触发 `setBounds`）。helper 全量 123 pass。
 
-### 进行中
+### 已完成（早期记忆与稳定性批次归档，dsh.89–dsh.103）
 
-- **记忆改成主题式（2026-11-14，0.2.0-dsh.89）**：参照 openclaw 的 `MEMORY.md` + `memory/YYYY-MM-DD.md` 两层结构重做。
+- **记忆改成主题式（2026-11-14，0.2.0-dsh.89，已验证生效）**：参照 openclaw 的 `MEMORY.md` + `memory/YYYY-MM-DD.md` 两层结构重做。
   - 新增 `memory/MEMORY.md`：按主题分节（关于他 / 工作与设备 / 约定与偏好 / 🚨 踩过的坑），一条一行带日期；上限 150 行 / 约 3500 字。第一版已从 state/people/diary 蒸出来，50 条。
   - `diary.md` 降级为**原始流水，退出注入集**（仍在写、仍能 grep）。之前每轮往里塞 800 字流水，其中还有 `2026-11-14 上一段聊到：- **offer 这条最要紧**…` 这种把 Markdown 当句子的垃圾——是 `archiveShortMemory()` 取摘要第一行造成的，已改成先剥列表符号和粗体。
   - 注入上限 6000 → **3800**（实测整块 3574）。主题节 **1800**、处境 1000、短期记忆 560、人物印象 420。
@@ -320,26 +343,22 @@
   - 夜间任务 `记忆整理（每天）` 04:19 的提示词已同步改成「把 diary 蒸进 MEMORY.md 主题节、同主题合并改写、越重要越往前」。
   - 验证：`packages/host/tests/chat-mode.test.ts` 10 pass；离线 `renderMemoryBlock('D:/dsh-home/dsh_orb')` = 3574 字，四节全在，只有 1 条（`tar: D:` 那条）被挤掉。重启后实测 `AGENTS.md` 记忆块 3677 字、`## 日记` 节已消失。
   - **踩到的坑（dsh.90 修）**：`MEMORY.md` 里写了一条讲「摘要前要剥掉标记」的笔记，那条笔记本身带着标记原文，于是 `recentDigest()` 的 `raw.indexOf('[用户刚刚说]')` 切在了记忆正文中间——用真实会话记录比对，旧写法取到的是 `` ` 之前那段），否则 short.md 会滚成 55 处标记。 ``，新写法取到 `他在吗？`。修法：新增 `Orb.afterSnapshot()`，标记**从 `<!-- dsh-orb-memory:end -->` 往后**找；`stripMemoryPrefix` 也改用它。教训：记忆正文是用户/她自己写的，不能假设里面没有插件自己的分隔标记。
-  - 未做：还没有「首轮之外只给指针」的实测（要用户重启后才能观察），也没有观察过夜间任务按新提示词整理的实际效果。
   - **dsh.90 实测（2026-11-14 21:38）**：一次会话三条用户消息，会话记录里第 1 条前缀 = 整块（转义后 3828 字），第 2、3 条 = 指针（71 字）。`AGENTS.md` 记忆块 3659 字，节顺序 此刻的处境 / 长期记忆（四节）/ 最近聊过 / 人物印象。
-  - 未做：夜间任务按新提示词整理的实际效果还没见过；`state.md` 和 `MEMORY.md` 仍有重复（boardwise 那几条两边都有），等 04:19 那次整理摊平。
+  - 遗留观察项（2026-11 记录）：`state.md` 与 `MEMORY.md` 个别条目曾重复，交给 04:19 夜间整理合并（主题注入与指针续投本身已验证）。
   - **夜间整理第一晚（2026-11-15 04:20，任务照新提示词跑）**：`MEMORY.md` 28 → 30 条 / 2547 字，四节结构保住，合并到位（「三关 + topology」并一条、「0.6.2 + 0.6.1 + 发版闸」并一条，新增「我判错过的」自省条）；`state.md` 4025 → 1622 字节；`diary.md` 打了 `→MEMORY` 标记；`short.md` 删掉已死条目；`people.md` 13 条长堆 → 90 字（技术结论搬走，雷点留）。四份原文都进了 `archive/2026-11-15-*`。
   - **暴露的尺寸错配（dsh.91 修）**：给的写作上限「3500 字」和真正的注入预算 `MEMORY_TOPIC_BUDGET` 1800 对不上，30 条里有 7 条被截在提示词外。改成 2600（`MEMORY_INJECT_MAX` 3800 → 4400），实测整块 4250 字、30 条全进。夜间提示词的上限同步改成 **45 行 / 2400 字**，并加了一句「已经定案、只作备查的结论搬进 MEMORY.md，state.md 里删掉，别两边都写」。
   - 教训：**预算常量和写作上限必须是同一个数**。两处各写一个（1800 / 3500），第一次跑就露出来。
 
   - **第二晚（2026-11-16 04:20）跑顺了**：`MEMORY.md` 45 行 / 2314 字 / 28 条，正好压在新上限（45 行 / 2400 字）里；`state.md` 降到 1218 字节。离线 `renderMemoryBlock` = **3850 字，三节全进、没有一条被挤**（前一晚是 4250 字且挤掉 7 条）。说明「写作上限 = 注入预算」这条对齐之后，夜间任务能自己维持住尺寸。
   - **宿主堆损坏（2026-11-15 23:45，dsh.103 修）**：宿主以 `0xC0000374 STATUS_HEAP_CORRUPTION` 崩过一次，崩前最后一条日志是 `spill-policy: the current model has no image token calculator`（刚处理完一张图）。这种崩溃只能来自原生模块。**根因定位到官方 CUA 驱动**（`cua-provider` + `cua-driver`）：它们不注册任何工具（2026-11-13 实测 0 个），唯一作用是往宿主进程里加载一个原生截屏/注入模块。**已从 preset 删掉**，用户确认不再崩。教训：宿主要背的原生代码越少越好，**零功能的原生插件一律删**。
-### 进行中（旧）
-- **语音「叫名字没反应」（2026-11-04，0.2.0-dsh.26，已通）**：
+- **语音「叫名字没反应」（2026-11-04，0.2.0-dsh.26，已解决）**：
   - 现场证据：抓音助手单独跑 `rate≈15.7k/s peak=0.707`（有声音），而子进程里 `mic alive ... kind=cpal peak=0.001`——**采样在涨、内容是零**。唤醒词配置无误（`%TEMP%\dsh-orb-kws-<pid>.txt` = `j iā l ín @家琳`，`tokens.txt` 里 `j`/`iā`/`l`/`ín` 都在）。
   - 两个结构性原因：`node-cpal` 在这台机器上给零值流，而它自带的静音探测要求**严格全零且只看开头一秒**，一串 0.001 底噪就能骗过；`NativeCapture` 只在 `ready` **之前**上报退出，`ready` 之后再崩就永远静默——一次崩溃 = 永久失聪。
   - 修法：起播 2 秒按峰值判零值流立刻切抓音助手，并把结论写进 `D:\dsh-home\dsh-orb\voice\capture.json`（下次启动零等待）；抓音看门狗（4 秒无 PCM 重启，一分钟三次失败如实报「没在听」）；`ready` 之后退出也上报；每 10 秒心跳 `mic alive samples=… peak=…`。
   - 实测：`15:31:59 peak=0.530` → `15:32:11 kws hit label=家琳 mode=wake` → 「我在呢」`first-audio=7680` → `15:32:22 asr text=终于能听到我说的话了。` → 起回合。
   - 注意：回合进行中 kill 子进程会打断这一轮，宿主不会补 `endTurn`，面板会一直显示「在忙」——验证时别在回合中途重启。
 
-### 进行中（旧）
-
-- **悬停时球「闪到面板左上角又跳回来」（2026-11-15，未解决，dsh.92–100 六版都没治好）**
+- **悬停时球「闪到面板左上角又跳回来」（2026-11-15，dsh.102 兜底消除跳变 + 后续 expand-preview 修正锚点，已解决）**
   - 现象（用户原话）：「鼠标一移到悬浮球上，它闪一下跳到悬浮窗的左上角，然后又闪回原位」。球外是**灰环**（`body.expanded #ball` 的 1px 描边），**不是橙环**，所以不是 `pinned` 态。
   - 已排除：不是 GIF 重播（删动画无效）、不是面板透明度（改过渡曲线/删过渡无效）、不是「球贴哪个角」（把 `#ball` 默认改成 `right/bottom` 无效）、不是布局滞后一帧（`dsh.100` 在 resize 前等两个 rAF，无效）、子智能体列表每秒重建 DOM 已节流（无效）。
   - 硬数据：悬浮窗收起 `144×144 @ (2435,816)`，展开 `516×666 @ (2063,294)`（物理像素，屏 2560×1600 @150%）。**窗口原点往左上挪了 (372,522)**——球在窗口内的正确偏移从 `(12,12)` 变成 `(372,522)`。
@@ -351,19 +370,15 @@
   - 诊断卡点（仍未解决，别再走弯路）：`geometryLog`/`diagLog` 写不进文件——标记在、版本对、`fromBall` 也对，连宿主侧 `expand in/out` 都没写出来；`%TEMP%`、`C:\Windows\Temp`、`D:\dsh`、`D:\dsh-home\dsh-orb` 都放过标记。怀疑 helper 的 `os.tmpdir()` 与预期不同。要用就得把路径改成 `app.getPath('userData')`（已知 `D:\dsh-home\dsh-orb\helper-data\de9c066024c13cbf`）或加环境变量开关。
   - 观测手段的教训：`gdigrab`（GDI）和 `ddagrab`（Desktop Duplication）都**拍不到面板**（球能拍到），录出来面板区域纯白；`PostMessage` 投点击能把窗口撑大但**面板是空壳**；真实光标 `SetCursorPos` 悬停**根本触不发**展开（面板区域 360 帧亮度恒为 243.6）。本机的一切「复现」都不能当证据，只能靠用户录屏。
 
-- **语音打断 + 停顿余量（2026-11-01，0.2.0-dsh.2）**：
+- **语音打断 + 停顿余量（2026-11-01，0.2.0-dsh.2；后续已被 dsh.146+ 全双工体系取代）**：
   - 打断：播报期间照样把音频喂给 VAD（`child.ts::onAudio` 新增 `watching` 分支），VAD 开口后若**持续说话 250 ms** 就 `stopSpeak()` 并 `emit({type:'barge-in'})`；宿主 `voice.ts::onChild` 收到后 `apply({type:'stop'})` 清空播报队列，避免它接着念下一句。250 ms 去抖是为了挡住回声消除的残留。
   - 句末静音阈值从硬编码 0.5 s 改成可配置 `asrSilenceMs`，出厂 **1000 ms**（`VadEar` 与 silero `minSilenceDuration` 用同一个值）。
   - 新设置项：`bargeIn`（bool，出厂 true）、`asrSilenceMs`（300–3000，出厂 1000），写在 `orb-voice.json`，设置页暂无控件。
   - 测试：voice 包 102 pass / 6 skip；host 包 27 pass / 1 fail，`follows the listen mode…` 是**改动前就有**的 EPIPE 偶发（`git stash` 在干净树上可复现）。
-  - 装包经验：**不要先 `rm -rf node_modules/dsh-orb`**（上次就是这么把运行中的 DSH 搞到麦克风不可用的），直接改 package.json 里的 tarball 路径再 `pnpm install` 让它自己换。
+  - 装包经验（2026-12-22 统一口径，与 `AGENTS.md` 对齐）：每次递增版本号产出**新文件名** tgz，并把 profile `package.json` 的 `dsh-orb` 指向新文件；需要删 `node_modules/dsh-orb` 强制解包时，必须在重启 DSH 前**删目录 + install 连着做完**，不要只删不装让运行中的 DSH 去读空目录（当年麦克风不可用就是只删后目录缺失导致的）。
 
 - **肥鱼 TTS 服务**：已装完（模型 6.94 GiB、XPU 推理环境诊断 success、服务端 `.venv` 就绪、服务跑在 127.0.0.1:9880，`/health` 返回 ok）。
-  **但推理失败**：`RuntimeError: level_zero backend failed with error: 39 (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)`，位置 `cosyvoice/cli/model.py:427` 的 `flow.inference`；同一位置另有一次 `error 20 (UR_RESULT_ERROR_DEVICE_LOST)`。
-  XPU 报告 16.46 GB / 空闲 15.83 GB，短句「你好。」也必现，**确定性复现**，不是偶发。
-  **2026-10-31 晚：驱动升级后 OOM 消失**，改为 `ValueError: Invalid TTS output`（音频 ≤2400 点 / NaN / 振幅 ≤1e-4）——模型在 XPU 上跑完但输出静音。
-  已排除：`PYTORCH_ENABLE_XPU_FALLBACK=0`（不是算子回落）、强制 math 版 SDPA（`site-packages/sitecustomize.py` + `FEIYU_SDPA_MATH=1`）——两者都无效。
-  **CPU 路径可用**：0.84 s 音频耗时 19.5 s（约 23× 实时），`configs/runtime.tts.cpu.local.json` 已生效，`/health` ok；`orb-voice.json` 已写入 custom backend + 地址 + key。
+  早期 XPU 故障经过已压缩备查：最初 `flow.inference` 报 `level_zero` OOM（error 39）与 `DEVICE_LOST`（error 20），驱动升级后 OOM 消失但输出静音（`Invalid TTS output`）；`PYTORCH_ENABLE_XPU_FALLBACK=0` 与强制 math SDPA 均无效。CPU 路径虽可用但慢（0.84 s 音频约 19.5 s，~23× 实时）。
   **XPU 已修好（2026-10-31 深夜）**：根因是 **采样器跑在设备上、XPU 的 RNG 从未被 `set_all_random_seed` 播种**（它只种 CPU 和 CUDA）。短句时抽到 `speech_token_size+1/+2`（`ignore_eos` 只屏蔽 `+0`），解码循环两种子就 break → 静音 → `Invalid TTS output`。
   证据：同一文本 CPU 21 token / 0.84 s / absmax 0.328，XPU 2 token / 0.08 s / absmax 7e-4。
   修复：新增 `feiyu_runtime/xpu_sampling.py`（把 top-p 采样搬到 CPU，跨后端一致），`feiyu_runtime/tts.py` 在 xpu 分支安装它。修复后 XPU 21 token / absmax 0.325，服务连续三次 success。
@@ -393,8 +408,8 @@
 | --- | --- |
 | 端到端试听通义 | `orb-voice.json` 就是 `ttsBackend=qwen`，dsh.112 起手机播报镜像的就是它的 PCM，真机出过声 |
 | 设置页「插件更新」卡片移除 | `packages/client-settings/src` 里 grep「更新」零命中，界面上早就没有；剩下的是被 `update.ts` 关掉的宿主机制 |
-| 版本号改 `0.2.0-dsh.N` | 已是 `dsh.123` |
-| 迁私有仓库 | 2026-11-28 推到 `private` = `github.com/XiangyuYue/dsh-orb`（此前是空仓库） |
+| 版本号改 `0.2.0-dsh.N` | 已递增到 `0.2.0-dsh.165`；注意 `pack.mjs` **不自动加版本**，每次出包需手动改 `packages/bundle/package.json` |
+| 迁私有仓库 | 2026-11-28 建 `private`（`github.com/XiangyuYue/dsh-orb`）；2026-12-22 起主远端为 `fork`（`XiangyuYue/dsh-orb-cordis`），`private` 仅留档 3 条分支 |
 | 手机发来的 office 文件由宿主抽正文 | **不需要**：2026-11-28 实测她拿 `inbox` 里的 `.xlsx` 自己跑 openpyxl 读完整表，`.pdf` 也能自己转 txt/md，见上方「文件真的能读」 |
 
 ## 5. 环境坑（都踩过）
@@ -410,23 +425,38 @@
 | 测试 `spawn EPERM` | vitest / client-settings 用例 fork 子进程 | 单跑用 `--test-isolation=none`；fork 类用 danger-full-access |
 | 常驻 worker 每次都被判「启动失败」、任务回落单发 | 握手只读了**第一条**事件；worker 先发 `{"event":"starting"}` 再发 `ready` | 循环读到 `ready` 或 `error`；回退原因要 `append` 到 `inference.log`（`run_logged` 用 `w` 打开会覆盖） |
 | 改了代码、打了包，装完 `grep` 还是旧的 | tarball **文件名没变**时 pnpm 直接说 `Already up to date`，根本不重新解包 | 每次出包都改版本号（`0.2.0-dsh.N`），路径变了才会真装；装完必须 `grep` 产物里那句改动确认 |
+| 删掉 `fork` 某分支后，上游 PR 突然被关闭 | 该分支是上游 PR 的 head；GitHub 在 head 分支被删时自动 close（未合并）对应 PR | 删前查上游 open PR 的 `headRepository`；误删后把原 SHA 推回同名分支再 `gh pr reopen` |
 
 ## 6. 常用命令
 
-```bash
-# 构建 + 打包
-CI=true pnpm build && CI=true pnpm --filter dsh-orb run pack
+以下命令在 **PowerShell**（本机默认 pwsh）执行；每次出包版本号递增，不要用旧的固定 `dsh-orb-0.2.0.tgz` 路径：
 
-# 装进 profile（tarball 变过时必须带 --update-checksums）
-cd /d/dsh-home/profiles/desktop
-CI=true pnpm install --no-frozen-lockfile --update-checksums
+```powershell
+# 0. 先手动递增 packages/bundle/package.json 的 "version"（例如 0.2.0-dsh.165 -> 0.2.0-dsh.166）
+#    pack 脚本默认读取该字段，产出仓库根目录 dsh-orb-<version>.tgz，不会自动改版本号。
+
+# 1. 构建 + 打包（在 D:\dsh\dsh-orb-cordis）
+$env:CI = 'true'
+pnpm build; if ($LASTEXITCODE -ne 0) { exit 1 }
+pnpm --filter dsh-orb run pack; if ($LASTEXITCODE -ne 0) { exit 1 }
+
+# 2. 把新 tgz 文件名写进 profile 的 package.json（替换 <version>），再重装
+#    例：D:\dsh-home\profiles\desktop\package.json -> "dsh-orb": "file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.166.tgz"
+Set-Location D:\dsh-home\profiles\desktop
+Remove-Item -Recurse -Force node_modules\dsh-orb -ErrorAction SilentlyContinue
+$env:CI = 'true'
+pnpm install --no-frozen-lockfile --update-checksums
+# 装完核对 node_modules\dsh-orb\package.json 的 version；不自动重启 DSH（由用户决定何时重启）
 
 # 单元测试（无子进程）
-node --experimental-transform-types --disable-warning=ExperimentalWarning \
-  --test --test-isolation=none packages/host/tests/runtime.test.ts
+node --experimental-transform-types --disable-warning=ExperimentalWarning `
+  --test --test-isolation=none --test-force-exit packages/host/tests/runtime.test.ts
 
 # 类型检查
 npx tsc --noEmit -p packages/host/tsconfig.json
+
+# 推送自维护分支（只推 fork，绝不推 origin）
+git push fork feat/kernel-0.3-migration
 ```
 
 ## 7. 设计约束
@@ -439,6 +469,8 @@ npx tsc --noEmit -p packages/host/tsconfig.json
 ## 8. 待办：Super-agent 第 6 节 Watchdog（**别忘了**）
 
 > 记录于 2026-11-07，当时版本 dsh.41。用户明确要求「先跑一段时间再决定」，别在 Worker 分派还没稳定时就上监控。
+
+> **2026-12-22 前提修正**：自 `dsh.162` 起 `code_agent` 已从球的 preset 下架（开发任务改走主窗口），下面「已有积木」里的 `code_agent` / `code_agent_status` / `code_agent_stop` 在球内默认不可用。若未来要做本节 Watchdog，需先决定放在主窗口/独立 worker preset 跑，还是显式恢复 preset 工具。
 
 **背景**：照 `https://www.bilibili.com/opus/1265361021143351318`（《Super-agent 设计探索》）逐节落地。五节里已完成 2（双层架构）、3.1（Fast/Slow Path）、3.3（Inline & Spill）、4.1（全双工），剩第 6 节 Watchdog。
 

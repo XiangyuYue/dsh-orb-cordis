@@ -1,7 +1,7 @@
 # 计划书：把 TTS 模型钉到 Hub commit（借鉴上游 0.3.x）
 
 > 状态：**已实施（2026-11-24，`0.2.0-dsh.113`）**。上游参考 `390363b`（0.3.1）的 `packages/voice/src/manifest.ts` 与 `packages/host/src/voice-download.ts`。
-> 本计划只改我们自己的 `local/orb-build`，不回推上游、不合并上游分支。
+> 本计划只改自维护分支（实施时在 `local/orb-build`，其提交已并入现在的 `feat/kernel-0.3-migration`），不回推上游、不合并上游分支。
 
 ## 1. 要解决的问题
 
