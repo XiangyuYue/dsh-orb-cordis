@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url'
 
 const TARGET_RATE = 16000
 const READY_MS = 5000
+/** Grace period for a helper to leave after stdin closes before it is killed. */
+const CLOSE_KILL_MS = 500
 
 export type CaptureFailure = 'mic-denied' | 'no-device' | 'unavailable' | 'failed' | 'crashed' | 'silent'
 
@@ -48,14 +50,25 @@ export function captureBinary(): string | undefined {
 export class NativeCapture implements CaptureSource {
   private child: ChildProcessWithoutNullStreams | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
+  private killTimer: ReturnType<typeof setTimeout> | undefined
+  private lines: ReturnType<typeof createInterface> | undefined
   private settled = false
   private reportedError = false
   /** 主动关闭（换源/停止听）时 helper 也会退出，那不是崩溃。 */
   private closing = false
+  private gone = false
+  /** True once the helper process has exited (or was never started). */
+  exited = false
+  /** Notified after the process is gone, so a new capture never races it for the device. */
+  onExit: (() => void) | undefined
 
-  constructor(private readonly binary: string) {}
+  constructor(private readonly binary: string, onExit?: () => void) {
+    this.onExit = onExit
+  }
 
   start(handlers: CaptureHandlers): void {
+    if (this.child) return
+    this.exited = false
     const script = /\.(?:mjs|cjs|js)$/.test(this.binary)
     const child = spawn(script ? process.execPath : this.binary, script ? [this.binary] : [], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -77,6 +90,7 @@ export class NativeCapture implements CaptureSource {
       handlers.onPcm(new Float32Array(samples))
     })
     const lines = createInterface({ input: child.stderr })
+    this.lines = lines
     lines.on('line', (line) => {
       let message: { event?: string, aec?: unknown, code?: unknown, message?: unknown }
       try {
@@ -103,17 +117,18 @@ export class NativeCapture implements CaptureSource {
     })
     child.on('error', (error) => {
       this.fail(handlers, 'failed', error.message)
+      this.cleanup(child, lines)
     })
     child.on('exit', () => {
-      if (this.reportedError || this.closing) return
-      if (!this.settled) {
-        this.fail(handlers, 'crashed', 'capture exited before ready')
-        return
+      const notify = !this.reportedError && !this.closing
+      if (notify) {
+        if (!this.settled) this.fail(handlers, 'crashed', 'capture exited before ready')
+        else handlers.onFailure('crashed', 'capture exited after ready')
       }
-      // ready 之后再退出：麦克风已经没了，可 child 那边还以为在听——唤醒词从此再不会命中。
-      // 这条必须报，否则一次崩溃就是永久失聪。
-      handlers.onFailure('crashed', 'capture exited after ready')
+      this.cleanup(child, lines)
     })
+    // close (not exit) is emitted for spawn errors as well; cleanup is idempotent.
+    child.on('close', () => this.cleanup(child, lines))
   }
 
   close(): void {
@@ -122,9 +137,50 @@ export class NativeCapture implements CaptureSource {
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
     const child = this.child
-    this.child = undefined
-    if (!child) return
-    child.stdin.end()
+    if (!child) {
+      this.finishGone()
+      return
+    }
+    try { child.stdin.end() } catch { /* stdin may already be gone */ }
+    if (this.gone || child.exitCode !== null || child.signalCode !== null) {
+      this.finishGone()
+      return
+    }
+    if (this.killTimer) clearTimeout(this.killTimer)
+    this.killTimer = setTimeout(() => {
+      this.killTimer = undefined
+      if (!this.gone && child.exitCode === null && child.signalCode === null) {
+        try { child.kill() } catch { /* already gone */ }
+      }
+    }, CLOSE_KILL_MS)
+    this.killTimer.unref?.()
+  }
+
+  private cleanup(child: ChildProcessWithoutNullStreams, lines: ReturnType<typeof createInterface>): void {
+    if (this.child === child) this.child = undefined
+    if (this.lines === lines) this.lines = undefined
+    try { lines.close() } catch { /* already closed */ }
+    if (this.gone) return
+    this.gone = true
+    this.exited = true
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = undefined
+    if (this.killTimer) clearTimeout(this.killTimer)
+    this.killTimer = undefined
+    this.onExit?.()
+  }
+
+  private finishGone(): void {
+    if (this.gone) return
+    this.gone = true
+    this.exited = true
+    if (this.killTimer) clearTimeout(this.killTimer)
+    this.killTimer = undefined
+    if (this.lines) {
+      try { this.lines.close() } catch { /* already closed */ }
+      this.lines = undefined
+    }
+    this.onExit?.()
   }
 
   private fail(handlers: CaptureHandlers, reason: CaptureFailure, detail: string): void {

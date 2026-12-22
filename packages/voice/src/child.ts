@@ -23,7 +23,7 @@ import { DEFAULT_QWEN_SPEED, DEFAULT_QWEN_VOICE } from './qwen.ts'
 import { isRecoverableSpeakerError } from './speaker.ts'
 import { DEFAULT_TTS_VOLUME, scaledSample } from './volume.ts'
 import { DEFAULT_MIN_SPEECH_MS, DEFAULT_MIN_SPEECH_RMS, noiseReason } from './noise.ts'
-import { captureBinary, CpalCapture, NativeCapture, type CaptureSource } from './capture.ts'
+import { captureBinary, CpalCapture, NativeCapture, type CaptureFailure, type CaptureSource } from './capture.ts'
 import { type VoiceSettings } from './settings.ts'
 import { VoiceTrace } from './trace.ts'
 
@@ -59,6 +59,14 @@ const MIC_HEARTBEAT_MS = 10_000
 const MIC_STARTUP_MS = 2000
 /** 低于这个峰值就当设备在给零值流：真人房间的底噪也比它高一个数量级。 */
 const MIC_SILENT_PEAK = 0.002
+/** 长时间卡死/反复失败后的慢重试间隔：不放弃，也不高频抢设备。 */
+const MIC_SLOW_RETRY_MS = 15_000
+/** 系统明确拒绝麦克风权限后的慢探测间隔。 */
+const MIC_DENIED_RETRY_MS = 30_000
+/** 换源时等待旧 helper 自行退出的上限；超时也绝不和旧进程同时抢设备。 */
+const MIC_LAUNCH_EXIT_WAIT_MS = 800
+/** 记住最近这么多个播放 id 的终结回执，防止迟到回调重复发 end。 */
+const PLAYBACK_RECEIPTS_LIMIT = 128
 /** 噪声门：低于这个峰值（约 -34 dBFS）的帧不算人声。 */
 const NOISE_GATE_PEAK = 0.02
 /**
@@ -99,10 +107,44 @@ interface ConfigureMessage {
   }
 }
 
-const emit = (message: unknown) => {
+const writeProtocol = (message: unknown) => {
   // A pipe buffers process.stdout, so the host would not see a wake or a
   // playback edge until the buffer filled. The protocol is one line at a time.
   writeSync(1, `${JSON.stringify(message)}\n`)
+}
+
+/** Test-only sink; production keeps writing one JSON line to fd 1. */
+let emitSink: ((message: unknown) => void) | undefined
+export function setChildEmitSink(sink: ((message: unknown) => void) | undefined): void {
+  emitSink = sink
+}
+const emit = (message: unknown) => {
+  if (emitSink) emitSink(message)
+  else writeProtocol(message)
+}
+
+/** Exactly-once terminal receipt for playback ids (bounded memory, newest ids kept). */
+export class PlaybackReceipts {
+  private readonly ended = new Set<string>()
+  private readonly order: string[] = []
+
+  constructor(private readonly limit = PLAYBACK_RECEIPTS_LIMIT) {}
+
+  /** Returns true only for the first terminal receipt of this playback id. */
+  claim(id: string): boolean {
+    if (this.ended.has(id)) return false
+    this.ended.add(id)
+    this.order.push(id)
+    while (this.order.length > this.limit) {
+      const oldest = this.order.shift()
+      if (oldest !== undefined) this.ended.delete(oldest)
+    }
+    return true
+  }
+
+  has(id: string): boolean {
+    return this.ended.has(id)
+  }
 }
 
 const fail = (error: unknown) => {
@@ -316,7 +358,22 @@ function loadNative(): Native | undefined {
   }
 }
 
-class Engine {
+export interface EngineDeps {
+  startQwen?: typeof startQwenSpeech
+  synthesizeCustom?: typeof synthesizeCustom
+  playPcm?: typeof playPcm
+  playStream?: typeof createStreamPlayer
+}
+
+interface ArmedPlayback {
+  id: string
+  token: number
+  finish(stopped: boolean): void
+  /** Local TTS worker job key, so a cancelled synth cannot leak its pending callback. */
+  ttsJob?: number
+}
+
+export class Engine {
   private mode: ListenMode = 'off'
   private settings: VoiceSettings | undefined
   private paths: ConfigureMessage['paths']
@@ -362,6 +419,17 @@ class Engine {
   private nativeReady = false
   private captureFailures: number[] = []
   private relaunchTimer: ReturnType<typeof setTimeout> | undefined
+  private retryReason: 'denied' | 'failure' | 'slow' | 'native-backoff' | undefined
+  /** Bumped on every source swap/stop so stale callbacks from an old helper are ignored. */
+  private micGen = 0
+  /** Delayed spawn waiting for the previous helper process to leave the device. */
+  private launchTimer: ReturnType<typeof setTimeout> | undefined
+  private launchPending: 'native' | 'cpal' | undefined
+  private retiring: NativeCapture | undefined
+  private lastMicAttemptAt = 0
+  private micOpen: boolean | undefined
+  private readonly dps: EngineDeps = {}
+  private readonly receipts = new PlaybackReceipts()
   /**
    * 抓音会静默卡死：helper 进程还在、CPU 归零、一个采样也不出，也没有任何错误事件。
    * 那时候唤醒词永远命不中、面板也没有任何提示——只能靠「多久没收到 PCM」发现。
@@ -388,7 +456,7 @@ class Engine {
   private ttsSeq = 0
   private speakToken = 0
   /** A segment accepted by the synthesizer and not yet handed to the speaker. */
-  private armed: { id: string, token: number } | undefined
+  private armed: ArmedPlayback | undefined
   private player: { stop(): void } | undefined
   /** 播报期间等待用户持续说话，确认是打断而不是回声残留。 */
   private bargeInTimer: ReturnType<typeof setTimeout> | undefined
@@ -397,7 +465,15 @@ class Engine {
   /** Smoothed microphone level for the input meter. Commands only; never wake or playback. */
   private readonly meter = new LevelMeter()
 
-  constructor(private readonly native: Native) {}
+  constructor(private readonly native: Native, deps: EngineDeps = {}) {
+    this.dps = deps
+  }
+
+  /** Emit the one terminal receipt for a playback id, no matter how late its callbacks arrive. */
+  private endPlayback(id: string, stopped: boolean): void {
+    if (!this.receipts.claim(id)) return
+    emit({ type: 'playback', id, phase: 'end', ...(stopped ? { stopped: true } : {}) })
+  }
 
   configure(message: ConfigureMessage): void {
     this.settings = message.settings
@@ -462,7 +538,7 @@ class Engine {
     // player is still draining. Make the new sentence the only audio before it starts.
     this.stopSpeak()
     const token = ++this.speakToken
-    debug(`speak id=${id} backend=${this.settings?.ttsBackend ?? 'local'} chars=${text.length}`)
+    debug('speak id=' + id + ' backend=' + (this.settings?.ttsBackend ?? 'local') + ' chars=' + text.length)
     this.cancelQwen()
     if (this.settings?.ttsBackend === 'qwen') {
       this.speakWithQwen(id, text, token)
@@ -476,13 +552,32 @@ class Engine {
     const volume = this.speakSilent ? 0 : (this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME)
     const worker = this.ensureTts()
     if (!worker) {
-      debug(`local id=${id} no-worker`)
+      debug('local id=' + id + ' no-worker')
       emit({ type: 'playback', id, phase: 'start' })
-      emit({ type: 'playback', id, phase: 'end' })
+      this.endPlayback(id, false)
       return
     }
-    this.armed = { id, token }
     const job = ++this.ttsSeq
+    let rawPlayer: { stop(): void } | undefined
+    let handle: { stop(): void } | undefined
+    let line: { text: string, startedAt: number, endedAt: number | undefined } | undefined
+    let finalized = false
+    const finish = (stopped: boolean): void => {
+      if (finalized) return
+      finalized = true
+      if (this.armed?.token === token) this.armed = undefined
+      if (handle && this.player === handle) this.player = undefined
+      this.ttsWait.delete(job)
+      if (line) line.endedAt = Date.now()
+      this.ring.clear()
+      this.endPlayback(id, stopped)
+    }
+    handle = {
+      stop: () => {
+        try { rawPlayer?.stop() } finally { finish(true) }
+      },
+    }
+    this.armed = { id, token, finish, ttsJob: job }
     worker.postMessage({ id: job, text, speed })
     this.ttsWait.set(job, (message) => {
       if (token !== this.speakToken) return
@@ -490,30 +585,25 @@ class Engine {
       const samples = message.samples ? new Float32Array(message.samples) : new Float32Array(0)
       const sampleRate = message.sampleRate ?? 22050
       if (message.error || samples.length === 0) {
-        debug(`local id=${id} error=${String(message.error ?? 'empty')} samples=${samples.length}`)
+        debug('local id=' + id + ' error=' + String(message.error ?? 'empty') + ' samples=' + samples.length)
         if (message.error) fail(new Error(message.error))
         emit({ type: 'playback', id, phase: 'start' })
-        emit({ type: 'playback', id, phase: 'end' })
+        finish(false)
         return
       }
       emit({ type: 'playback', id, phase: 'start' })
-      debug(`local id=${id} play samples=${samples.length} rate=${sampleRate}`)
+      debug('local id=' + id + ' play samples=' + samples.length + ' rate=' + sampleRate)
       this.mirrorAudio(id, samples, sampleRate)
       try {
-        const line = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
-        this.noteSpoken(line)
-        this.player = playPcm(this.native.cpal, this.ensureHost(), samples, sampleRate, volume, (stopped) => {
-          this.player = undefined
-          line.endedAt = Date.now()
-          // The command that follows must not seed the recognizer with the speaker's own tail.
-          this.ring.clear()
-          if (token !== this.speakToken && !stopped) return
-          emit({ type: 'playback', id, phase: 'end', ...(stopped ? { stopped: true } : {}) })
-        })
+        const started = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
+        line = started
+        this.noteSpoken(started)
+        rawPlayer = (this.dps.playPcm ?? playPcm)(this.native.cpal, this.ensureHost(), samples, sampleRate, volume, (stopped) => finish(stopped))
+        if (!finalized) this.player = handle
       } catch (error) {
         fail(error)
         this.ring.clear()
-        emit({ type: 'playback', id, phase: 'end' })
+        finish(true)
       }
     })
   }
@@ -529,53 +619,66 @@ class Engine {
   private speakWithCustom(id: string, text: string, token: number): void {
     const settings = this.settings
     const baseUrl = settings?.customBaseUrl ?? ''
-    debug(`custom id=${id} url=${baseUrl} chars=${text.length}`)
+    debug('custom id=' + id + ' url=' + baseUrl + ' chars=' + text.length)
     if (!baseUrl.trim() || !text.trim()) {
-      debug(`custom id=${id} skipped empty`)
-      emit({ type: 'playback', id, phase: 'end' })
+      debug('custom id=' + id + ' skipped empty')
+      this.endPlayback(id, false)
       return
     }
     const volume = this.speakSilent ? 0 : (settings?.ttsVolume ?? DEFAULT_TTS_VOLUME)
-    this.armed = { id, token }
-    void synthesizeCustom({
+    let rawPlayer: { stop(): void } | undefined
+    let handle: { stop(): void } | undefined
+    let line: { text: string, startedAt: number, endedAt: number | undefined } | undefined
+    let finalized = false
+    const finish = (stopped: boolean): void => {
+      if (finalized) return
+      finalized = true
+      if (this.armed?.token === token) this.armed = undefined
+      if (handle && this.player === handle) this.player = undefined
+      if (line) line.endedAt = Date.now()
+      this.ring.clear()
+      this.endPlayback(id, stopped)
+    }
+    handle = {
+      stop: () => {
+        try { rawPlayer?.stop() } finally { finish(true) }
+      },
+    }
+    this.armed = { id, token, finish }
+    void (this.dps.synthesizeCustom ?? synthesizeCustom)({
       baseUrl,
       apiKey: settings?.customApiKey ?? '',
       voice: settings?.customVoice ?? 'feiyu',
       style: settings?.customStyle ?? 'cute',
     }, text).then((audio) => {
       if (token !== this.speakToken) return
-      this.armed = undefined
+      if (this.armed?.token === token) this.armed = undefined
       if (audio.samples.length === 0) {
-        debug(`custom id=${id} empty audio`)
+        debug('custom id=' + id + ' empty audio')
         emit({ type: 'playback', id, phase: 'start' })
-        emit({ type: 'playback', id, phase: 'end' })
+        finish(false)
         return
       }
-      const line = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
-      this.noteSpoken(line)
-      debug(`custom id=${id} play samples=${audio.samples.length} rate=${audio.sampleRate}`)
+      const started = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
+      line = started
+      this.noteSpoken(started)
+      debug('custom id=' + id + ' play samples=' + audio.samples.length + ' rate=' + audio.sampleRate)
       this.mirrorAudio(id, audio.samples, audio.sampleRate)
       try {
         emit({ type: 'playback', id, phase: 'start' })
-        this.player = playPcm(this.native.cpal, this.ensureHost(), audio.samples, audio.sampleRate, volume, (stopped) => {
-          this.player = undefined
-          line.endedAt = Date.now()
-          // The next command must not seed the recognizer with the speaker's own tail.
-          this.ring.clear()
-          if (token !== this.speakToken && !stopped) return
-          emit({ type: 'playback', id, phase: 'end', ...(stopped ? { stopped: true } : {}) })
-        })
+        rawPlayer = (this.dps.playPcm ?? playPcm)(this.native.cpal, this.ensureHost(), audio.samples, audio.sampleRate, volume, (stopped) => finish(stopped))
+        if (!finalized) this.player = handle
       } catch (error) {
         fail(error)
         this.ring.clear()
-        emit({ type: 'playback', id, phase: 'end' })
+        finish(true)
       }
     }).catch((error: unknown) => {
-      debug(`custom id=${id} error ${error instanceof Error ? error.message : String(error)}`)
+      debug('custom id=' + id + ' error ' + (error instanceof Error ? error.message : String(error)))
       if (token !== this.speakToken) return
-      this.armed = undefined
+      if (this.armed?.token === token) this.armed = undefined
       fail(error instanceof Error ? error : new Error(String(error)))
-      emit({ type: 'playback', id, phase: 'end' })
+      finish(true)
     })
   }
 
@@ -585,35 +688,42 @@ class Engine {
    */
   private speakWithQwen(id: string, text: string, token: number): void {
     const apiKey = this.settings?.qwenApiKey ?? ''
-    debug(`qwen id=${id} key=${apiKey.trim() ? 'yes' : 'no'} chars=${text.length}`)
+    debug('qwen id=' + id + ' key=' + (apiKey.trim() ? 'yes' : 'no') + ' chars=' + text.length)
     if (!apiKey.trim() || !text.trim()) {
-      debug(`qwen id=${id} skipped empty`)
-      emit({ type: 'playback', id, phase: 'end' })
+      debug('qwen id=' + id + ' skipped empty')
+      this.endPlayback(id, false)
       return
     }
     const voice = this.settings?.qwenVoice ?? DEFAULT_QWEN_VOICE
     const speed = this.settings?.qwenSpeed ?? DEFAULT_QWEN_SPEED
     const volume = this.speakSilent ? 0 : (this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME)
     let player: StreamPlayer | undefined
+    let handle: { stop(): void } | undefined
     let line: { text: string, startedAt: number, endedAt: number | undefined } | undefined
     let job: QwenSpeech | undefined
     let settled = false
+    let finalized = false
     const mirrored: Float32Array[] = []
     let mirroredRate = 24000
-    this.armed = { id, token }
-
     const finish = (stopped: boolean): void => {
-      settled = true
-      debug(`qwen id=${id} finish stopped=${stopped} player=${player !== undefined}`)
-      if (player && this.player === player) this.player = undefined
+      if (finalized) return
+      finalized = true
+      debug('qwen id=' + id + ' finish stopped=' + stopped + ' player=' + (player !== undefined))
+      if (handle && this.player === handle) this.player = undefined
       if (this.qwen === job) this.qwen = undefined
+      if (this.armed?.token === token) this.armed = undefined
       if (line) line.endedAt = Date.now()
       this.ring.clear()
-      if (token !== this.speakToken && !stopped) return
-      emit({ type: 'playback', id, phase: 'end', ...(stopped ? { stopped: true } : {}) })
+      this.endPlayback(id, stopped)
     }
+    handle = {
+      stop: () => {
+        try { player?.stop() } finally { finish(true) }
+      },
+    }
+    this.armed = { id, token, finish }
 
-    job = startQwenSpeech({
+    job = (this.dps.startQwen ?? startQwenSpeech)({
       text,
       apiKey,
       voice,
@@ -623,31 +733,32 @@ class Engine {
         mirrored.push(samples)
         mirroredRate = sampleRate
         if (!player) {
-          this.armed = undefined
+          if (this.armed?.token === token) this.armed = undefined
           try {
-            player = createStreamPlayer(this.native.cpal, this.ensureHost(), sampleRate, volume, (stopped) => finish(stopped))
+            player = (this.dps.playStream ?? createStreamPlayer)(this.native.cpal, this.ensureHost(), sampleRate, volume, (stopped) => finish(stopped))
           } catch (error) {
             fail(error)
-            this.armed = undefined
+            if (this.armed?.token === token) this.armed = undefined
             job?.cancel()
             finish(true)
             return
           }
-          this.player = player
-          debug(`qwen id=${id} first-audio rate=${sampleRate} first=${samples.length}`)
+          if (finalized) return
+          this.player = handle
+          debug('qwen id=' + id + ' first-audio rate=' + sampleRate + ' first=' + samples.length)
           const started = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
           line = started
           this.noteSpoken(started)
           emit({ type: 'playback', id, phase: 'start' })
         }
-        player.push(samples)
+        if (!finalized) player.push(samples)
       },
       onDone: () => {
         if (token !== this.speakToken) return
-        debug(`qwen id=${id} done player=${player !== undefined}`)
+        debug('qwen id=' + id + ' done player=' + (player !== undefined))
         settled = true
-        this.qwen = undefined
-        if (this.armed?.id === id) this.armed = undefined
+        if (this.qwen === job) this.qwen = undefined
+        if (this.armed?.token === token) this.armed = undefined
         const frames = mirrored.reduce((sum, chunk) => sum + chunk.length, 0)
         const merged = new Float32Array(frames)
         let offset = 0
@@ -660,23 +771,23 @@ class Engine {
         else finish(false)
       },
       onRetry: (message, attempt) => {
-        debug(`qwen id=${id} retry=${attempt} ${message.slice(0, 80)}`)
+        debug('qwen id=' + id + ' retry=' + attempt + ' ' + message.slice(0, 80))
       },
       onError: (message) => {
         if (token !== this.speakToken) return
-        debug(`qwen id=${id} error ${message.slice(0, 120)}`)
+        debug('qwen id=' + id + ' error ' + message.slice(0, 120))
         settled = true
-        this.qwen = undefined
-        if (this.armed?.id === id) this.armed = undefined
+        if (this.qwen === job) this.qwen = undefined
+        if (this.armed?.token === token) this.armed = undefined
         fail(new Error(message))
         if (player) player.stop()
-        else finish(false)
+        finish(true)
       },
     })
     this.qwen = job
     if (settled) {
       job.cancel()
-      this.qwen = undefined
+      if (this.qwen === job) this.qwen = undefined
     }
   }
 
@@ -770,7 +881,7 @@ class Engine {
   }
 
   stopSpeak(): void {
-    debug(`stop-speak armed=${this.armed?.id ?? 'none'} player=${this.player !== undefined}`)
+    debug('stop-speak armed=' + (this.armed?.id ?? 'none') + ' player=' + (this.player !== undefined))
     this.speakToken += 1
     this.cancelQwen()
     const armed = this.armed
@@ -786,8 +897,9 @@ class Engine {
         hadArmed: armed !== undefined,
       })
     }
+    // The wrapper finalizes each id idempotently even if a native stop never calls back.
     if (player) player.stop()
-    else if (armed) emit({ type: 'playback', id: armed.id, phase: 'end', stopped: true })
+    if (armed) armed.finish(true)
   }
 
   /** Keep the input device only while the host asked for it and a listening column can run. */
@@ -819,6 +931,14 @@ class Engine {
     }
     const kind = this.wantsNative() ? 'native' : 'cpal'
     if (this.capture !== undefined && this.captureKind === kind) return
+    if (this.capture === undefined && this.launchPending === kind) return
+    if (this.capture === undefined && this.launchPending === undefined && this.relaunchTimer !== undefined) {
+      // A fresh listen may probe a denied microphone again, but it must never keep
+      // pushing a pending launch or a slow backoff timer forward.
+      if (this.retryReason === 'denied' && Date.now() - this.lastMicAttemptAt >= 5000) {
+        this.cancelRelaunch()
+      } else return
+    }
     this.switchMic(kind)
   }
 
@@ -841,29 +961,129 @@ class Engine {
     return Date.now() < this.useCpalUntil
   }
 
+  private cancelRelaunch(): void {
+    if (this.relaunchTimer !== undefined) {
+      clearTimeout(this.relaunchTimer)
+      this.relaunchTimer = undefined
+    }
+    this.retryReason = undefined
+  }
+
+  private cancelLaunch(): void {
+    if (this.launchTimer !== undefined) {
+      clearTimeout(this.launchTimer)
+      this.launchTimer = undefined
+    }
+    this.launchPending = undefined
+  }
+
+  /**
+   * Retry capture after a failure/stall/backoff. Timers are unref'ed; micWanted() is the
+   * only authority that may keep the microphone alive, and stopMic clears every timer.
+   */
+  private scheduleRelaunch(delay: number, reason: 'denied' | 'failure' | 'slow' | 'native-backoff', target?: 'native' | 'cpal', restart = false): void {
+    this.cancelRelaunch()
+    this.retryReason = reason
+    const timer = setTimeout(() => {
+      if (this.relaunchTimer === timer) this.relaunchTimer = undefined
+      this.retryReason = undefined
+      if (!this.micWanted() || this.launchPending !== undefined) return
+      if (this.capture !== undefined) {
+        const want = target ?? (this.wantsNative() ? 'native' : 'cpal')
+        if (this.captureKind === want && !restart) return
+        this.switchMic(want, true)
+        return
+      }
+      this.switchMic(target ?? (this.wantsNative() ? 'native' : 'cpal'))
+    }, delay)
+    timer.unref?.()
+    this.relaunchTimer = timer
+  }
+
   /**
    * Swap the capture source without clearing the ring: the 300 ms before a wake→command
-   * switch seeds the first phrase after the native unit starts.
+   * switch seeds the first phrase after the native unit starts. The old helper is closed
+   * first and the new one is only spawned after its exit (or the bounded grace timeout),
+   * so two helpers can never fight over the device.
    */
-  private switchMic(kind: 'native' | 'cpal'): void {
-    if (this.relaunchTimer) clearTimeout(this.relaunchTimer)
-    this.relaunchTimer = undefined
-    const capture = this.capture
+  private switchMic(kind: 'native' | 'cpal', force = false): void {
+    if (!this.micWanted()) {
+      this.stopMic()
+      return
+    }
+    if (!force) {
+      if (this.capture !== undefined && this.captureKind === kind) return
+      if (this.capture === undefined && this.launchPending === kind) return
+    }
+    this.cancelRelaunch()
+    this.cancelLaunch()
+    const old = this.capture
+    const previousRetiring = this.retiring
     this.capture = undefined
     this.captureKind = undefined
-    try { capture?.close() } catch (error) { fail(error) }
-    if (this.micWanted()) this.startMic(kind)
+    this.retiring = undefined
+    const waits: NativeCapture[] = []
+    if (old instanceof NativeCapture && !old.exited) waits.push(old)
+    if (previousRetiring && previousRetiring !== old && !previousRetiring.exited) waits.push(previousRetiring)
+    try { old?.close() } catch (error) { fail(error) }
+    const gen = ++this.micGen
+    this.launchPending = kind
+    const finish = (): void => {
+      if (this.micGen !== gen || this.launchPending !== kind) return
+      if (this.launchTimer !== undefined) {
+        clearTimeout(this.launchTimer)
+        this.launchTimer = undefined
+      }
+      this.launchPending = undefined
+      if (this.retiring && waits.includes(this.retiring)) this.retiring = undefined
+      if (!this.micWanted()) return
+      this.spawnMic(kind, gen)
+    }
+    if (waits.length === 0) {
+      finish()
+      return
+    }
+    this.retiring = waits[0]
+    let remaining = waits.length
+    let fired = false
+    const onExit = (): void => {
+      if (this.micGen !== gen || fired) return
+      remaining -= 1
+      if (remaining > 0) return
+      fired = true
+      finish()
+    }
+    for (const wait of waits) wait.onExit = onExit
+    const timer = setTimeout(() => {
+      if (this.micGen !== gen || fired) return
+      fired = true
+      debug('capture close waited ' + MIC_LAUNCH_EXIT_WAIT_MS + 'ms; launching ' + kind + ' anyway')
+      finish()
+    }, MIC_LAUNCH_EXIT_WAIT_MS)
+    timer.unref?.()
+    this.launchTimer = timer
   }
 
   private stopMic(): void {
+    this.micGen += 1
     this.stopMicWatch()
-    if (this.relaunchTimer) clearTimeout(this.relaunchTimer)
-    this.relaunchTimer = undefined
+    this.cancelRelaunch()
+    this.cancelLaunch()
     const capture = this.capture
+    const retiring = this.retiring
     this.capture = undefined
     this.captureKind = undefined
+    this.retiring = undefined
     this.ring.clear()
     try { capture?.close() } catch (error) { fail(error) }
+    if (retiring && retiring !== capture) {
+      try { retiring.close() } catch (error) { fail(error) }
+    }
+    this.stallRestarts = []
+    this.captureFailures = []
+    this.silentHeartbeats = 0
+    this.peakSinceHeartbeat = 0
+    this.startupChecked = false
   }
 
   private startMicWatch(): void {
@@ -880,6 +1100,7 @@ class Engine {
   /**
    * 抓音停了就重启它——这是「叫名字没反应」最常见的那一种：helper 进程还在，
    * CPU 归零，一个采样都不再吐出，也不报错。没有这条看门狗，界面会一直显示「在听」。
+   * 连续三次救不回来时不再永久 stopMic：保留慢速重试和 micWatch，等设备/权限恢复。
    */
   private checkMic(): void {
     if (this.capture === undefined || !this.micWanted()) {
@@ -892,42 +1113,83 @@ class Engine {
     if (!this.startupChecked && this.captureKind === 'cpal' && now - this.sourceStartedAt >= MIC_STARTUP_MS) {
       this.startupChecked = true
       if (this.startupPeak < MIC_SILENT_PEAK) {
-        this.forceNative = true
-        this.rememberCpalSilent()
-        debug(`node-cpal silent at start peak=${this.startupPeak.toFixed(4)}; using the capture helper`)
-        this.switchMic('native')
+        debug('node-cpal silent at start peak=' + this.startupPeak.toFixed(4) + '; using the capture helper')
+        this.handleCpalSilence()
         return
       }
     }
     if (now - this.heartbeatAt >= MIC_HEARTBEAT_MS) {
       this.heartbeatAt = now
-      debug(`mic alive samples=${this.pcmSamples} silent=${now - this.lastPcmAt}ms kind=${this.captureKind} peak=${this.peakSinceHeartbeat.toFixed(3)}`)
-      // 采样在流、峰值恒为 0：设备给的是一条零值流。node-cpal 的静音探测只看开头一秒，
-      // 只要中途有一个非零采样就再也不会报，所以这里要独立兜住。
-      if (this.peakSinceHeartbeat === 0) this.silentHeartbeats += 1
-      else this.silentHeartbeats = 0
-      this.peakSinceHeartbeat = 0
-      if (this.silentHeartbeats >= 2 && this.captureKind === 'cpal' && !this.forceNative) {
-        this.forceNative = true
+      const peak = this.peakSinceHeartbeat
+      debug('mic alive samples=' + this.pcmSamples + ' silent=' + (now - this.lastPcmAt) + 'ms kind=' + this.captureKind + ' peak=' + peak.toFixed(3))
+      // 采样在流、峰值近零：设备给的是一条近零哑流。0.0003 被 toFixed(3) 显示成 0.000，
+      // 所以判定必须用阈值而不是 === 0。
+      if (peak >= MIC_SILENT_PEAK) {
         this.silentHeartbeats = 0
-        this.rememberCpalSilent()
-        debug('node-cpal stream stayed at zero; switching every mode to the capture helper')
-        this.switchMic('native')
+        this.stallRestarts = []
+        this.captureFailures = []
+      } else if (this.captureKind === 'cpal') {
+        this.silentHeartbeats += 1
+      } else {
+        this.silentHeartbeats = 0
+      }
+      this.peakSinceHeartbeat = 0
+      if (this.captureKind === 'native' && now - this.lastPcmAt < MIC_STALL_MS) {
+        this.stallRestarts = []
+        this.captureFailures = []
+      }
+      if (this.silentHeartbeats >= 2 && this.captureKind === 'cpal') {
+        this.silentHeartbeats = 0
+        debug('node-cpal stream stayed silent; retrying the capture helper when allowed')
+        if (this.relaunchTimer === undefined) this.handleCpalSilence()
         return
       }
     }
     const silentFor = now - this.lastPcmAt
     if (silentFor < MIC_STALL_MS) return
-    this.stallRestarts = this.stallRestarts.filter((at) => now - at < 60_000)
-    this.stallRestarts.push(now)
-    debug(`mic stalled ${silentFor}ms kind=${this.captureKind} restarts=${this.stallRestarts.length}`)
     if (this.stallRestarts.length >= 3) {
-      // 一分钟里三次还救不回来：别再空转，把「没在听」如实报上去。
-      emit({ type: 'mic', open: false })
-      this.stopMic()
+      this.reportMic(false)
+      if (this.relaunchTimer === undefined) {
+        const target = this.wantsNative() ? 'native' : (this.captureKind ?? 'native')
+        debug('mic still stalled; slow retry in ' + MIC_SLOW_RETRY_MS + 'ms kind=' + this.captureKind)
+        this.scheduleRelaunch(MIC_SLOW_RETRY_MS, 'slow', target, true)
+      }
       return
     }
-    this.switchMic(this.captureKind ?? 'native')
+    this.stallRestarts = this.stallRestarts.filter((at) => now - at < 60_000)
+    this.stallRestarts.push(now)
+    debug('mic stalled ' + silentFor + 'ms kind=' + this.captureKind + ' restarts=' + this.stallRestarts.length)
+    if (this.stallRestarts.length >= 3) {
+      // 别再空转，把「没在听」如实报上去；但保留慢速重试，绝不永久放弃。
+      this.reportMic(false)
+      const target = this.wantsNative() ? 'native' : (this.captureKind ?? 'native')
+      debug('mic stalled three times; slow retry in ' + MIC_SLOW_RETRY_MS + 'ms kind=' + this.captureKind)
+      this.scheduleRelaunch(MIC_SLOW_RETRY_MS, 'slow', target, true)
+      return
+    }
+    this.switchMic(this.captureKind ?? 'native', true)
+  }
+
+  private handleCpalSilence(): void {
+    const binary = captureBinary()
+    debug('node-cpal silent; helper=' + (binary !== undefined ? 'available' : 'missing'))
+    if (binary === undefined) {
+      if (this.relaunchTimer === undefined) {
+        this.scheduleRelaunch(MIC_SLOW_RETRY_MS, 'slow', 'cpal', this.capture !== undefined)
+      }
+      return
+    }
+    this.forceNative = true
+    this.rememberCpalSilent()
+    const remaining = this.useCpalUntil - Date.now()
+    if (remaining > 0) {
+      // native helper 还在失败退避期：不要每 2 秒 cpal↔native 死循环。
+      if (this.relaunchTimer === undefined) {
+        this.scheduleRelaunch(Math.max(remaining, 1000), 'native-backoff', 'native')
+      }
+      return
+    }
+    this.switchMic('native')
   }
 
   /** 抓音结论落在模型目录旁边，跨重启有效：不必每次启动都先白等一条零值流。 */
@@ -940,7 +1202,7 @@ class Engine {
     const file = this.captureStatePath()
     if (!file) return
     try {
-      writeFileSync(file, `${JSON.stringify({ cpalSilent: true })}\n`)
+      writeFileSync(file, JSON.stringify({ cpalSilent: true }) + '\n')
     } catch (error) {
       fail(error)
     }
@@ -961,88 +1223,164 @@ class Engine {
   }
 
   startMic(kind: 'native' | 'cpal' = 'cpal'): void {
-    if (this.capture) return
+    if (!this.micWanted()) return
+    this.switchMic(kind)
+  }
+
+  private spawnMic(kind: 'native' | 'cpal', gen: number): void {
+    if (this.micGen !== gen || this.capture !== undefined || this.launchPending !== undefined || !this.micWanted()) return
+    const now = Date.now()
+    this.lastMicAttemptAt = now
     // 新开一路抓音：心跳从这一刻重新计时，否则刚换源就会被自己判成「卡死」。
-    this.lastPcmAt = Date.now()
-    this.sourceStartedAt = this.lastPcmAt
+    this.lastPcmAt = now
+    this.sourceStartedAt = now
+    this.heartbeatAt = now
     this.startupPeak = 0
     this.startupChecked = false
+    this.peakSinceHeartbeat = 0
+    this.silentHeartbeats = 0
     this.startMicWatch()
     if (kind === 'native' && !this.usingCpal()) {
       const binary = captureBinary()
       if (binary !== undefined) {
-        this.openNative(binary)
+        this.openNative(binary, gen)
         return
       }
       this.useCpalUntil = Date.now() + 60_000
       debug('capture helper missing; node-cpal has no echo cancellation')
     }
-    this.openCpal()
+    this.openCpal(gen)
   }
 
-  private openNative(binary: string): void {
+  private openNative(binary: string, gen: number): void {
     const source = new NativeCapture(binary)
     this.capture = source
     this.captureKind = 'native'
-    source.start({
-      onPcm: (samples) => this.onAudio(samples),
-      onReady: ({ aec }) => {
-        this.nativeReady = true
-        debug(`mic open source=native aec=${aec}`)
-        emit({ type: 'mic', open: true, aec })
-      },
-      onFailure: (reason, detail) => this.onCaptureFailure(reason, detail),
-    })
+    const current = (): boolean => this.micGen === gen && this.capture === source
+    try {
+      source.start({
+        onPcm: (samples) => {
+          if (!current()) return
+          this.onAudio(samples)
+        },
+        onReady: ({ aec }) => {
+          if (!current()) return
+          this.nativeReady = true
+          debug('mic open source=native aec=' + aec)
+          this.reportMic(true, aec)
+        },
+        onFailure: (reason, detail) => {
+          if (!current()) return
+          this.onCaptureFailure(source, reason, detail)
+        },
+      })
+    } catch (error) {
+      if (current()) this.onCaptureFailure(source, 'failed', error instanceof Error ? error.message : String(error))
+    }
   }
 
-  private openCpal(): void {
+  private openCpal(gen: number): void {
     const source = new CpalCapture(this.native)
     this.capture = source
     this.captureKind = 'cpal'
-    source.start({
-      onPcm: (samples) => this.onAudio(samples),
-      onReady: ({ aec }) => {
-        debug(`mic open source=cpal aec=${aec}`)
-        emit({ type: 'mic', open: true, aec })
-      },
-      onFailure: (reason, detail) => this.onCaptureFailure(reason, detail),
-    })
+    const current = (): boolean => this.micGen === gen && this.capture === source
+    try {
+      source.start({
+        onPcm: (samples) => {
+          if (!current()) return
+          this.onAudio(samples)
+        },
+        onReady: ({ aec }) => {
+          if (!current()) return
+          debug('mic open source=cpal aec=' + aec)
+          this.reportMic(true, aec)
+        },
+        onFailure: (reason, detail) => {
+          if (!current()) return
+          this.onCaptureFailure(source, reason, detail)
+        },
+      })
+    } catch (error) {
+      if (current()) this.onCaptureFailure(source, 'failed', error instanceof Error ? error.message : String(error))
+    }
   }
 
-  private onCaptureFailure(reason: 'mic-denied' | 'no-device' | 'unavailable' | 'failed' | 'crashed' | 'silent', detail: string): void {
-    const capture = this.capture
+  private reportMic(open: boolean, aec = false): void {
+    if (!open) {
+      if (this.micOpen === false) return
+      this.micOpen = false
+      emit({ type: 'mic', open: false })
+      return
+    }
+    this.micOpen = true
+    emit({ type: 'mic', open: true, aec })
+  }
+
+  private recordCaptureFailure(now: number): number {
+    this.captureFailures = this.captureFailures.filter((at) => now - at < 60_000)
+    this.captureFailures.push(now)
+    return this.captureFailures.length
+  }
+
+  private retireCapture(source: CaptureSource | undefined): void {
+    if (!source) return
+    try { source.close() } catch { /* already closing */ }
+    if (source instanceof NativeCapture && !source.exited) this.retiring = source
+  }
+
+  private onCaptureFailure(source: CaptureSource, reason: CaptureFailure, detail: string): void {
+    if (this.capture !== source) return
     const kind = this.captureKind
     this.capture = undefined
     this.captureKind = undefined
-    try { capture?.close() } catch { /* already closing */ }
-    // 这台机器的 node-cpal 只给零：静音抓音等于永远唤不醒，改用带回声消除的抓音助手，
-    // 代价是它会压低系统输出音量。
-    if (reason === 'silent' && kind === 'cpal' && !this.forceNative) {
-      this.forceNative = true
-      this.rememberCpalSilent()
-      debug('node-cpal delivered silence; switching every mode to the capture helper')
-      emit({ type: 'mic', open: false })
-      if (this.micWanted()) this.startMic('native')
-      return
-    }
-    if (reason === 'mic-denied' || kind !== 'native') {
-      emit({ type: 'mic', open: false })
-      return
-    }
     const now = Date.now()
-    this.captureFailures = this.captureFailures.filter((at) => now - at < 60_000)
-    this.captureFailures.push(now)
-    if (!this.nativeReady || this.captureFailures.length >= 3) {
-      this.useCpalUntil = Date.now() + 60_000
-      this.nativeReady = false
-      fail(new Error(`capture fallback: ${reason} ${detail}`))
-      if (this.micWanted()) this.startMic('cpal')
+    this.micGen += 1
+    this.reportMic(false)
+    this.retireCapture(source)
+    this.silentHeartbeats = 0
+    debug('capture failure reason=' + reason + ' kind=' + kind + ' detail=' + detail)
+    // 这台机器的 node-cpal 只给近零流：改用带回声消除的抓音助手，但受退避约束，绝不永久停摆。
+    if (reason === 'silent' && kind === 'cpal') {
+      this.handleCpalSilence()
       return
     }
-    this.relaunchTimer = setTimeout(() => {
-      this.relaunchTimer = undefined
-      if (this.micWanted()) this.startMic(this.wantsNative() ? 'native' : 'cpal')
-    }, 1000)
+    if (reason === 'mic-denied') {
+      if (kind === 'native') {
+        this.scheduleRelaunch(MIC_DENIED_RETRY_MS, 'denied', captureBinary() !== undefined ? 'native' : 'cpal')
+      } else {
+        this.scheduleRelaunch(MIC_DENIED_RETRY_MS, 'denied', 'cpal')
+      }
+      return
+    }
+    const failures = this.recordCaptureFailure(now)
+    if (kind === 'native') {
+      if (!this.nativeReady || failures >= 3) {
+        this.useCpalUntil = now + 60_000
+        this.nativeReady = false
+        fail(new Error('capture fallback: ' + reason + ' ' + detail))
+        if (!this.micWanted()) return
+        this.switchMic('cpal')
+        if (this.micWanted()) this.scheduleRelaunch(60_000, 'native-backoff', undefined)
+        return
+      }
+      this.scheduleRelaunch(1000, 'failure', 'native')
+      return
+    }
+    // cpal 的非权限失败（failed/crashed/unavailable/no-device）同样不能永久不管。
+    const hasBinary = captureBinary() !== undefined
+    if (hasBinary && !this.usingCpal()) {
+      this.forceNative = true
+      const delay = failures >= 2 ? MIC_SLOW_RETRY_MS : 1000
+      this.scheduleRelaunch(delay, 'failure', 'native')
+      return
+    }
+    if (hasBinary && this.usingCpal()) {
+      const remaining = this.useCpalUntil - Date.now()
+      this.scheduleRelaunch(Math.max(remaining, 1000), 'native-backoff', 'native')
+      return
+    }
+    const delay = failures >= 2 ? MIC_SLOW_RETRY_MS : 1000
+    this.scheduleRelaunch(delay, 'failure', 'cpal')
   }
 
   close(): void {
@@ -1754,7 +2092,7 @@ interface StreamPlayer {
  * running; the callback pulls across them and writes silence when the network is
  * behind playback. One call to `onEnded`, exactly like {@link playPcm}.
  */
-function createStreamPlayer(
+export function createStreamPlayer(
   cpal: any,
   host: any,
   sampleRate: number,
@@ -1765,27 +2103,49 @@ function createStreamPlayer(
   let head = 0
   let headOffset = 0
   let ended = false
-  let finished = false
+  let ending = false
+  let notified = false
+  let finalStopped = false
+  let closeHandle: ReturnType<typeof setImmediate> | undefined
   let rate = sampleRate
   let stream: { close(): void, play(): void } | undefined
 
-  const finish = (stopped: boolean, defer = false): void => {
-    if (finished) return
-    finished = true
-    const close = (): void => {
-      try { stream?.close() } catch { /* already closed */ }
-      onEnded(stopped)
+  const notify = (): void => {
+    if (notified) return
+    notified = true
+    if (closeHandle !== undefined) {
+      clearImmediate(closeHandle)
+      closeHandle = undefined
     }
-    // Closing from inside the audio callback throws in the native addon.
-    if (defer) setImmediate(close)
-    else close()
+    try { stream?.close() } catch { /* already closed */ }
+    stream = undefined
+    onEnded(finalStopped)
   }
 
-  const device = host.defaultOutputDevice()
-  if (!device) {
-    finished = true
-    setImmediate(() => onEnded(false))
+  // end() (natural drain) and stop() (interruption) may race with an already
+  // queued setImmediate from the audio callback. ending makes close happen once;
+  // stop() before the immediate flips finalStopped so the callback reports true.
+  const finish = (stopped: boolean, defer = false): void => {
+    if (notified) return
+    if (stopped) finalStopped = true
+    if (ending) return
+    ending = true
+    // Closing from inside the audio callback throws in the native addon.
+    if (defer) closeHandle = setImmediate(() => { closeHandle = undefined; notify() })
+    else notify()
+  }
+
+  let device: any
+  try {
+    device = host.defaultOutputDevice()
+  } catch (error) {
+    fail(error)
+    finish(true)
     return { push() {}, end() {}, stop() {} }
+  }
+  if (!device) {
+    finish(false, true)
+    return { push() {}, end() {}, stop() { finish(true) } }
   }
 
   const pull = (): number | undefined => {
@@ -1846,11 +2206,11 @@ function createStreamPlayer(
 
   return {
     push(samples) {
-      if (finished || samples.length === 0) return
+      if (ending || notified || samples.length === 0) return
       chunks.push(rate === sampleRate ? samples : resampleLinear(samples, sampleRate, rate))
     },
     end() {
-      if (finished) return
+      if (ending || notified) return
       ended = true
       if (head >= chunks.length) finish(false)
     },
@@ -1860,7 +2220,7 @@ function createStreamPlayer(
   }
 }
 
-function playPcm(
+export function playPcm(
   cpal: any,
   host: any,
   samples: Float32Array,
@@ -1868,42 +2228,75 @@ function playPcm(
   volume: number,
   onEnded: (stopped: boolean) => void,
 ): { stop(): void } {
-  const device = host.defaultOutputDevice()
+  let device: any
+  try {
+    device = host.defaultOutputDevice()
+  } catch (error) {
+    fail(error)
+    onEnded(true)
+    return { stop() {} }
+  }
   if (!device) {
     onEnded(false)
     return { stop() {} }
   }
-  const chosen = pickOutput(cpal, device, sampleRate)
-  const config = chosen.config
-  const pcm = chosen.rate === sampleRate ? samples : resampleLinear(samples, sampleRate, chosen.rate)
+  let config: { channels: number, sampleRate: number }
+  let pcm: Float32Array
+  try {
+    const chosen = pickOutput(cpal, device, sampleRate)
+    config = chosen.config
+    pcm = chosen.rate === sampleRate ? samples : resampleLinear(samples, sampleRate, chosen.rate)
+  } catch (error) {
+    fail(error)
+    onEnded(true)
+    return { stop() {} }
+  }
   let cursor = 0
   let ended = false
-  let stream: { close(): void, play(): void }
+  let pending: ReturnType<typeof setImmediate> | undefined
+  let stream: { close(): void, play(): void } | undefined
   const finish = (stopped: boolean) => {
     if (ended) return
     ended = true
-    try { stream.close() } catch { /* already closed */ }
+    if (pending !== undefined) {
+      clearImmediate(pending)
+      pending = undefined
+    }
+    try { stream?.close() } catch { /* already closed */ }
+    stream = undefined
     onEnded(stopped)
   }
-  stream = device.buildOutputStream(
-    config,
-    cpal.SampleFormat.F32,
-    (data: Float32Array) => {
-      const channels = config.channels
-      const frames = Math.floor(data.length / channels)
-      for (let frame = 0; frame < frames; frame += 1) {
-        const sample = scaledSample(cursor < pcm.length ? pcm[cursor] ?? 0 : 0, volume)
-        for (let channel = 0; channel < channels; channel += 1) data[frame * channels + channel] = sample
-        cursor += 1
-      }
-      if (cursor >= pcm.length) setImmediate(() => finish(false))
-    },
-    (error: unknown) => {
-      fail(error)
-      finish(true)
-    },
-  )
-  stream.play()
+  try {
+    stream = device.buildOutputStream(
+      config,
+      cpal.SampleFormat.F32,
+      (data: Float32Array) => {
+        if (ended) return
+        const channels = config.channels
+        const frames = Math.floor(data.length / channels)
+        for (let frame = 0; frame < frames; frame += 1) {
+          const sample = scaledSample(cursor < pcm.length ? pcm[cursor] ?? 0 : 0, volume)
+          for (let channel = 0; channel < channels; channel += 1) data[frame * channels + channel] = sample
+          cursor += 1
+        }
+        // One queued finish is enough; stop() can still win before it runs.
+        if (cursor >= pcm.length && pending === undefined) {
+          pending = setImmediate(() => {
+            pending = undefined
+            finish(false)
+          })
+        }
+      },
+      (error: unknown) => {
+        fail(error)
+        finish(true)
+      },
+    )
+    stream!.play()
+  } catch (error) {
+    fail(error)
+    finish(true)
+  }
   return { stop() { finish(true) } }
 }
 

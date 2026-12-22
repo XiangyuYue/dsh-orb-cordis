@@ -655,6 +655,9 @@ export class OrbRuntime {
         tts: dshHomePath('dsh-orb', 'voice', 'tts'),
       }),
       now: () => Date.now(),
+      // The host's real turn flag. The voice controller reconciles agentBusy against
+      // this after a grace window, so a lost turn end cannot keep listening shut forever.
+      isTurnRunning: () => this.turnRunning,
       paths: () => ({
         kws: dshHomePath('dsh-orb', 'voice', 'kws'),
         asrModel: dshHomePath('speech-to-text', 'sensevoice', 'models', 'sensevoice-onnx', 'model.int8.onnx'),
@@ -1005,6 +1008,9 @@ export class OrbRuntime {
     if (this.retry) clearTimeout(this.retry)
     this.retry = undefined
     this.stopWatch()
+    // Halt cancels the turn too: a stale turnRunning would keep the next lifecycle's
+    // voice column (and the ball's stop button) busy with a turn that no longer exists.
+    this.turnRunning = false
     this.stopAgentPoll()
     this.clearDirty()
     this.handQuestionBack()

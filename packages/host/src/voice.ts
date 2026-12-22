@@ -67,6 +67,10 @@ export interface VoiceControllerOptions {
   /** Model files on disk. A missing model turns that column off without changing the switch. */
   presence(): VoicePresence
   now(): number
+  /** Wall clock for liveness watchdogs. Defaults to Date.now; tests inject a fake clock. */
+  clock?(): number
+  /** Real host turn state. When provided, agentBusy is reconciled after a grace window. */
+  isTurnRunning?(): boolean
   /** Model directories. Absent until the host knows where DeepSeek Harness keeps them. */
   paths?(): { kws: string, asrModel: string, asrTokens: string, asrVad: string, tts: string }
   send(message: VoicePageMessage): void
@@ -102,6 +106,27 @@ const SLOW_RETRY_MS = 30_000
 const PARTIAL_STOP_DEBOUNCE_MS = 250
 /** Ordinary VAD gets a short semantic window; keyword/stop paths do not wait for it. */
 const VAD_BARGE_DEBOUNCE_MS = 200
+
+/** A wanted microphone that stays closed this long gets a forced listen request. */
+const MIC_REOPEN_AFTER_MS = 5_000
+/** Forced listen requests before the child lifecycle itself is restarted. */
+const MIC_HEAL_ATTEMPTS = 3
+/** Minimum spacing between self-heal child restarts while the device keeps failing. */
+const SELF_HEAL_COOLDOWN_MS = 45_000
+/** A stop that has not settled after this long is a lost latch, not a running cancel. */
+const STOPPING_TIMEOUT_MS = 15_000
+/** Start/end event ordering can skew agentBusy briefly; only a sustained mismatch counts. */
+const AGENT_BUSY_GRACE_MS = 3_000
+
+/**
+ * Hard deadline for one playing sentence. Chinese TTS speaks roughly 4-5 chars/s;
+ * 700 ms per character leaves room for cloud synthesis round-trips and audio setup,
+ * on top of 25 s fixed overhead, with a 45 s floor for very short lines and a 180 s
+ * ceiling so an ultra-long closing line still cannot hold the queue forever.
+ */
+export function playbackDeadlineMs(textLength: number): number {
+  return Math.min(180_000, Math.max(45_000, 25_000 + textLength * 700))
+}
 
 const VOICE_DEBUG_MARKER = join(tmpdir(), 'dsh-orb-voice-debug.on')
 const VOICE_DEBUG_LOG = join(tmpdir(), 'dsh-orb-voice-debug.log')
@@ -183,6 +208,19 @@ export class VoiceController {
   private muted = false
   /** 停止或退下已经发出、执行还没真正停下。这段时间不听。 */
   private stopping = false
+  /** When the current stopping latch began, so a lost turn end cannot mute listening forever. */
+  private stoppingSince: number | undefined
+  /** The queue item the playback watchdog is currently timing. */
+  private playingId: string | undefined
+  private playingSince = 0
+  private lastPlaybackWarnId: string | undefined
+  /** Continuous time a wanted microphone has been reported closed (or never reported). */
+  private micWantedSince: number | undefined
+  private micHealAttempts = 0
+  private nextMicHealAt = 0
+  private lastSelfHealAt: number | undefined
+  /** Since when agentBusy has disagreed with the host's real turn state. */
+  private agentMismatchSince: number | undefined
   /** 插话那一刻正在进行的步（`b:${turn}:${step}`）。这些步里的正文只上屏，不出声。 */
   private readonly silencedSteps = new Set<string>()
   /**
@@ -259,6 +297,12 @@ export class VoiceController {
     this.mode = 'off'
     this.silentPending = false
     this.hold = false
+    this.agentBusy = false
+    this.muted = false
+    this.setStopping(false)
+    this.agentMismatchSince = undefined
+    this.lastSelfHealAt = undefined
+    this.resetLiveness()
     this.setSpeech(false)
     this.speechBodyBusy = false
     this.options.send({ type: 'voice-hold', hold: false })
@@ -322,6 +366,9 @@ export class VoiceController {
       this.start()
       return
     }
+    // A live child can still be holding an expired stopping latch; a settings save is
+    // the user asking for a fresh start, so clear it before forcing listen.
+    this.expireStopping()
     const enabled = this.ttsOn()
     if (enabled !== this.queue.enabled) this.apply({ type: 'enabled', enabled })
     this.pushConfigure()
@@ -360,6 +407,9 @@ export class VoiceController {
       this.options.send({ type: 'voice-level', value: 0 })
       return
     }
+    // Opening the microphone by hand must not wait for the stopping watchdog: an expired
+    // stopping latch from a lost turn end would otherwise keep the fresh listen at off.
+    if (enabled) this.expireStopping()
     // configure 里带 micEnabled，子进程据此静音/解除并清缓冲；mic-mute 是即时兜底。
     this.pushConfigure()
     this.link?.send({ type: 'mic-mute', muted: !enabled })
@@ -414,7 +464,8 @@ export class VoiceController {
     // 手机回合电脑只负责合成+镜像，不参与聆听：整轮（含静音播报尾巴）都不占麦克风。
     if (this.mobileQuiet()) this.dropListening()
     this.muted = false
-    this.stopping = false
+    this.setStopping(false)
+    this.agentMismatchSince = undefined
     this.silencedSteps.clear()
     this.assistantKey = undefined
     // Anything already seen belongs to an older turn. Late updates for those blocks
@@ -460,7 +511,7 @@ export class VoiceController {
   prepareNewTurn(): void {
     debug('prepareNewTurn')
     this.muted = true
-    this.stopping = this.agentBusy
+    this.setStopping(this.agentBusy)
     this.assistantKey = undefined
     this.apply({ type: 'stop' })
     if (this.live) this.link?.send({ type: 'stop-speak', id: 'new-turn' })
@@ -472,7 +523,8 @@ export class VoiceController {
   endTurn(): void {
     debug(`endTurn live=${this.live} agentBusy=${this.agentBusy}`)
     this.agentBusy = false
-    this.stopping = false
+    this.setStopping(false)
+    this.agentMismatchSince = undefined
     // With no live child there is no speaker to drain; queueing here would leave a
     // `playing` item that never ends after the restart.
     if (!this.live) {
@@ -561,7 +613,12 @@ export class VoiceController {
     // speak the rest of the stopped turn once it comes back.
     if (this.agentBusy) {
       this.muted = true
-      this.stopping = true
+      this.setStopping(true)
+    } else {
+      // No turn is running to own these latches. Leaving them set would mute the next
+      // reply or hold listening at off forever; a stop press clears both.
+      this.muted = false
+      this.setStopping(false)
     }
     if (!this.live) return
     this.apply({ type: 'stop' })
@@ -574,7 +631,8 @@ export class VoiceController {
     this.assistantKey = undefined
     this.staleKeys.clear()
     this.muted = false
-    this.stopping = false
+    this.setStopping(false)
+    this.agentMismatchSince = undefined
     this.silencedSteps.clear()
     this.questionOpen = false
     this.agentBusy = false
@@ -589,9 +647,237 @@ export class VoiceController {
   /** Advance the idle clock. Tests call this instead of waiting. */
   poll(): void {
     if (!this.live) return
+    const now = this.clockNow()
+    // Reconcile with the real turn first: a lost turn/end is the root of both the
+    // stopping latch and a forever-busy microphone column.
+    this.reconcileAgentBusy(now)
+    this.expireStopping(now)
+    this.trackPlaying(now)
+    this.healMicrophone(now)
+    this.guardPlayback(now)
     const step = stepIdle(this.idle, this.sample())
     this.idle = step.clock
     if (step.unpin) this.requestUnpin()
+  }
+
+  private clockNow(): number {
+    return this.options.clock?.() ?? Date.now()
+  }
+
+  /** Record the start of a stopping latch without losing an already-running window. */
+  private setStopping(value: boolean): void {
+    if (value) {
+      if (!this.stopping || this.stoppingSince === undefined) this.stoppingSince = this.clockNow()
+    } else {
+      this.stoppingSince = undefined
+    }
+    this.stopping = value
+  }
+
+  /**
+   * A stop that never received its turn end must not silence listening or speech forever.
+   * After STOPPING_TIMEOUT_MS the latch is released; muted is only cleared when no turn
+   * is running (a live turn still owns its mute until beginTurn/endTurn).
+   */
+  private expireStopping(now = this.clockNow()): void {
+    if (!this.stopping) {
+      this.stoppingSince = undefined
+      return
+    }
+    if (this.stoppingSince === undefined) {
+      this.stoppingSince = now
+      return
+    }
+    const elapsed = now - this.stoppingSince
+    if (elapsed <= STOPPING_TIMEOUT_MS) return
+    this.setStopping(false)
+    if (this.muted && !this.agentBusy) this.muted = false
+    const message = `dsh-orb: clearing stale stopping latch after ${Math.round(elapsed)}ms; restoring listening`
+    console.warn(message)
+    debug(`stopping-watchdog elapsed=${elapsed} agentBusy=${this.agentBusy} muted=${this.muted} mode=${this.mode}`)
+    this.trace.mark('stopping-watchdog', { outcome: 'cleared', mode: this.mode })
+    // Expiry is a hard state change: re-evaluate the listen mode now.
+    this.pushListen(false)
+  }
+
+  /** Align agentBusy with the host's real turn after a sustained mismatch. */
+  private reconcileAgentBusy(now: number): void {
+    const real = this.options.isTurnRunning?.()
+    if (real === undefined) {
+      this.agentMismatchSince = undefined
+      return
+    }
+    if (real === this.agentBusy) {
+      this.agentMismatchSince = undefined
+      return
+    }
+    if (this.agentMismatchSince === undefined) {
+      this.agentMismatchSince = now
+      return
+    }
+    const elapsed = now - this.agentMismatchSince
+    if (elapsed <= AGENT_BUSY_GRACE_MS) return
+    const was = this.agentBusy
+    this.agentBusy = real
+    this.agentMismatchSince = undefined
+    if (!real) {
+      // The turn is gone: its mute and stopping latch go with it.
+      this.setStopping(false)
+      this.muted = false
+    }
+    console.warn(`dsh-orb: voice agentBusy reconciled ${was} -> ${real} after ${Math.round(elapsed)}ms mismatch`)
+    debug(`agent-busy-reconcile ${was}->${real} muted=${this.muted} mode=${this.mode}`)
+    this.trace.mark('agent-busy-reconciled', { outcome: `${was}->${real}`, mode: this.mode })
+    this.pushListen(false)
+  }
+
+  /** Track which queue item is playing and since when, so a lost end can time out. */
+  private trackPlaying(now = this.clockNow()): void {
+    const id = this.queue.playing?.id
+    if (id === this.playingId) {
+      if (id === undefined) this.playingSince = 0
+      return
+    }
+    this.playingId = id
+    this.playingSince = id === undefined ? 0 : now
+    if (id === undefined) this.lastPlaybackWarnId = undefined
+  }
+
+  /**
+   * Hard timeout for a playing sentence whose end receipt never arrives. The queue
+   * releases the item, drains the next one and re-evaluates listening. A late real
+   * playback end for the old id is ignored by reduceQueue (playing id no longer matches).
+   */
+  private guardPlayback(now: number): void {
+    const playing = this.queue.playing
+    if (playing === null) return
+    if (this.playingId !== playing.id) {
+      this.playingId = playing.id
+      this.playingSince = now
+      return
+    }
+    const elapsed = now - this.playingSince
+    const limit = playbackDeadlineMs(playing.text.length)
+    if (elapsed <= limit) return
+    if (this.lastPlaybackWarnId !== playing.id) {
+      this.lastPlaybackWarnId = playing.id
+      // Diagnostics carry only the id and lengths, never the spoken text.
+      console.warn(`dsh-orb: playback stuck id=${playing.id} chars=${playing.text.length} elapsed=${Math.round(elapsed)}ms limit=${limit}ms; releasing queue`)
+      debug(`playback-watchdog id=${playing.id} chars=${playing.text.length} elapsed=${Math.round(elapsed)} limit=${limit}`)
+    }
+    this.trace.mark('playback-watchdog', { playbackId: playing.id, outcome: 'timeout', hadPlayer: true })
+    // Same wire shape as dispatch()'s stop effect: stop-speak always carries the id.
+    this.link?.send({ type: 'stop-speak', id: playing.id })
+    this.audioItems.delete(playing.id)
+    this.apply({ type: 'playback-ended', id: playing.id })
+    // apply() may already have started the next sentence; give it its own full window.
+    this.trackPlaying(now)
+    this.lastPlaybackWarnId = undefined
+  }
+
+  /**
+   * Self-heal ladder for "microphone wanted but never open". A wanted closed mic gets a
+   * forced listen every 5 s; after 3 attempts the child lifecycle is restarted, at most
+   * once per 45 s cooldown. User intent (pinned, micEnabled, voice/tts settings) is kept.
+   */
+  private healMicrophone(now: number): void {
+    if (!this.live || !this.micEnabled() || !this.deviceWanted() || this.micOpen) {
+      this.micWantedSince = undefined
+      this.micHealAttempts = 0
+      this.nextMicHealAt = 0
+      return
+    }
+    if (this.micWantedSince === undefined) {
+      this.micWantedSince = now
+      this.micHealAttempts = 0
+      this.nextMicHealAt = now + MIC_REOPEN_AFTER_MS
+      return
+    }
+    if (this.micHealAttempts >= MIC_HEAL_ATTEMPTS) {
+      const coolingDown = this.lastSelfHealAt !== undefined && now - this.lastSelfHealAt < SELF_HEAL_COOLDOWN_MS
+      if (coolingDown) {
+        // Cooldown: keep nudging the child at the slow rate, never fork a new one per cycle.
+        if (now < this.nextMicHealAt) return
+        this.nextMicHealAt = now + MIC_REOPEN_AFTER_MS
+        debug(`mic-watchdog cooldown relisten micKnown=${this.micKnown} mode=${this.mode}`)
+        this.pushListen(true)
+        return
+      }
+      // The cooldown is over and the mic is still closed: restart on the first poll, no
+      // need to wait for another slow listen tick.
+      this.lastSelfHealAt = now
+      this.micWantedSince = undefined
+      this.micHealAttempts = 0
+      this.nextMicHealAt = 0
+      console.warn(`dsh-orb: microphone still closed after ${MIC_HEAL_ATTEMPTS} listen requests; restarting the voice helper`)
+      debug(`mic-watchdog restart micKnown=${this.micKnown} mode=${this.mode}`)
+      this.trace.mark('mic-watchdog', { mode: this.mode, outcome: 'restart' })
+      this.recoverWedgedChild('mic-not-opening')
+      return
+    }
+    if (now < this.nextMicHealAt) return
+    this.micHealAttempts += 1
+    this.nextMicHealAt = now + MIC_REOPEN_AFTER_MS
+    const message = `dsh-orb: microphone closed while listening is wanted; re-requesting listen (attempt ${this.micHealAttempts}/${MIC_HEAL_ATTEMPTS})`
+    console.warn(message)
+    debug(`mic-watchdog relisten attempt=${this.micHealAttempts} micKnown=${this.micKnown} mode=${this.mode}`)
+    this.trace.mark('mic-watchdog', { mode: this.mode, outcome: 'relisten' })
+    this.pushListen(true)
+  }
+
+  private resetLiveness(): void {
+    this.playingId = undefined
+    this.playingSince = 0
+    this.lastPlaybackWarnId = undefined
+    this.micWantedSince = undefined
+    this.micHealAttempts = 0
+    this.nextMicHealAt = 0
+  }
+
+  /**
+   * Replace a wedged voice child with a fresh lifecycle without losing what the user chose.
+   * Keeps pinned, settings and micEnabled; clears latches, playback and the restart budget.
+   */
+  private recoverWedgedChild(reason: string): void {
+    if (this.closing) return
+    debug(`self-heal restart reason=${reason} live=${this.live} agentBusy=${this.agentBusy} pinned=${this.pinned}`)
+    this.clearPendingStops()
+    this.clearVadBarge()
+    if (this.timer) clearInterval(this.timer)
+    this.timer = undefined
+    if (this.slowRetry) clearTimeout(this.slowRetry)
+    this.slowRetry = undefined
+    const old = this.link
+    // Detach first so the old link's late exit cannot take down the replacement.
+    this.link = undefined
+    old?.close()
+    this.live = false
+    this.micOpen = false
+    this.micKnown = false
+    this.echoCancel = false
+    this.device = false
+    this.mode = 'off'
+    this.activeSpeechId = undefined
+    this.resetPlayback()
+    this.audioItems.clear()
+    this.setSpeech(false)
+    this.speechBodyBusy = false
+    this.silentPending = false
+    this.setStopping(false)
+    this.muted = false
+    this.agentBusy = this.options.isTurnRunning?.() ?? this.agentBusy
+    this.agentMismatchSince = undefined
+    this.idle = createIdle()
+    this.commandSeed = 300
+    this.hold = false
+    this.options.send({ type: 'voice-hold', hold: false })
+    this.options.send({ type: 'voice-mode', mode: this.listenMode() })
+    this.options.send({ type: 'voice-level', value: 0 })
+    this.restarts = 0
+    this.failed = false
+    this.lastSelfHealAt = this.clockNow()
+    this.resetLiveness()
+    this.launchChild()
   }
 
   /** What the child was last told to listen for. Tests read this. */
@@ -768,7 +1054,7 @@ export class VoiceController {
     }
     this.activeSpeechTurn ??= this.voiceTurn
     this.trace.mark('intent-stop', { speechId, turn: this.activeSpeechTurn, mode: source, accepted: true })
-    this.stopping = this.agentBusy
+    this.setStopping(this.agentBusy)
     this.apply({ type: 'stop' })
     this.options.stopTurn?.({ speechId, turn: this.activeSpeechTurn })
     this.poll()
@@ -967,7 +1253,7 @@ export class VoiceController {
     debug(`dismiss busy=${this.agentBusy} live=${this.live}`)
     if (this.agentBusy) {
       this.muted = true
-      this.stopping = true
+      this.setStopping(true)
       this.options.stopTurn?.({ speechId: this.activeSpeechId, turn: this.activeSpeechTurn })
     }
     this.apply({ type: 'stop' })
@@ -984,7 +1270,7 @@ export class VoiceController {
     this.commandSeed = 0
     if (this.agentBusy) {
       this.muted = true
-      this.stopping = true
+      this.setStopping(true)
     }
     for (const key of this.seen.keys()) this.silencedSteps.add(stepOf(key))
     this.apply({ type: 'stop' })
@@ -999,7 +1285,7 @@ export class VoiceController {
    */
   resumeAfterInterjectFailure(): void {
     this.muted = false
-    this.stopping = false
+    this.setStopping(false)
     this.commandSeed = 300
     this.silencedSteps.clear()
     if (!this.live) return
@@ -1039,6 +1325,11 @@ export class VoiceController {
     this.slowRetry = undefined
     this.pinned = false
     this.agentBusy = initial.agentBusy === true
+    this.muted = false
+    this.setStopping(false)
+    this.agentMismatchSince = undefined
+    this.lastSelfHealAt = undefined
+    this.resetLiveness()
     this.questionOpen = initial.questionOpen === true
     this.setSpeech(false)
     this.speechBodyBusy = false
@@ -1124,6 +1415,9 @@ export class VoiceController {
 
   private resetPlayback(): void {
     this.queue = createQueue(this.ttsOn())
+    this.playingId = undefined
+    this.playingSince = 0
+    this.lastPlaybackWarnId = undefined
     if (this.hold) {
       this.hold = false
       this.options.send({ type: 'voice-hold', hold: false })
@@ -1141,6 +1435,7 @@ export class VoiceController {
   private apply(event: QueueEvent): void {
     const step = reduceQueue(this.queue, event)
     this.queue = step.state
+    this.trackPlaying()
     this.dispatch(step.effects)
     this.syncHold()
     this.pushListen(false)

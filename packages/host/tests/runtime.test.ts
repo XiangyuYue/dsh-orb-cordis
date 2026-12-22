@@ -458,6 +458,29 @@ describe('ball control socket', { concurrency: 1 }, () => {
     }
   })
 
+  it('halt resets turnRunning and the voice latches of a running turn', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      client.send({ type: 'prompt', text: '查一下今天的天气' })
+      await waitFor(() => harness.calls.prompt.length === 1)
+      const internals = harness.runtime as unknown as {
+        turnRunning: boolean
+        voice: { agentBusy: boolean, stopping: boolean, muted: boolean }
+      }
+      assert.equal(internals.turnRunning, true, 'the prompt started a turn')
+      assert.equal(internals.voice.agentBusy, true, 'voice follows the running turn')
+      harness.runtime.halt()
+      assert.equal(internals.turnRunning, false, 'halt must not leave turnRunning stuck true')
+      assert.equal(internals.voice.agentBusy, false)
+      assert.equal(internals.voice.stopping, false)
+      assert.equal(internals.voice.muted, false)
+    } finally {
+      client.socket.destroy()
+      harness.runtime.halt()
+    }
+  })
+
   it('hard-stops a running turn when a typed prompt arrives', async () => {
     const harness = boot()
     const client = await connect(harness.runtime)
