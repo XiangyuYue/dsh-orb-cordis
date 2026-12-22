@@ -9,6 +9,7 @@ import { BALL_PRESET } from '../src/screen-owner.ts'
 
 const VISIBLE = [
   'click', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep',
+  'code_agent', 'code_agent_status', 'code_agent_stop',
   'mcp__rea__inspect_firmware_mmio', 'mcp__rea__record_unknown', 'minimax_generate_video', 'cua_run_code',
   'connector_subagent', 'grok_imagine_image', 'load_workspace_dependencies', 'apply_patch', 'web_search',
 ]
@@ -54,6 +55,9 @@ describe('orb ball tool allowlist', () => {
     expect(allow).toContain('progress_update')
     expect(allow).toContain('send_to_phone')
     expect(allow).toContain('click')
+    // Secretary delegation stays visible: one foreground ball, many background workers.
+    expect(allow).toEqual(expect.arrayContaining(['code_agent', 'code_agent_status', 'code_agent_stop']))
+    expect(fake.visibleNow()).toEqual(expect.arrayContaining(['code_agent', 'code_agent_status', 'code_agent_stop']))
     expect(allow).not.toContain('mcp__rea__inspect_firmware_mmio')
     expect(allow).not.toContain('minimax_generate_video')
     expect(allow).not.toContain('cua_run_code')
@@ -97,7 +101,14 @@ describe('orb ball tool allowlist', () => {
     const deny = fake.calls[1]!.deny!
     expect(deny).toContain('mcp__rea__inspect_firmware_mmio')
     expect(deny).not.toContain('ui_tree')
-    expect(fake.visibleNow()).toEqual(['click', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep', 'web_search'])
+    expect(fake.visibleNow()).toEqual([
+      'click', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep',
+      'code_agent', 'code_agent_status', 'code_agent_stop', 'web_search',
+    ])
+    // The deny fallback still never strips the secretary's background workers.
+    expect(deny).not.toContain('code_agent')
+    expect(deny).not.toContain('code_agent_status')
+    expect(deny).not.toContain('code_agent_stop')
   })
 })
 
@@ -130,9 +141,13 @@ describe('installToolAllowlist wiring', () => {
   })
 
   it('allowlist contains the tools the ball persona references', () => {
-    for (const name of ['ui_tree', 'ui_act', 'click', 'hotkey', 'screen_watch', 'co_watch', 'web_search', 'web_fetch', 'progress_update', 'read', 'write', 'edit', 'grep', 'glob']) {
+    for (const name of ['ui_tree', 'ui_act', 'click', 'hotkey', 'screen_watch', 'co_watch', 'web_search', 'web_fetch', 'progress_update', 'read', 'write', 'edit', 'grep', 'glob', 'code_agent', 'code_agent_status', 'code_agent_stop']) {
       expect(ORB_INHERITED_TOOL_ALLOWLIST.has(name)).toBe(true)
     }
-    expect(ORB_INHERITED_TOOL_ALLOWLIST.size).toBe(23)
+    // 23 pre-existing entries plus the three secretary delegation tools; nothing else grows back.
+    expect(ORB_INHERITED_TOOL_ALLOWLIST.size).toBe(26)
+    for (const name of ['long_wait', 'apply_patch', 'read_feed', 'cua_run_code']) {
+      expect(ORB_INHERITED_TOOL_ALLOWLIST.has(name)).toBe(false)
+    }
   })
 })

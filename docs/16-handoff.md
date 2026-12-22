@@ -1,11 +1,11 @@
-# 交接文档：dsh-orb 自维护分支（2026-12-22 晚）
+# 交接文档：dsh-orb 自维护分支（2026-12-23 凌晨）
 
 > **写给下一个新会话**：接手本插件开发前，先读三份：
 > 1. `D:\dsh\AGENTS.md`（工作区四条铁律，工作区内会话会自动加载）
 > 2. 本文件 `docs/16-handoff.md`（交接时点状态、代码地图、踩坑与下一步候选）
 > 3. `docs/10-project-map.md`（完整项目地图与历史批次档案）
 >
-> 本文件中的 SHA、版本号、进程启动时间、分支数和文件路径均在 **2026-12-22 21:15 前后**用只读命令实测核对过。若之后有新会话继续改过代码，以 `git status` / `git log` / profile `package.json` 实时结果为准。
+> 本文件中的 SHA、版本号、进程启动时间、分支数和文件路径均在 **2026-12-23 03:43–03:45 前后**用只读命令实测核对过。若之后有新会话继续改过代码，以 `git status` / `git log` / profile `package.json` 实时结果为准。
 
 ---
 
@@ -15,16 +15,18 @@
 | --- | --- |
 | 本地仓库 | `D:\dsh\dsh-orb-cordis` |
 | 当前开发分支 | `feat/kernel-0.3-migration`（唯一活跃开发分支） |
-| 交接时代码基线 | `e1bb5c0`（分支清理与文档同步完成时的提交）；本交接文档及其入口链接作为后续文档提交叠加在同一分支上。接手时以 `git log -1` 和 `git status` 看最新 HEAD，正常应与 `fork/feat/kernel-0.3-migration` 一致、工作树干净 |
-| profile 已装版本 | `0.2.0-dsh.165`（2026-12-20 23:53 装入；profile `package.json` 指向 `file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.165.tgz`） |
-| 当前运行实例版本 | **已加载 dsh.165**：当前 DSH Host（`host.js`）、语音子进程（`node_modules\dsh-orb\dist\voice\child.js`）、Electron helper 全部启动于 **2026-12-22 14:23**（晚于 dsh.165 装机时间） |
+| 交接时代码基线 | 本批 dsh.166 提交（父 `3df5ecc`，提交信息 `feat(orb): 恢复后台委派并完善手机同步、收音开关与记忆治理（dsh.166）`）；以 `git log -1` 为准。接手时工作树应干净，HEAD 应与 `fork/feat/kernel-0.3-migration` 一致 |
+| profile 已装版本 | **`0.2.0-dsh.166`**：profile `package.json` 指向 `file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.166.tgz`；`node_modules/dsh-orb/package.json` 的 `version` 实测为 `0.2.0-dsh.166`。tgz mtime `2026-12-23 03:37:25`、大小 `60,024,844` 字节；bundle `version` 已是 dsh.166 |
+| 当前运行实例版本 | **尚未重启，仍跑 dsh.165（未加载 dsh.166）**：只读 CIM 实测 Host 主进程 `DSH NEXT.exe`（`host.js`，PID 27016）启动于 `2026-12-22 14:23:36`，语音子进程 PID 3304 与 Electron helper（`electron.exe` PID 37140）均启动于 `2026-12-22 14:23:48`，全部早于 dsh.166 装机时间。**profile 已安装 0.2.0-dsh.166，当前运行中 DSH 尚未重启、仍跑 dsh.165，需用户自行重启后生效** |
 | 桌面壳版本 | `DSH NEXT.exe` 版本 `2.0.29-next`（装在 `D:\新建文件夹\DSH NEXT\`）；bundle `engines.dsh` 声明 `>=0.3.0-rc.1 <0.4.0-0`（内部内核包此前记录为 0.3.0-rc.x） |
-| 远端分支数 | `private` 3 条、`fork` 5 条（2026-12-22 已清理，未向上游推任何东西） |
+| 远端分支数 | `fork` 5 条（`feat/kernel-0.3-migration` 在本次推送后指向本批 dsh.166 HEAD）、`private` 3 条（均未动）；`origin` 未推 |
 | 本地分支数 | 4 条 |
+| 鸿蒙 APP 签名包 | `apps/alan-mobile/entry/build/default/outputs/default/entry-default-signed.hap`（别名 `alan-mobile-1.0.13-signed.hap` 同 SHA-256）；717,530 字节，SHA-256 `72f558f1fdb148ca0aa852ce64273bfc83aa55294e34d59926144dfee277390b`，mtime `2026-12-23 03:00:48` 晚于最新 `.ets` `02:51:32`；`hdc list targets` 为 `[Empty]`，**尚未装到手机、未做真机验收** |
 
 **一句话提醒新会话**：
-- `dsh.163`–`dsh.165` 的代码虽然已装并已被运行中的进程加载，但**真人/长时生产验收还没补齐记录**：长回合新压缩阈值（209,715 tokens 左右触发）、无播报工作阶段直接语音插话、宿主驱动的长时间持续陪看 `co_watch`、球上的麦克风按钮 `voice-toggle` 固定/唤醒切换。
-- 桌面上的 `dsh-orb-0.2.0-dsh.165.tgz` 副本已不存在（用户已移走/删除）；仓库根目录的 tgz 以实际文件为准。
+- **profile 已安装 `0.2.0-dsh.166`，但当前运行中的 DSH 尚未重启、仍跑内存里的旧版 dsh.165；需用户自行重启 DSH 后 dsh.166 才生效。**不要写成已加载 dsh.166，也不要替用户重启。
+- dsh.166 是综合批次（手机同步/打断插入、麦克风开关与抗噪、输入框附件、恢复 `code_agent` 后台委派、1M 上下文阈值、记忆治理、APP 1.0.13）；用户重启后的验收要点见 §7，细节与证据见项目地图 dsh.166 条目。
+- 真人/长时生产验收与 APP 真机验收都还没补齐；本轮证据是 typecheck/build/定向测试/打包安装与静态核验，**不是全仓 `pnpm test` 全绿**，详见 §6。
 
 ---
 
@@ -44,7 +46,7 @@ GitHub 账号现登录名 `XiangyuYue`（旧名 `xianyuyijinban`，同一账号 
 
 | 分支 | 位置 | SHA / 说明 |
 | --- | --- | --- |
-| `feat/kernel-0.3-migration` | 本地 + `fork` | `e1bb5c0`（交接时）。包含此前 `local/orb-build` 的全部历史提交 |
+| `feat/kernel-0.3-migration` | 本地 + `fork` | `3df5ecc` 是本批 dsh.166 的父提交；本批提交（父 `3df5ecc`）已推 `fork`，以 `git log -1` / `git ls-remote fork` 为准。包含此前 `local/orb-build` 的全部历史提交 |
 | `main` | 本地 + 三远端 | `0655743`（上游 0.2.0 基线，不动） |
 | `fix/orb-turn-watch-lifecycle` | 本地 + `fork` + `private` | `94da11e`，上游 PR #35（**OPEN**） |
 | `fix/pack-windows-and-platform-tests` | 本地 + `fork` + `private` | `197dc11`，上游 PR #36（**OPEN**） |
@@ -55,7 +57,7 @@ GitHub 账号现登录名 `XiangyuYue`（旧名 `xianyuyijinban`，同一账号 
 - PR #35、#36 的 head 分支都还在，未受影响。
 - 清理时删掉的非祖先提交补丁、删除前远端清单备份在 `D:\dsh\.scratch\branch-backup-20261222\`（`*.patch`、`README.txt`、`*-heads-before.txt`）。
 
-### 2.3 保留分支里还没进当前代码的改动（新会话可优先评估移植）
+### 2.3 保留分支里还没进当前代码的改动（2026-12-23 提交前只读复核：三项仍未顺带完成）
 
 1. **halt 时复位 `turnRunning`**（`fix/orb-turn-watch-lifecycle` / `94da11e`）：
    - 当前 `packages/host/src/orb.ts` 的 `halt()` 里 `this.stopWatch()` 之后**没有**把 `this.turnRunning = false` 复位。`turnRunning` 只在 `finishTurn()` 等路径清；若运行途中 `halt()`，`turnRunning` 残留 true，可能影响下次重开时的 `running` 状态与 busy 判断。
@@ -77,7 +79,7 @@ GitHub 账号现登录名 `XiangyuYue`（旧名 `xianyuyijinban`，同一账号 
 
 ```powershell
 # 0. 在 D:\dsh\dsh-orb-cordis 里，先手动递增 packages/bundle/package.json 的 "version"
-#    例如当前 0.2.0-dsh.165 -> 0.2.0-dsh.166
+#    例如当前 0.2.0-dsh.166 -> 0.2.0-dsh.167（dsh.166 已打包安装，本轮不重跑）
 #    重要：packages/bundle/scripts/pack.mjs 不会自动递增版本号！默认读 package.json version（也支持 --version x.y.z 覆盖）。
 #    不递增版本 = 同名 tgz 被 pnpm 缓存/复用，用户看到旧代码（踩过多次）。
 
@@ -86,10 +88,10 @@ Set-Location D:\dsh\dsh-orb-cordis
 $env:CI = 'true'
 pnpm build; if ($LASTEXITCODE -ne 0) { exit 1 }
 pnpm --filter dsh-orb run pack; if ($LASTEXITCODE -ne 0) { exit 1 }
-# 产物：D:\dsh\dsh-orb-cordis\dsh-orb-0.2.0-dsh.166.tgz
+# 产物：D:\dsh\dsh-orb-cordis\dsh-orb-0.2.0-dsh.167.tgz
 
 # 2. 修改 D:\dsh-home\profiles\desktop\package.json：
-#    "dependencies": { "dsh-orb": "file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.166.tgz" }（正斜杠）
+#    "dependencies": { "dsh-orb": "file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.167.tgz" }（正斜杠）
 
 # 3. 在 profile 目录安装（删目录和 install 必须连着做完，不要只删不装）
 Set-Location D:\dsh-home\profiles\desktop
@@ -110,7 +112,7 @@ git push fork feat/kernel-0.3-migration
 
 - 只改了 `docs/` 文档时不需要重新打包装机；改了 `packages/*` 下运行时代码/资源就必须走上面的完整流程。
 - 历史上运行中的 DSH 因目录被删而 `node_modules/dsh-orb` 暂时为空，出现过麦克风/页面异常。所以 `Remove-Item` 之后**立刻**跑 `pnpm install`，中间不要停，且尽量在准备重启前操作。
-- profile `package.json` 改动前可留备份（如 `package.json.bak-dsh166-<日期>`），但不要提交进 orb 仓库。
+- profile `package.json` 改动前可留备份（如 `package.json.bak-dsh167-<日期>`），但不要提交进 orb 仓库。dsh.166 的实际备份是 `package.json.bak-dsh166-20261223033808`。
 
 ### 3.3 沙箱 / 权限 / 密钥
 
@@ -124,29 +126,36 @@ git push fork feat/kernel-0.3-migration
 
 | 模块 | 关键文件 | 职责与注意点 |
 | --- | --- | --- |
-| Bundle / 预设与提示词 | `packages/bundle/cordis.patch.yml` | 球主预设 `preset-computer-use`、陪看预设 `preset-co-watch`、人设提示词、`compaction-basic`（当前 `thresholdRatio: 0.2`、`retainRatio: 0.12`、`headroomTokens: 0`、`maxTokens: 65536`）、官方 web 工具挂载 |
+| Bundle / 预设与提示词 | `packages/bundle/cordis.patch.yml`、`packages/bundle/package.json` | 球主预设 `preset-computer-use`、陪看预设 `preset-co-watch`、人设提示词、`compaction-basic`（当前 `thresholdRatio: 0.75`、`retainRatio: 0.12`、`headroomTokens: 0`、`maxTokens: 65536`，`modelPolicies` 对 `deepseek-account/deepseek-flash` 也是 0.75）、pruner `thresholdChars: 65536`（head 49152 / tail 8192）、`- id: tool-code-agent`（`dsh-orb/computer-use/code-agent`）已恢复、`orb-code-agent-registry` 保留、官方 web 工具挂载。`exports` 已含 `./computer-use/code-agent` 与 `./computer-use/code-agent-registry` |
+| 后台委派 / 前台秘书 | `packages/computer-use/src/code-agent.ts`、`code-agent-registry.ts`、`code-agent-unattended.ts`、`policy.ts`、bundle 人设 | 前台是秘书：小事/实时交互自己做（禁手写 `cua_run_code`），调研/开发/构建/安装/交付物主动非阻塞派 `code_agent`。并发按 `Map<callerId, Map<sessionId, Delegation>>`，每委托独立 watch/AbortController，registry 按 worker sessionId 存槽；`code_agent` 接受后立即返回。worker 是 `standard` preset，新建会话模型读 `orbCodeAgentModel.currentSelection()`（`store.models().background`，不是 overlay pin）；`BACKGROUND_ROLE` 禁止再委派。**残余风险**：`code-agent-unattended.ts` 仍对 worker `approval/request` 自动 `allowed-once`，新增的只是硬规则与测试断言，未改成按命令风险白名单拦截 |
 | Bundle 组装/打包 | `packages/bundle/scripts/assemble.mjs`、`pack.mjs`、`packages/bundle/package.json` | `pack.mjs` 把运行时依赖拷进 staging 再用相对路径 `tar` 打包；`version` 决定 tgz 文件名 |
-| 球工具白名单 | `packages/computer-use/src/tool-allowlist.ts` | `ORB_INHERITED_TOOL_ALLOWLIST`（当前 23 项，含 `co_watch`）；`CO_WATCH_TOOL_ALLOWLIST` 仅 `screen_watch`。裁剪必须按 agent scope 调 `tools.getAll(agent)`（见 §6 坑） |
-| 宿主核心 | `packages/host/src/orb.ts` | `OrbRuntime`：会话绑定、`submitPrompt` / `interject` / `stopTurn` / `finishTurn` / `halt`、记忆快照、co-watch 生命周期桥接、语音回调、手机/附件广播。`halt()` 末尾 `publishScreenOwner(undefined)` |
-| 语音宿主控制 | `packages/host/src/voice.ts` | `VoiceController`：`onUtterance`、`speechBodyBusy`（区分开口时是否在播报）、epoch 取消、停止词 `stop-intent` 快速通道、200ms 附和语义窗、TTS 队列 |
+| 球工具白名单 | `packages/computer-use/src/tool-allowlist.ts` | `ORB_INHERITED_TOOL_ALLOWLIST` 当前 **26 项**（含 `co_watch` 与恢复的 `code_agent`/`code_agent_status`/`code_agent_stop`）；`CO_WATCH_TOOL_ALLOWLIST` 仍仅 `screen_watch`。`restrictBallAgentTools` 仍只按 agent scope 调 `tools.getAll(agent)`（见 §6 坑） |
+| 宿主核心 | `packages/host/src/orb.ts` | `OrbRuntime`：会话绑定、`submitPrompt` / `interject` / `stopTurn` / `finishTurn` / `halt`、记忆快照、co-watch、语音回调、手机/附件广播。手机来源 user/assistant 块（含流式）与 `block-drop`/`turn`/`status` 实时推 helper socket，重连 `accept()` 回放含手机消息（helper 用 `forHelper()` 带附件视图）；手机回合不发会触发展开的 `voice-hold`/`question`/`agents`；`turnSource` 由 `beginTurn` 按回合捕获，手机回合 `voice.setSilent(true)`（PC 静音仍镜像手机）；`mobileQuiet()` 抑制 PC 麦克风。`halt()` 末尾 `publishScreenOwner(undefined)` |
+| 手机宿主网关 | `packages/host/src/mobile.ts` | 协议 **3**。`prompt` 与 `{type:'interject', text, clientId?, attachments?}`（附件是 `/upload` id）底层都是取消旧轮+等 `turn/end` 再以 mobile 来源开新轮；带 `clientId` 成功回 `accepted(clientId)`，失败回 `error(clientId,message)` 并配 `block-drop`/`status`，不误发 accepted。`MOBILE_MAX_MESSAGE_BYTES` **64 KiB**；WS 接受即发 `hello`，1000ms TTL/版本快照缓存，同 socket 500ms 重复 `sync` 合并；`ping` 即回 `{type:'pong', at}`，`/health` 仍即时 `{ok:true, protocol:3}` |
+| 语音宿主控制 | `packages/host/src/voice.ts`、`packages/voice/src/noise.ts` | `VoiceController`：`onUtterance`、`speechBodyBusy`、epoch 取消、停止词 `stop-intent`、200ms 附和语义窗、TTS 队列。新增 `micEnabled()`/`setMicEnabled()`（默认 true），持久化经 `persistMicEnabled` → `store.setVoice` 写回 `orb-voice.json`，只切收音不关 TTS；关麦后 `listenMode()` 稳定 `'off'`、迟到 `speechId` 经 `discardedSpeechIds` 丢弃；`mobileQuiet()` 在手机回合抑制 PC 麦克风聆听；`onUtterance` 对空/标点/filler/过短低 RMS 碎片二次过滤，保护短指令/短情绪/停止退下插话 |
 | 持续陪看 | `packages/host/src/co-watch.ts`、`tool-co-watch.ts` | `CoWatchController`（宿主时钟、单飞、epoch、预算：2h / 240 次 / 每会话 8 次换新 / 30 旁白 / 15s 冷却）与 `co_watch` 工具注册（在 `index.ts` 的 `ctx.effect` 中注册/卸载）。`co-watch` 会话创建后 `resolveAgent` 再 fail-closed 限工具 |
 | 电脑操作 / UIA / 看屏 | `packages/computer-use/src/plugin.ts`、`uia.ts`、`uia-script.ts`、`uia-tools.ts`、`windows.ts`、`observe.ts` | `applyComputerUse` 是入口；自建 UIA 助手跑在独立 PowerShell 5.1 子进程（内存编译 C#，不往宿主塞原生模块）；`windows.ts` 的按键/点击释放统一走 `try/finally` 与 `withHeldKeys`；`screen_watch` 带取消与密码区遮罩 fail-closed |
-| 语音子进程与模型清单 | `packages/voice/src/child.ts`、`manifest.ts` | KWS/ASR（sherpa 本地 + streaming Zipformer partial）/TTS 子进程入口；`manifest.ts` 钉住 Hub commit 与 sha256 白名单（中文 TTS 白名单已含 3 个摘要，含 `78a9fd17…`） |
-| Electron 悬浮球窗口 | `packages/helper/src/main.ts`、`geometry.ts`、`assets/shell.js`、`floating.html`、`floating.css` | `main.ts` 管窗口/IPC/锚点（`did-finish-load` 会清 `lastPinned=false` 并报宿主）；`geometry.ts` 有 `previewExpand` / `expandedOverlayBounds`；`shell.js` 是**纯 JS 资源、不被 tsc 检查**（见 §6） |
-| 设置页 | `packages/client-settings/src/index.ts`、`packages/client-settings/client.js` | 设置读写路由与前端逻辑；前端测试在 `packages/client-settings/tests/section.test.mjs` |
-| 记忆 / 人设 / 主动性 | `packages/host/src/chat-mode.ts`、`proactive.ts`、`share.ts`、`tics.ts`、`memory-lint.ts` | 球工作区在 `D:\dsh-home\dsh_orb`（`AGENTS.md` 由宿主同步记忆块，`MEMORY.md` + `memory/`）；整块/指针注入与 8 轮续投在 `chat-mode.ts` |
+| 语音子进程与模型清单 | `packages/voice/src/child.ts`、`settings.ts`、`noise.ts`、`manifest.ts` | KWS/ASR/TTS 子进程入口；`vadThreshold` 默认 **0.6**（0.3–0.95，传 sherpa `sileroVad.threshold`）、`minSpeechMs` 默认 **500**、`minSpeechRms` 默认 **0.008**。`mic-mute` 在 `ring`/KWS/VAD/meter 前丢帧、复位 VAD/KWS、清 pending、中止在途云 ASR；`finishDecode` 再次过滤。`isProtectedShortUtterance`（显式短指令表+动作动词前缀 2~6 字+短情绪）与停止/退下/插话关键词豁免时长/RMS；`fromWake` 剥唤醒前缀后跳过声学门槛但仍查 filler（`阿岚啊` 仍拒）；`isSubstantiveInstruction` 拦纯语气。**边界**：`minSpeechMs` 是 ASR 后最终闸，极短非保护噪声段仍可能上传一次云 ASR 但不成为回合/插话/日记，真机声学效果待用户实测。`manifest.ts` 钉 Hub commit 与 sha256 白名单 |
+| Electron 悬浮球窗口 | `packages/helper/src/main.ts`、`geometry.ts`、`preload.cjs`、`assets/shell.js`、`assets/attachments.js`、`floating.html`、`floating.css` | `main.ts` 管窗口/IPC/锚点（`did-finish-load` 清 `lastPinned=false` 并报宿主）；`geometry.ts` 有 `previewExpand`/`expandedOverlayBounds`；`shell.js`、`attachments.js` 是**纯 JS 资源、不被 tsc 检查**（见 §6）。`attachments.js` 被 `shell.js` 顶部 ES module 静态 import，`floating.html` 只加载 `type="module"` 的 `shell.js`，CSP 允许 self 且 `img-src` 含 `blob:`；附件预览条/拖拽/粘贴/本地路径/IPC `showOpenDialog`，纯附件可发送，单文件 24MiB/≤9 个/总量 32MiB 三层门禁与宿主一致；`createHelperLineFramer` O(n) 分帧，超帧丢弃到换行只报一次 status 不断 socket。`prompt` 带 `clientId`，宿主回 `prompt-ack {clientId, ok, message?}`，失败 `shell.js` 合并原文与新输入、恢复缩略图并聚焦；旧无 clientId 路径不发 ack。`setRunning()` 不再自动 `showWorkPanel()`（仅本地面板发送/语音 prompt 展示）；球 `#voice-toggle` 28×28（收起 96×96 窗内 `[66,94)`，四方向镜像距边 ≥2px），点击发 `set-mic` 切收音并显 `mic-state`（docked 6px 边条仍隐藏），右键「麦克风收音」勾选、语音总项改名「语音总开关（唤醒 / 输入 / 播报）」 |
+| 设置页 | `packages/client-settings/src/index.ts`、`packages/client-settings/client.js` | 设置读写路由与前端逻辑；`POST /.dsh-orb/voice` 合并保留 `micEnabled`；模型 pin 只在 select `onChange` 发 POST，已加同值 no-op 守卫；前端测试在 `packages/client-settings/tests/section.test.mjs`（25 过） |
+| 记忆 / 人设 / 主动性 | `packages/host/src/chat-mode.ts`、`proactive.ts`、`share.ts`、`tics.ts`、`memory-lint.ts`、`orb.ts` | 球工作区 `D:\dsh-home\dsh_orb`。预算：`MEMORY_INJECT_MAX` **9000**、`MEMORY_TOPIC_BUDGET` **3600**（`TOPIC_MAX_LINES` **80**）、`state.md` **1400**、`short.md` **1800**（未决 ≤900、最近节选 ≤1100）、`people.md` **900**；`recentDigest` 标签 `他：`/`阿岚：`（`chat-mode` 兼容旧标签），`short.md` 本地时间，注入过滤无日期开发备注、保留小节语境；`compaction/end`（含手动 `/compact`）清 `lastMemoryInjected`。`AGENTS.md` 的旧记忆标记块由 `syncMemory()`/`syncChatMode()` 只摘旧记忆、保留 `dsh-orb-chat` 人设块，实时记忆统一走 `memoryPrefix`（首轮/变化/每 8 轮/压缩后全文，中间轮指针） |
+| 鸿蒙 APP | `apps/alan-mobile/AppScope/app.json5`、`entry/src/main/ets/mobile/ChatCacheStore.ets`、`OrbClient.ets`、`Attachments.ets`、`Diagnose.ets`、`VoicePlayer.ets`、`pages/Index.ets` | 版本 1.0.13/1000113，协议 3。`ChatCacheStore` 按 sessionId 缓存最近 200 条到 `context.filesDir` JSON（循环 `writeSync` 写满字节、`finally closeSync`，`tmp`→rename 失败走 `.bak` 备份替换+失败回滚+bak 兜底）；草稿（≤20,000 字）/outbox（≤50 条）/`lastGoodEndpoint` 存 preferences，不缓存图片/音频字节（图片靠 `Attachments` 本地磁盘缓存离线命中）。`OrbClient` 单实例多候选：lastGood（仅主/备配置内）→主→备，首选立即连、700ms 错峰并发第二候选，单次超时 3500ms，落选/迟到回调按独立 socket+attemptId 隔离关闭；退避 0.5/1/2/4 最高 5s；`reconnectNow(force=false)` 健康时 no-op；20s ping、50s 无消息判死重连、`sync()` 节流 2s、回前台立即重连；`activeEndpoint()` 同步给 Uploader/Attachments/VoicePlayer（地址未变不清缓存）。`Index.ets` 启动先恢复缓存/草稿/outbox 再 `connect()`，300ms 防抖落盘、切后台/退出 flush、`hello` 按 key 合并不清屏、session 变化切缓存；IP/Token 移入设置弹层+状态 pill；运行中「打断插入」/「停止」；乐观气泡 + `accepted(clientId)`/`error(clientId)`/`block-drop` 幂等，outbox queued 不参与快照匹配、sending 只匹配基线之后新 server user block，普通文本离线入 outbox FIFO、离线 interject 不排队留输入框；长按复制、上翻不强拉底+回到底部、`status` 顶部短提示节流、`notice` 不进手机记录 |
 
 ---
 
 ## 5. 周边依赖与 profile 配置（改代码前要知道的外部耦合）
 
 - **profile `D:\dsh-home\profiles\desktop`**：
+  - `package.json` 的 `dsh-orb` 当前指向 `file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.166.tgz`，已装版本 `0.2.0-dsh.166`；本次改依赖前的备份实测为 `package.json.bak-dsh166-20261223033808`。
   - `package.json` 里 `dsh-context` 指向 `file:D:/dsh/dsh-context/dsh-context-0.95.3.tgz`。旁边仓库 `D:\dsh\dsh-context` 是本地修过的 context 插件（fold worker 的 begin/chunk/done 全改 JSON 传输修 `DataCloneError`，文档记录提交 `3ab5322`）。若动上下文折叠或会话统计，要知道这一层是本地 fork，不是官方原版。
   - profile 的 `cordis.patch.yml`（在 profile 目录）中：官方 `computer-use` 与 `computer-use-cua-driver-native` 已禁用，全局 `cua_run_code` 已移除（`preset-cua-test` 自有 provider/native 保留）；球只用自己的原生 UIA / 截图工具 + `co_watch`。改工具链时若发现工具「没注册」或「少了」，先看 profile 这份 patch 与球白名单两处。
-  - 模型默认走 `deepseek-account/deepseek-flash`（`agent-default-model`），球 `orb-agent-models.json` 已备份清空（不 pin 第三方 provider，跟随产品默认 + `catalog.ts` 1.5s 超时降级）。不要再把 `opencode-go` 写回球的模型 pin（曾因 `NGHTTP2_ENHANCE_YOUR_CALM` 连续失败）。
+  - 模型：profile `agent-default-model` 当前实测为 `kimi-code/k3.2-flash`（本轮未动）。球 `orb-agent-models.json` 的 `overlay` 与 `background` 两轨现均为 `{"provider":"deepseek-account","model":"deepseek-flash"}`（已从故障的 `opencode-go` 改掉；原件在备份目录）。不要再把 `opencode-go` 写回球的模型 pin（曾 `NGHTTP2_ENHANCE_YOUR_CALM`/`ECONNREFUSED 127.0.0.1:7890`）；请求失败时当前代码无自动换 provider 回退，`catalog.ts` 的 1.5s 超时降级只用于模型目录读取。
+  - 压缩：profile 根级 `compaction-basic` 与球 preset 均已对齐 `thresholdRatio: 0.75, retainRatio: 0.12, headroomTokens: 0, maxTokens: 65536`，两处 `modelPolicies` 对 `deepseek-account/deepseek-flash` 均 0.75；pruner `thresholdChars: 65536`（`headChars: 49152, tailChars: 8192`，仅单条工具输出码点超 64K 才裁中段）。安装版 `dsh-compaction-basic` 0.3.0-rc.3 公式 `thresholdTokens = floor(min(W×thresholdRatio, W−O−headroomTokens))`；W=1,048,576、O=256,000 时触发 **786,432**，保留 95,109；小窗 W=262,144、O=32,768 时触发 196,608。双监听安全已源码核实：`agent/pre-step` 是 waterfall 串行，先压者降到阈值下后后压者重测直接返回，锁是持久日志 `compaction/start`/`compaction/end`。配置已用安装版 `BasicCompactionEngine.Config` 校验通过。
+  - 语音：`orb-voice.json` 实际写入 `micEnabled:true, vadThreshold:0.6, minSpeechMs:500, minSpeechRms:0.008`，保留 `wakeThreshold:0.35`/`wakeScore:1.2`，全部 `*Key` 字段未改。
+  - 记忆与配置备份：`D:\dsh\.scratch\polish-backup-20261223-032718` 先备份 8 个文件且 sha256 与原件一致，未放进 `memory/archive`：`dsh-home\dsh_orb\AGENTS.md`、`memory\{diary,MEMORY,short,state}.md`，以及 `dsh-home\profiles\desktop\{cordis.patch.yml,orb-agent-models.json,orb-voice.json}`。最小清理：`AGENTS.md` 6429→2137 字符（旧记忆块已摘，人设块逐字未变）；`MEMORY.md` 51→50 行（维护上限 80 行/约 3600 字、旧“未经明确指令不许派 code_agent”替换为 12-23 前台秘书规则并带来源、删开发备注行、`语音 Bella` 更正为实际 `语音 Cherry`）；`state.md` 顶部 1400 字上限、`手机通道` 过期 503 状态改为当前真实状态；`short.md` 仅节选 17 行标签改 `他：`/`阿岚：`；`diary.md` 仅删 1 行明确噪声 `2026-12-21 他：啊，我牛哥。`。未删改原始会话 jsonl 与 archive。`memory-lint` 当前实测 exit 0：`0 ERROR / 1 WARN`（既有 `MEMORY.md [source-missing]`：最近 3 条中 1 条旧游戏条目缺来源，未编造来源补写）；`renderMemoryBlock` 实测 5139 字符，含新秘书规则、不含旧禁派与过期 503。残余边界：若 pre-step 压缩发生在当前消息算完 `pendingMemoryPrefix` 之后，这一请求可能只带指针、下一轮补全。
 - **插件数据目录 `D:\dsh-home\dsh-orb`**：`electron-runtime/`（helper 的 Electron）、`voice/`（模型与 `capture.json` 抓音回退标记）、`helper-data/`、`floating-session.json`（球当前会话指针）与 `floating-session.json.bak-*`、`orb-proactive-state.json`。
 - **附件库双桶**：`D:\dsh-home\attachments\v1\objects\`（图片 `saveImage`）与 `file-objects\`（文件 `saveFile`）。`readAttachment` / `send_to_phone` 取附件时两个桶都要考虑（历史上只查 `objects/` 导致发出去的文件全 404）。
-- **肥鱼 TTS（可选自建后端）**：服务目录 `D:\feiyu_voice\astrbot_plugin_feiyu_voice-main\server`，XPU 采样修复在 `feiyu_runtime/xpu_sampling.py`（XPU RNG 不播种会导致抽越界 token → 静音，必须把 top-p 采样放 CPU）。CPU 回退约 23× 实时很慢。日常默认后端以 `orb-voice.json` 为准（历史记录常用 `qwen`）。
+- **肥鱼 TTS（可选自建后端）**：服务目录 `D:\feiyu_voice\astrbot_plugin_feiyu_voice-main\server`，XPU 采样修复在 `feiyu_runtime/xpu_sampling.py`（XPU RNG 不播种会导致抽越界 token → 静音，必须把 top-p 采样放 CPU）。CPU 回退约 23× 实时很慢。日常默认后端以 `orb-voice.json` 为准（当前实测 `ttsBackend=qwen`）。
 - **手机中继**：计划任务 `AlanMobileLocal` 带每 5 分钟重复触发（防 0xC000013A 静默退出后不自启），公网地址见 `docs/10-project-map.md` / `docs/12-mobile.md`。
 
 ---
@@ -164,10 +173,12 @@ git push fork feat/kernel-0.3-migration
   - host runtime 等套件有**既有未释放句柄**，不加 `--test-force-exit` 进程跑完断言也不退出。
   - vitest 套件（如 computer-use）在受限沙箱里 fork 子进程会 `spawn EPERM`，用 `danger-full-access` 或按该包 `package.json` 的 test 脚本跑。
   - `client-settings` 用 `node --test` 跑 `packages/client-settings/tests/section.test.mjs`。
-- **既有失败基线（最后一次记录，本次纯文档会话未重跑全量）**：本仓基于 0.2.0 源码迁到 0.3.x 内核，全仓 `pnpm test` **从来不是全绿**，不要把既有失败算到自己头上，也不要声称「全仓全绿」：
-  - computer-use 旧 Loader / `tools.spec` 等有 `ctx.tools.getAll` / `schemas` 等旧内核契约失败（dsh.146 时记录 71 个既有失败）。
-  - bundle 旧测试 `preset.spec.ts` 断言旧提示词（如 `one short sentence of normal reply text`），bundle install 旧清单测试仍期待已下架的 `code_agent` / `read_feed`。
-  - 正确做法：跑你改动模块的**定向测试 + 相关包测试**，如有失败与改动前基线对比，并在交付说明里如实写「新增/相关 N 项通过，既有失败 M 项未变」。
+- **最近实测基线（2026-12-23 dsh.166 打包时记录；本批纯文档提交未重跑全量）**：本仓基于 0.2.0 源码迁到 0.3.x 内核，全仓 `pnpm test` **仍不是全绿**，不要把既有失败算到自己头上，也不要声称「全仓全绿」：
+  - `CI=true pnpm typecheck` exit 0；`CI=true pnpm build` exit 0；`node --check`（`shell.js`/`attachments.js`/`preload.cjs`）exit 0。
+  - host 11 个定向文件 **184 pass / 0 fail**，`send-to-phone` **5/5**。
+  - voice 25 文件 **125 pass / 0 fail / 6 skip**（6 个既有条件跳过）；helper **148 pass / 0 fail**；bundle 定向 4 文件 **22 pass / 0 fail**；client-settings **25 pass / 0 fail**。
+  - computer-use 全包 vitest **396 pass / 1 fail**：唯一失败 `tests/loader-composition.spec.ts:112` 旧 Loader `ctx.tools` undefined 契约（远低于 dsh.146 基线 71 失败）；`code-agent.spec` 37/37、`tool-allowlist` 7/7、`preset.spec` 7/7 全过。
+  - 正确做法：跑你改动模块的**定向测试 + 相关包测试**，如有失败与改动前基线对比，并在交付说明里如实写「新增/相关 N 项通过，既有失败 M 项未变」。仍不得声称全仓 `pnpm test` 全绿（还有 1 个既有 `loader-composition` 失败）。
 
 ### 6.2 高频坑
 
@@ -184,18 +195,20 @@ git push fork feat/kernel-0.3-migration
 
 ---
 
-## 7. 下一步开发候选（由用户决定做什么，不是必须全做）
+## 7. 下一步（等用户验收与保留事项）
 
 按交接时的证据整理，优先级由用户在下一句话里指定：
 
-1. **收尾未合并小修复（低风险，可让仓库分支更干净）**：§2.3 的 halt 复位 `turnRunning`、`.gitattributes`（单独提交）、工具卡复制按钮修复。合入 `feat/kernel-0.3-migration` 后，对应的远端保留分支可以按用户意愿再删/关上游旧 PR。
-2. **验收已加载的 dsh.163–165 功能**：
-   - 长任务跑到约 21 万 tokens 时日志里是否出现 `compaction/start → summary → end`（可用 `.scratch` 脚本查会话日志的 `compaction/*` 事件）。
-   - 工具执行/思考阶段（无 TTS 播报）直接说新指令，是否一次插话成功且「嗯」不误插。
-   - `co_watch` 持续陪看半小时以上的费用/输出频率/插话恢复表现；`voice-toggle` 按钮在页面重载后是否仍稳定回到唤醒态。
-3. **项目地图 §4 待办表里的按触发条件项**：如 DSH 将来把路由默认改成 `auth:'required'` 时放行 helper 令牌（判据在 `docs/11-upstream-triage.md` §4.2）、pixel 坐标模式对比实验等。
-4. **Watchdog（§8 待办）**：注意 `code_agent` 已从球 preset 下架，若用户重提此需求，先和用户确认放主窗口还是恢复球内 worker 工具。
-5. **用户新提出的功能**：以用户当场指令为准。改动代码后按 §3 递增 `0.2.0-dsh.166`（或更高）打包、装进 profile、推 `fork`，并同步更新 `docs/10-project-map.md` 与本文件（若交接状态变化）。
+1. **用户自行重启 DSH 后验收 dsh.166**（当前运行实例仍是 dsh.165）：
+   - **前台秘书与后台委派**：让它派一个带显式 `cwd` 的 `code_agent` 做调研/构建，前台仍能随叫随应；同一调用方多个后台任务可并行，停止一个不影响其它；完成通知回来先核验产物再简报，不念 session id；确认 worker 用的是 `background` 轨的 `deepseek-account/deepseek-flash`。
+   - **球上麦克风开关**：`#voice-toggle` 在各停靠方向图标不裁切，点击只切收音（TTS 仍播），右键「麦克风收音」与设置页一致；手机回合期间 PC 麦不再录进外放声；真机评估 `vadThreshold`/`minSpeechMs`/`minSpeechRms` 对噪声与常用短指令/短情绪/唤醒前缀/停止词的效果。
+   - **悬浮窗输入**：拖拽、粘贴截图、本地路径/`file://`、`📎` 文件选择器与纯附件发送；单文件 24MiB/9 个/总量 32MiB 门禁；失败后草稿与缩略图恢复。
+   - **手机同步**：手机回合内容实时出现在悬浮窗但不自动展开/抢焦点，重连回放含手机消息，手机端每事件只收一份；APP `interject`、`accepted`/`error` 回执与离线 outbox。
+   - **上下文**：长任务跑到约 **786,432 tokens**（1M 窗口、256K 预留）时日志出现 `compaction/start → summary → end`；单条工具输出超过 64K 码点才裁中段。
+2. **安装 APP 1.0.13 签名 HAP 到 Mate 60 真机验收**：`D:\dsh\dsh-orb-cordis\apps\alan-mobile\entry\build\default\outputs\default\entry-default-signed.hap`（别名 `alan-mobile-1.0.13-signed.hap` 同 SHA-256 `72f558f1fdb148ca0aa852ce64273bfc83aa55294e34d59926144dfee277390b`，717,530 字节）。`hdc list targets` 为 `[Empty]`，**未装机、未真机运行验收**；需通过 USB/无线 hdc 或 DevEco/文件安装后验收：冷启动离线历史、草稿/outbox 恢复、秒连与重连、打断插入、乐观气泡回执幂等、离线普通文本 FIFO 自动发。仓库根 `alan-mobile-api26-signed.hap`（11-26）是历史旧包，不要用错。
+3. **三项保留小遗留（2026-12-23 提交前只读复核仍未做）**：§2.3 的 halt 复位 `turnRunning`、`.gitattributes`（单独提交）、工具卡复制按钮。
+4. **Watchdog 边界**：dsh.166 已恢复 `code_agent`/`code_agent_status`/`code_agent_stop` 到球 preset 与白名单（26 项），但 §8 的自动 Watchdog 仍未建设；若要基于恢复后的 worker 做，先按 §8 的证据门槛和用户指示再动手。另 `code-agent-unattended.ts` 对 worker 审批的自动 `allowed-once` 未改成按命令风险白名单拦截，是后台委派残余安全风险。
+5. **项目地图 §4 待办表里的按触发条件项与用户新需求**：如 DSH 将来把路由默认改成 `auth:'required'` 时放行 helper 令牌（判据在 `docs/11-upstream-triage.md` §4.2）、pixel 坐标模式对比实验等。用户新提功能以当场指令为准；改动代码后按 §3 递增 `0.2.0-dsh.167`（或更高）打包、装进 profile、推 `fork`，并同步更新 `docs/10-project-map.md` 与本文件（若交接状态变化）。
 
 ---
 
@@ -208,6 +221,6 @@ git push fork feat/kernel-0.3-migration
 2. D:\dsh\dsh-orb-cordis\docs\16-handoff.md（上一次会话交接文档：当前状态、代码地图、踩坑清单）
 3. D:\dsh\dsh-orb-cordis\docs\10-project-map.md（项目地图，按需查历史细节）
 
-当前分支是 feat/kernel-0.3-migration，运行中的 DSH 已于今天 14:23 加载 0.2.0-dsh.165。接下来我要开发的功能是：
+当前分支是 feat/kernel-0.3-migration，profile 已装 0.2.0-dsh.166，但运行中的 DSH 尚未重启、仍跑 dsh.165（需用户自行重启后生效）。接下来我要开发的功能是：
 【在这里写你要做的功能】
 ```

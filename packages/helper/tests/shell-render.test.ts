@@ -144,14 +144,32 @@ describe('ball page render guards', () => {
 })
 
 /**
- * A turn in the conversation on screen must be visible: the ball comes back from the screen edge,
- * the panel opens and stays pinned. The page only ever sees the displayed conversation's turns —
- * the host streams that one session — so this cannot fire for a background conversation's agent.
+ * Synced turns (the phone's APP conversation, or any external turn) update the transcript and the
+ * working lock without popping the panel or stealing focus. Only local interactions open it:
+ * submitComposer() and acceptVoicePrompt() call showWorkPanel() explicitly.
  */
-describe('agent work keeps the panel on screen', () => {
-  it('promotes the panel from the collapsed and docked states when a turn starts', () => {
-    assert.match(code, /if \(next\) \{\n(?:\s*\/\/[^\n]*\n)*\s+void showWorkPanel\(\)/)
+describe('agent work never pops the panel by itself', () => {
+  it('updates the running state on turn frames without expanding or pinning', () => {
+    const body = code.slice(code.indexOf('function setRunning('), code.indexOf('function applyDirection('))
+    assert.equal(body.includes('showWorkPanel'), false)
+    assert.equal(body.includes('pinBall'), false)
+    assert.equal(body.includes('setExpanded'), false)
+    assert.match(code, /else if \(item\.type === 'turn'\) setRunning\(item\.running === true, item\.interrupted === true\)/)
+    assert.match(code, /api\.onBlock\(\(block\) => \{ stage\(block\) \}\)/)
+    assert.match(code, /api\.onBlockDrop\(\(key\) => \{ stage\(\{ type: 'block-drop', key \}\) \}\)/)
+    assert.match(code, /api\.onTurn\(\(turn\) => \{ stage\(\{ type: 'turn', \.\.\.\(turn \?\? \{\}\) \}\) \}\)/)
+  })
+
+  it('opens the panel only for local sends, and still promotes a voice prompt', () => {
     assert.match(code, /async function showWorkPanel\(\) \{\n\s+if \(pageClosed\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(docked !== undefined\) await unsnapDocked\(\)\n\s+await setExpanded\(true\)\n\s+pinBall\(\)/)
+    // Local typed/attachment send.
+    const submit = code.slice(code.indexOf('async function submitComposer()'), code.indexOf("prompt.addEventListener('input'"))
+    assert.ok(submit.indexOf('promptWire(outgoing, pendingAttachments, clientId)') > 0)
+    assert.ok(submit.indexOf('api.send(frame)') > 0)
+    assert.ok(submit.indexOf('api.send(frame)') < submit.indexOf('clearPendingAttachments()'))
+    assert.ok(submit.indexOf('clearPendingAttachments()') < submit.indexOf('void showWorkPanel()'))
+    // Wake-word voice prompt.
+    assert.match(code, /api\.send\(\{ type: 'prompt', text: payload \}\)\n(?:\s*\/\/[^\n]*\n)*\s+void showWorkPanel\(\)/)
   })
 
   it('never collapses or docks while the turn is running', () => {
@@ -217,7 +235,7 @@ describe('agent work keeps the panel on screen', () => {
     // The composer is hidden while the agent works, but the meter inside it must stay
     // visible: transcription is still open during the turn.
     assert.match(css, /body\.running #voice-meter \{\n\s+visibility: visible;/)
-    assert.match(code, /const listening = voiceMode === 'command' \|\| voiceMode === 'interject'/)
+    assert.match(code, /const listening = micEnabled && \(voiceMode === 'command' \|\| voiceMode === 'interject'\)/)
     assert.match(code, /const active = listening && expanded && !asking\(\)/)
     assert.match(code, /const next = mode === 'command' \|\| mode === 'interject' \? mode : 'off'/)
     assert.match(code, /if \(!pinned && !pointerInside\) scheduleCollapse\(\)/)
@@ -249,15 +267,79 @@ describe('agent work keeps the panel on screen', () => {
     assert.match(main, /orb:voice-speech/)
   })
 
-  it('ships a clickable voice entry and resets a reloaded page to wake mode', () => {
+  it('turns the voice badge into a microphone listening switch with on/muted states', () => {
     const html = source('../assets/floating.html')
     const css = source('../assets/floating.css')
+    const preload = source('../preload.cjs')
     const main = source('../src/main.ts')
-    assert.match(html, /<button id="voice-toggle" type="button" aria-pressed="false">/)
-    assert.match(css, /#voice-toggle \{[\s\S]*?position: absolute;/)
-    assert.match(code, /voiceToggle\.addEventListener\('click', async \(event\) => \{[\s\S]*?assignPinned\(!pinned\)[\s\S]*?if \(pinned\) await setExpanded\(true\)/)
-    assert.match(code, /voiceToggle\.setAttribute\('aria-pressed', String\(pinned\)\)/)
-    assert.match(code, /syncGif\(\)\n\s+renderVoiceButton\(\)/)
+    const menu = source('../src/menu.ts')
+    assert.match(html, /<button id="voice-toggle" type="button" aria-pressed="true"[^>]*data-mic="on">/)
+    assert.match(html, /<path class="mic-slash" d="M4 4l16 16"/)
+    assert.match(css, /#voice-toggle \{[\s\S]*?cursor: pointer;/)
+    assert.match(css, /#voice-toggle \.mic-slash \{\n\s+display: none;\n\}/)
+    assert.match(css, /#voice-toggle\.muted \.mic-slash \{\n\s+display: inline;\n\}/)
+    assert.match(css, /#voice-toggle\.muted \{\n\s+color: var\(--mic-off\);\n\s+border-color: var\(--mic-off-border\);\n\s+background: var\(--white\);\n\}/)
+    assert.match(css, /#voice-toggle\.active \{\n\s+color: var\(--mic-on\);\n\s+border-color: var\(--mic-on-border\);\n\s+background: var\(--white\);\n\}/)
+    // The old click behaviour (pin/unpin + wake/command toggle) is gone: the badge toggles the mic only.
+    assert.equal(code.includes('voiceToggle.addEventListener(\'click\', async'), false)
+    assert.match(code, /voiceToggle\.addEventListener\('click', \(event\) => \{\n\s+event\.preventDefault\(\)\n\s+event\.stopPropagation\(\)\n(?:\s*\/\/[^\n]*\n)*\s+toggleMic\(\)\n\s+\}\)/)
+    assert.match(code, /function toggleMic\(\) \{\n\s+const next = !micEnabled\n\s+applyMicState\(next\)\n\s+if \(typeof api\?\.send === 'function'\) api\.send\(\{ type: 'set-mic', enabled: next \}\)\n\s+\}/)
+    assert.match(code, /voiceToggle\.setAttribute\('aria-pressed', String\(on\)\)/)
+    assert.match(code, /voiceToggle\.classList\.toggle\('muted', !on\)/)
+    assert.match(code, /const label = on \? messages\.micOn : messages\.micOff\n\s+voiceToggle\.setAttribute\('aria-label', label\)\n\s+voiceToggle\.title = label/)
+    assert.match(code, /api\.onMicState\?\.\(\(enabled\) => \{\n\s+applyMicState\(enabled === true\)\n\s+\}\)/)
+    assert.match(preload, /onMicState\(callback\) \{\n\s+ipcRenderer\.on\('orb:mic-state', \(_event, enabled\) => callback\(enabled === true\)\)/)
+    assert.match(main, /if \(record\.type === 'mic-state'\) \{[\s\S]{0,400}win\.webContents\.send\('orb:mic-state', enabled\)/)
+    assert.match(main, /ipcMain\.on\('orb:set-mic', \(event, enabled\) => \{[\s\S]{0,200}write\(\{ type: 'set-mic', enabled: next \}\)/)
+    assert.match(main, /setMic: \(enabled\) => \{\n\s+chrome\.micEnabled = enabled\n\s+write\(\{ type: 'set-mic', enabled \}\)\n\s+\}/)
+    assert.match(menu, /label: zh \? '麦克风收音' : 'Microphone listening'[\s\S]{0,150}checked: state\.micEnabled[\s\S]{0,80}actions\.setMic\(item\.checked\)/)
+    // Reloaded page still restores pin state (and now the cached mic state too).
     assert.match(main, /win\.webContents\.on\('did-finish-load', \(\) => \{[\s\S]*?lastPinned = false[\s\S]*?write\(\{ type: 'pinned', pinned: false \}\)/)
+    assert.match(main, /if \(lastMicState !== undefined\) win\.webContents\.send\('orb:mic-state', lastMicState\)/)
+    assert.match(code, /syncGif\(\)\n\s+renderVoiceButton\(\)/)
+  })
+
+  it('keeps the collapsed mic badge fully inside the window in every expand direction', () => {
+    const css = source('../assets/floating.css')
+    const chrome = Number(css.match(/--chrome:\s*(\d+)px/)?.[1])
+    const ball = Number(css.match(/--ball:\s*(\d+)px/)?.[1])
+    assert.equal(chrome, 12)
+    assert.equal(ball, 72)
+    const windowSize = 2 * chrome + ball // collapsed window is 96x96
+    const block = css.match(/#voice-toggle \{([\s\S]*?)\n\}/)?.[1] ?? ''
+    const width = Number(block.match(/\bwidth:\s*(\d+)px/)?.[1])
+    const height = Number(block.match(/\bheight:\s*(\d+)px/)?.[1])
+    const insetRight = Number(block.match(/\bright:\s*(\d+)px/)?.[1])
+    const insetBottom = Number(block.match(/\bbottom:\s*(\d+)px/)?.[1])
+    assert.ok(width >= 28 && width <= 32, `badge width ${width}`)
+    assert.equal(height, width)
+    // Anchored by plain pixel insets from the outer window corner, not by chrome+ball arithmetic.
+    assert.equal(block.includes('calc('), false)
+    assert.equal(insetRight, 2)
+    assert.equal(insetBottom, 2)
+    const rightRule = css.match(/body\.expand-right #voice-toggle \{([\s\S]*?)\n\}/)?.[1] ?? ''
+    const downRule = css.match(/body\.expand-down #voice-toggle \{([\s\S]*?)\n\}/)?.[1] ?? ''
+    const insetLeft = Number(rightRule.match(/\bleft:\s*(\d+)px/)?.[1])
+    const insetTop = Number(downRule.match(/\btop:\s*(\d+)px/)?.[1])
+    assert.equal(insetLeft, 2)
+    assert.equal(insetTop, 2)
+    // Four orientations: default / expand-right / expand-down / expand-right + expand-down.
+    for (const expandRight of [false, true]) {
+      for (const expandDown of [false, true]) {
+        const x = expandRight ? insetLeft : windowSize - insetRight - width
+        const y = expandDown ? insetTop : windowSize - insetBottom - height
+        const label = `expandRight=${expandRight} expandDown=${expandDown}`
+        assert.ok(x >= 2, `${label}: left ${x}`)
+        assert.ok(y >= 2, `${label}: top ${y}`)
+        assert.ok(x + width <= windowSize - 2, `${label}: right ${x + width}`)
+        assert.ok(y + height <= windowSize - 2, `${label}: bottom ${y + height}`)
+        // The badge's centre sits outside the 36px-radius ball rim so it hugs the corner, not the drag centre.
+        const ballCx = expandRight ? chrome + ball / 2 : windowSize - chrome - ball / 2
+        const ballCy = expandDown ? chrome + ball / 2 : windowSize - chrome - ball / 2
+        const centreDistance = Math.hypot(x + width / 2 - ballCx, y + height / 2 - ballCy)
+        assert.ok(centreDistance > ball / 2, `${label}: badge centre ${centreDistance}`)
+        assert.ok(centreDistance < ball, `${label}: badge detached from ball (${centreDistance})`)
+      }
+    }
   })
 })

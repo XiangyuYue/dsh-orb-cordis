@@ -8,6 +8,11 @@ import {
 import { upgradeCodeBlocks } from './highlight.js'
 import { typesetMath } from './math.js'
 import {
+  MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, attachmentKind, attachmentTotalBytes,
+  clipboardAttachmentName, decodedBase64Bytes, formatByteSize, mediaTypeFor, normalizeResolvedAttachment,
+  parseLocalPaths, restoreDraftText, selectRestorableAttachments, splitDataUrl, wireAttachment,
+} from './attachments.js'
+import {
   icon, THINK, CHEVRON_DOWN, CHEVRON_UP, SEARCH, GLOBE, BROWSE, EDIT, CODE, API, SPARKLE, COPY, CHECK, CLOSE, stateSpinner,
 } from './icons.js'
 
@@ -36,7 +41,19 @@ const zh = {
   historyEmpty: '还没有 Computer Use 对话。',
   untitled: '未命名对话',
   placeholder: '向桌面 agent 发送消息…',
-  voiceToggle: '语音聊天：点击说话，再点退回唤醒',
+  micOn: '麦克风收音已开启（点击关闭收音）',
+  micOff: '麦克风已关（点击开启收音）',
+  attachAdd: '添加图片或文件',
+  attachRemove: '移除 {name}',
+  attachDrop: '松开添加图片或文件',
+  attachImage: '图片',
+  attachFile: '文件',
+  attachLimit: '最多添加 9 个附件，多余的未加入。',
+  attachTooLarge: '{name} 超过 24 MiB，未加入。',
+  attachTotal: '附件总大小不能超过 32 MB，已跳过 {name}。',
+  attachTotalSend: '附件总大小不能超过 32 MB，已保留输入与附件，请移除部分后再发送。',
+  attachEmpty: '{name} 是空文件，未加入。',
+  attachReadFailed: '读取文件失败，未加入。',
   accessReadOnly: '仅可查看',
   accessWrite: '工作区内修改',
   accessFull: '完全权限',
@@ -54,6 +71,8 @@ const zh = {
   stopped: '已停止',
   failed: '失败',
   tooLong: '最多 8000 个字符，已保留输入。',
+  promptRejected: '消息未发送。',
+  promptReturned: '（已退回输入框）',
   truncated: '已截断',
   chipDismiss: '移除',
   workLocked: '悬浮球 Agent 执行期间不能切换对话',
@@ -94,7 +113,19 @@ const en = {
   historyEmpty: 'No Computer Use chats yet.',
   untitled: 'Untitled',
   placeholder: 'Ask the desktop agent…',
-  voiceToggle: 'Voice chat: click to talk, click again to return to wake word',
+  micOn: 'Microphone listening on (click to turn off)',
+  micOff: 'Microphone off (click to turn on)',
+  attachAdd: 'Add images or files',
+  attachRemove: 'Remove {name}',
+  attachDrop: 'Drop to add images or files',
+  attachImage: 'Image',
+  attachFile: 'File',
+  attachLimit: 'Up to 9 attachments; extras were not added.',
+  attachTooLarge: '{name} is larger than 24 MiB and was not added.',
+  attachTotal: 'Attachments cannot exceed 32 MB in total; skipped {name}.',
+  attachTotalSend: 'Attachments cannot exceed 32 MB in total. The draft was kept — remove some before sending.',
+  attachEmpty: '{name} is empty and was not added.',
+  attachReadFailed: 'Could not read the file; it was not added.',
   accessReadOnly: 'Read Only',
   accessWrite: 'Workspace Write',
   accessFull: 'Full access',
@@ -112,6 +143,8 @@ const en = {
   stopped: 'Stopped',
   failed: 'Failed',
   tooLong: 'Limit is 8000 characters. The text was kept.',
+  promptRejected: 'The message was not sent.',
+  promptReturned: ' (returned to the input)',
   truncated: 'truncated',
   chipDismiss: 'Remove',
   workLocked: 'Cannot switch conversations while the floating-ball agent is working',
@@ -288,6 +321,14 @@ function main() {
   const composer = document.querySelector('#composer')
   const voiceMeter = document.querySelector('#voice-meter')
   const voiceToggle = document.querySelector('#voice-toggle')
+  const attachButton = document.querySelector('#attach-button')
+  const attachmentTray = document.querySelector('#attachment-tray')
+  const attachmentStrip = document.querySelector('#attachment-strip')
+  const attachmentError = document.querySelector('#attachment-error')
+  const dropOverlay = document.querySelector('#drop-overlay')
+  const dropOverlayText = document.querySelector('#drop-overlay-text')
+  /** Local mirror of the host's microphone listening switch (not the voice master switch). */
+  let micEnabled = true
   applyStaticText()
 
   let expanded = false
@@ -299,6 +340,14 @@ function main() {
   let voiceLevel = 0
   /** The VAD has an open speech segment: this audio is going to ASR, not just the meter. */
   let voiceSpeech = false
+  /** Files queued for the next prompt: { id, kind, name, mediaType, dataBase64, bytes, previewUrl?, previewRevoke? }. */
+  let pendingAttachments = []
+  let attachmentSeq = 0
+  /** Sent prompts awaiting the host ack, oldest first; failures restore draft + attachments. */
+  const unackedPrompts = new Map()
+  let promptClientSeq = 0
+  const MAX_UNACKED_PROMPTS = 12
+  let dropDepth = 0
   let pointerInside = false
   let running = false
   let workLocked = false
@@ -361,8 +410,12 @@ function main() {
     historyToggle.title = messages.history
     document.querySelector('#input-label').textContent = messages.placeholder
     prompt.dataset.placeholder = messages.placeholder
-    voiceToggle.setAttribute('aria-label', messages.voiceToggle)
-    voiceToggle.title = messages.voiceToggle
+    applyMicButtonText()
+    if (attachButton !== null) {
+      attachButton.setAttribute('aria-label', messages.attachAdd)
+      attachButton.title = messages.attachAdd
+    }
+    if (dropOverlayText !== null) dropOverlayText.textContent = messages.attachDrop
     if (jumpToLatest !== null) {
       jumpToLatest.textContent = messages.jumpToLatest
       jumpToLatest.setAttribute('aria-label', messages.jumpToLatest)
@@ -402,6 +455,7 @@ function main() {
     renderPermission()
     renderHistory()
     renderAgentStrip()
+    renderAttachmentStrip()
     if (pending !== undefined) renderQuestion()
     if (tccGateVisible && lastTccStatus) showTccGate(lastTccStatus)
     refreshProcessLabel(processGroup)
@@ -413,7 +467,10 @@ function main() {
     for (const [key, node] of blocks) {
       const block = blockData.get(key)
       if (block === undefined) continue
-      if (block.kind === 'user') continue
+      if (block.kind === 'user') {
+        renderUserAttachments(node, block.attachments)
+        continue
+      }
       if (block.kind === 'notice') {
         const title = node.querySelector('.think-title')
         if (title !== null) title.textContent = messages.noticeTitle
@@ -484,10 +541,9 @@ function main() {
     syncGif()
     renderVoiceMeter()
     if (next) {
-      // The conversation on screen is the one that may operate the desktop and the shell, so its
-      // work must be visible: a wake turn from a background Code agent used to run behind a
-      // collapsed ball, where nothing on screen said the agent was busy.
-      void showWorkPanel()
+      // Turns synced from the phone (and any other external turn) must never pop the panel or
+      // steal focus: they update the transcript and the lock only. Local actions open the panel
+      // explicitly — submitComposer() and acceptVoicePrompt() call showWorkPanel().
       const group = ensureProcess()
       if (!group.live) {
         group.live = true
@@ -840,7 +896,9 @@ function main() {
    */
   function renderVoiceMeter() {
     if (voiceMeter === null) return
-    const listening = voiceMode === 'command' || voiceMode === 'interject'
+    // A muted microphone never shows the listening meter, even if a stale command/interject
+    // mode frame arrives; speech playback (TTS) is separate and stays untouched.
+    const listening = micEnabled && (voiceMode === 'command' || voiceMode === 'interject')
     const active = listening && expanded && !asking()
     voiceMeter.classList.toggle('active', active)
     voiceMeter.classList.toggle('speech', active && voiceSpeech)
@@ -848,10 +906,41 @@ function main() {
     voiceMeter.style.setProperty('--voice-level', level.toFixed(3))
   }
 
+  /** Button label + on/muted classes from micEnabled only, safe before voice state exists. */
+  function applyMicButtonText() {
+    if (voiceToggle === null) return
+    const on = micEnabled
+    voiceToggle.classList.toggle('active', on)
+    voiceToggle.classList.toggle('muted', !on)
+    voiceToggle.setAttribute('aria-pressed', String(on))
+    voiceToggle.dataset.mic = on ? 'on' : 'off'
+    const label = on ? messages.micOn : messages.micOff
+    voiceToggle.setAttribute('aria-label', label)
+    voiceToggle.title = label
+  }
+
   function renderVoiceButton() {
-    voiceToggle.classList.toggle('active', pinned)
-    voiceToggle.classList.toggle('speech', pinned && voiceSpeech)
-    voiceToggle.setAttribute('aria-pressed', String(pinned))
+    applyMicButtonText()
+    if (voiceToggle === null) return
+    const listening = micEnabled && (voiceMode === 'command' || voiceMode === 'interject')
+    voiceToggle.classList.toggle('speech', listening && voiceSpeech)
+  }
+
+  /** Apply a microphone listening state (local click or host mic-state) and refresh the UI. */
+  function applyMicState(enabled) {
+    micEnabled = enabled === true
+    if (!micEnabled) {
+      voiceSpeech = false
+      voiceLevel = 0
+    }
+    renderVoiceButton()
+    renderVoiceMeter()
+  }
+
+  function toggleMic() {
+    const next = !micEnabled
+    applyMicState(next)
+    if (typeof api?.send === 'function') api.send({ type: 'set-mic', enabled: next })
   }
 
   function reportPinned() {
@@ -902,7 +991,9 @@ function main() {
     const payload = composeSend(text.trim(), attachedSelection)
     setAttachedSelection('')
     pinToLatest()
-    api.send(payload)
+    api.send({ type: 'prompt', text: payload })
+    // A voice prompt is a local interaction: show its turn (external/phone-synced turns never do).
+    void showWorkPanel()
   }
 
   function draftOverflows() {
@@ -1829,6 +1920,29 @@ function main() {
     return String(text).split('\n').find((line) => line.trim() !== '') ?? ''
   }
 
+  /** Readable attachment cards under a user bubble (metadata only; no remote fetch). */
+  function renderUserAttachments(node, attachments) {
+    const row = node.querySelector('.user-attachments')
+    if (row === null) return
+    const list = Array.isArray(attachments)
+      ? attachments.filter((item) => item !== null && typeof item === 'object' && typeof item.name === 'string' && item.name !== '')
+      : []
+    row.replaceChildren()
+    row.hidden = list.length === 0
+    for (const item of list) {
+      const chip = document.createElement('span')
+      const image = item.kind === 'image'
+      chip.className = 'user-attachment'
+      chip.dataset.kind = image ? 'image' : 'file'
+      const size = typeof item.bytes === 'number' && Number.isFinite(item.bytes) && item.bytes > 0
+        ? ` · ${formatByteSize(item.bytes)}`
+        : ''
+      chip.textContent = `${image ? messages.attachImage : messages.attachFile} · ${item.name}${size}`
+      chip.title = chip.textContent
+      row.append(chip)
+    }
+  }
+
   function upsertBlock(block) {
     if (typeof block?.key !== 'string' || typeof block.text !== 'string') return
     blockData.set(block.key, block)
@@ -1843,7 +1957,10 @@ function main() {
         const actions = document.createElement('div')
         actions.className = 'user-actions'
         actions.append(messageCopyButton(() => bubble.textContent ?? ''))
-        node.append(bubble, actions)
+        const files = document.createElement('div')
+        files.className = 'user-attachments'
+        files.hidden = true
+        node.append(bubble, files, actions)
       } else if (block.kind === 'notice') {
         node = document.createElement('article')
         node.className = 'block'
@@ -1893,7 +2010,13 @@ function main() {
     // A folded turn keeps only the final answer visible (Harness turn-process fold).
     node.toggleAttribute('data-response', block.response === true)
     if (block.kind === 'user') {
-      node.querySelector('.user-bubble').textContent = block.text
+      const bubble = node.querySelector('.user-bubble')
+      if (bubble !== null) {
+        const files = Array.isArray(block.attachments) ? block.attachments : []
+        bubble.textContent = block.text
+        bubble.hidden = block.text === '' && files.length > 0
+      }
+      renderUserAttachments(node, block.attachments)
     } else if (block.kind === 'notice') {
       // Settled at creation; nothing per-update.
     } else if (block.kind === 'reasoning') {
@@ -2475,13 +2598,14 @@ function main() {
   ball.addEventListener('pointercancel', () => { void finishGesture() })
   ball.addEventListener('lostpointercapture', () => { void finishGesture() })
 
-  voiceToggle.addEventListener('click', async (event) => {
-    event.preventDefault()
-    event.stopPropagation()
-    assignPinned(!pinned)
-    if (pinned) await setExpanded(true)
-    else if (!pointerInside) scheduleCollapse()
-  })
+  if (voiceToggle !== null) {
+    voiceToggle.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      // Listening switch only: toggles the microphone (wake/VAD/ASR), never TTS or the ball pin.
+      toggleMic()
+    })
+  }
 
   dockTab.addEventListener('pointerdown', (event) => {
     if (!isPrimaryButton(event)) return
@@ -2591,15 +2715,463 @@ function main() {
     else showTccGate(tccStatus)
   }
 
+  /** The socket prompt frame: attachments only appear when something is queued. */
+  function promptWire(text, entries, clientId) {
+    const rows = Array.isArray(entries) ? entries.map(wireAttachment) : []
+    return {
+      type: 'prompt',
+      text,
+      ...(typeof clientId === 'string' && clientId !== '' ? { clientId } : {}),
+      ...(rows.length > 0 ? { attachments: rows } : {}),
+    }
+  }
+
+  function syncAttachmentTray() {
+    if (attachmentTray === null) return
+    const hasItems = pendingAttachments.length > 0
+    if (attachmentStrip !== null) attachmentStrip.hidden = !hasItems
+    const hasError = attachmentError !== null && attachmentError.hidden === false && attachmentError.textContent !== ''
+    attachmentTray.hidden = !hasItems && !hasError
+  }
+
+  function showAttachmentError(text) {
+    if (attachmentError === null) return
+    attachmentError.textContent = text
+    attachmentError.hidden = false
+    syncAttachmentTray()
+  }
+
+  function clearAttachmentError() {
+    if (attachmentError === null) return
+    attachmentError.textContent = ''
+    attachmentError.hidden = true
+    syncAttachmentTray()
+  }
+
+  function releaseAttachmentPreview(entry) {
+    if (entry?.previewRevoke !== true || typeof entry.previewUrl !== 'string') return
+    if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return
+    try {
+      URL.revokeObjectURL(entry.previewUrl)
+    } catch {
+      // The object URL was already released.
+    }
+  }
+
+  function renderAttachmentStrip() {
+    if (attachmentStrip === null) {
+      syncAttachmentTray()
+      return
+    }
+    attachmentStrip.replaceChildren()
+    for (const entry of pendingAttachments) {
+      const chip = document.createElement('div')
+      chip.className = 'attachment-chip'
+      chip.dataset.kind = entry.kind
+      chip.setAttribute('role', 'listitem')
+      chip.title = entry.name
+      if (entry.kind === 'image' && typeof entry.previewUrl === 'string' && entry.previewUrl !== '') {
+        const thumb = document.createElement('img')
+        thumb.src = entry.previewUrl
+        thumb.alt = entry.name
+        thumb.draggable = false
+        chip.append(thumb)
+      } else {
+        const mark = document.createElement('span')
+        mark.className = 'attachment-chip-icon'
+        mark.textContent = '\ud83d\udcce'
+        mark.setAttribute('aria-hidden', 'true')
+        chip.append(mark)
+      }
+      const name = document.createElement('span')
+      name.className = 'attachment-chip-name'
+      name.textContent = entry.name
+      const size = document.createElement('span')
+      size.className = 'attachment-chip-size'
+      size.textContent = formatByteSize(entry.bytes)
+      const remove = document.createElement('button')
+      remove.type = 'button'
+      remove.className = 'attachment-chip-remove'
+      remove.textContent = '\u00d7'
+      const removeLabel = messages.attachRemove.replaceAll('{name}', entry.name)
+      remove.title = removeLabel
+      remove.setAttribute('aria-label', removeLabel)
+      remove.addEventListener('click', (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        removeAttachment(entry.id)
+      })
+      chip.append(name, size, remove)
+      attachmentStrip.append(chip)
+    }
+    syncAttachmentTray()
+  }
+
+  function removeAttachment(id) {
+    const index = pendingAttachments.findIndex((entry) => entry.id === id)
+    if (index < 0) return
+    const removed = pendingAttachments.splice(index, 1)[0]
+    if (removed !== undefined) releaseAttachmentPreview(removed)
+    if (pendingAttachments.length === 0) clearAttachmentError()
+    renderAttachmentStrip()
+  }
+
+  function clearPendingAttachments() {
+    for (const entry of pendingAttachments) releaseAttachmentPreview(entry)
+    pendingAttachments = []
+    clearAttachmentError()
+    renderAttachmentStrip()
+  }
+
+  /** Complete wire-ready snapshot kept until the host acknowledges this prompt. */
+  function snapshotPromptAttachments(entries) {
+    return entries.map((entry) => ({
+      kind: entry.kind,
+      name: entry.name,
+      mediaType: entry.mediaType,
+      dataBase64: entry.dataBase64,
+      bytes: entry.bytes,
+      ...(entry.kind === 'image' && entry.sourceFile !== null && typeof entry.sourceFile === 'object'
+        ? { sourceFile: entry.sourceFile } : {}),
+    }))
+  }
+
+  /** Recreate the thumbnail URL for one restored item; old URLs are never reused after revocation. */
+  function rebuildPromptAttachment(snapshot) {
+    const id = ++attachmentSeq
+    const kind = snapshot.kind === 'image' ? 'image' : 'file'
+    let previewUrl
+    let previewRevoke = false
+    if (kind === 'image') {
+      if (snapshot.sourceFile !== null && typeof snapshot.sourceFile === 'object'
+        && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        try {
+          previewUrl = URL.createObjectURL(snapshot.sourceFile)
+          previewRevoke = true
+        } catch {
+          previewUrl = undefined
+        }
+      }
+      if (typeof previewUrl !== 'string' || previewUrl === '') {
+        const mediaType = typeof snapshot.mediaType === 'string' && snapshot.mediaType.startsWith('image/')
+          ? snapshot.mediaType : 'image/png'
+        previewUrl = `data:${mediaType};base64,${snapshot.dataBase64}`
+      }
+    }
+    return {
+      id, kind, name: snapshot.name, mediaType: snapshot.mediaType, dataBase64: snapshot.dataBase64,
+      bytes: snapshot.bytes, previewUrl, previewRevoke,
+      ...(snapshot.sourceFile !== null && typeof snapshot.sourceFile === 'object'
+        ? { sourceFile: snapshot.sourceFile } : {}),
+    }
+  }
+
+  /** Add only the saved attachments that still fit (deduplicated, count/total capped). */
+  function restorePromptAttachments(saved) {
+    const accepted = selectRestorableAttachments(pendingAttachments, saved)
+    for (const snapshot of accepted) pendingAttachments.push(rebuildPromptAttachment(snapshot))
+    if (accepted.length > 0) renderAttachmentStrip()
+  }
+
+  /** ok retires the snapshot; refusal merges the old draft with any new text and restores files. */
+  function handlePromptAck(payload) {
+    if (payload === null || typeof payload !== 'object' || typeof payload.clientId !== 'string') return
+    const record = unackedPrompts.get(payload.clientId)
+    if (payload.ok === true) {
+      unackedPrompts.delete(payload.clientId)
+      return
+    }
+    if (record === undefined) return
+    unackedPrompts.delete(payload.clientId)
+    const current = promptText(prompt)
+    const merged = restoreDraftText(current, record.text)
+    if (merged !== current) {
+      prompt.textContent = merged
+      prompt.classList.toggle('prompt-empty', merged.trim() === '')
+      syncComposerHeight()
+    }
+    restorePromptAttachments(record.items)
+    const reason = typeof payload.message === 'string' && payload.message.trim() !== '' ? payload.message.trim() : messages.promptRejected
+    showAttachmentError(`${reason}${messages.promptReturned}`)
+    if (typeof prompt.focus === 'function') prompt.focus()
+  }
+
+  /** Cap checks for one decoded entry; returns the user-facing failure or null when queued. */
+  function pushAttachment(entry) {
+    if (pendingAttachments.length >= MAX_ATTACHMENT_COUNT) return messages.attachLimit
+    if (entry.bytes > MAX_ATTACHMENT_BYTES) return messages.attachTooLarge.replaceAll('{name}', entry.name)
+    if (entry.bytes <= 0) return messages.attachEmpty.replaceAll('{name}', entry.name)
+    if (attachmentTotalBytes(pendingAttachments) + entry.bytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+      return messages.attachTotal.replaceAll('{name}', entry.name)
+    }
+    pendingAttachments.push(entry)
+    return null
+  }
+
+  function readFileDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+      reader.onerror = () => reject(reader.error ?? new Error('read failed'))
+      reader.readAsDataURL(file)
+    })
+  }
+
+  /** Drop / paste / picker files: decode each file in turn and queue the valid ones. */
+  async function addFilesFromObjects(fileList, { clipboard = false } = {}) {
+    const files = Array.from(fileList ?? []).filter((file) => file !== null && typeof file === 'object')
+    if (files.length === 0) return
+    const errors = []
+    const stamp = new Date()
+    let generated = 0
+    for (const file of files) {
+      const rawName = typeof file.name === 'string' ? file.name : ''
+      const guessType = typeof file.type === 'string' ? file.type : ''
+      let name = rawName
+      if (clipboard) {
+        name = clipboardAttachmentName(rawName, guessType || mediaTypeFor(rawName, ''), stamp, generated)
+        if (name !== rawName) generated += 1
+      } else if (name.trim() === '') {
+        name = clipboardAttachmentName('', guessType, stamp, generated)
+        generated += 1
+      }
+      const size = typeof file.size === 'number' ? file.size : 0
+      if (size <= 0) {
+        errors.push(messages.attachEmpty.replaceAll('{name}', name))
+        continue
+      }
+      if (size > MAX_ATTACHMENT_BYTES) {
+        errors.push(messages.attachTooLarge.replaceAll('{name}', name))
+        continue
+      }
+      if (attachmentTotalBytes(pendingAttachments) + size > MAX_ATTACHMENT_TOTAL_BYTES) {
+        errors.push(messages.attachTotal.replaceAll('{name}', name))
+        continue
+      }
+      if (pendingAttachments.length >= MAX_ATTACHMENT_COUNT) {
+        errors.push(messages.attachLimit)
+        break
+      }
+      let dataUrl
+      try {
+        dataUrl = await readFileDataUrl(file)
+      } catch {
+        errors.push(messages.attachReadFailed)
+        continue
+      }
+      const parsed = splitDataUrl(dataUrl)
+      if (parsed === null) {
+        errors.push(messages.attachReadFailed)
+        continue
+      }
+      const mediaType = mediaTypeFor(name, guessType !== '' ? guessType : parsed.mediaType)
+      const dataBase64 = parsed.dataBase64
+      const bytes = decodedBase64Bytes(dataBase64)
+      if (bytes <= 0) {
+        errors.push(messages.attachEmpty.replaceAll('{name}', name))
+        continue
+      }
+      if (bytes > MAX_ATTACHMENT_BYTES) {
+        errors.push(messages.attachTooLarge.replaceAll('{name}', name))
+        continue
+      }
+      if (attachmentTotalBytes(pendingAttachments) + bytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+        errors.push(messages.attachTotal.replaceAll('{name}', name))
+        continue
+      }
+      if (pendingAttachments.length >= MAX_ATTACHMENT_COUNT) {
+        errors.push(messages.attachLimit)
+        break
+      }
+      const kind = attachmentKind(mediaType, name)
+      let previewUrl
+      let previewRevoke = false
+      if (kind === 'image' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        try {
+          previewUrl = URL.createObjectURL(file)
+          previewRevoke = true
+        } catch {
+          previewUrl = undefined
+        }
+      }
+      pendingAttachments.push({
+        id: ++attachmentSeq, kind, name, mediaType, dataBase64, bytes, previewUrl, previewRevoke,
+        ...(kind === 'image' ? { sourceFile: file } : {}),
+      })
+    }
+    if (errors.length > 0) showAttachmentError(errors.join(' '))
+    else clearAttachmentError()
+    renderAttachmentStrip()
+  }
+
+  /** Merge main-process read results (picker or local path) into the queue. */
+  function pushResolvedResult(result, errors) {
+    const rawList = Array.isArray(result?.attachments) ? result.attachments : []
+    for (const raw of rawList) {
+      const entry = normalizeResolvedAttachment(raw, attachmentSeq + 1)
+      if (entry === null) {
+        errors.push(messages.attachReadFailed)
+        continue
+      }
+      const failure = pushAttachment(entry)
+      if (failure === null) attachmentSeq += 1
+      else errors.push(failure)
+    }
+    const remoteErrors = Array.isArray(result?.errors) ? result.errors : []
+    for (const item of remoteErrors) {
+      const name = typeof item?.name === 'string' && item.name !== '' ? item.name : ''
+      if (item?.reason === 'too-large') errors.push(messages.attachTooLarge.replaceAll('{name}', name))
+      else if (item?.reason === 'empty') errors.push(messages.attachEmpty.replaceAll('{name}', name))
+      else if (item?.reason === 'too-many') errors.push(messages.attachLimit)
+      else errors.push(messages.attachReadFailed)
+    }
+  }
+
+  async function chooseAttachments() {
+    if (typeof api?.pickAttachments !== 'function') return
+    pinBall()
+    let result
+    try {
+      result = await api.pickAttachments()
+    } catch {
+      showAttachmentError(messages.attachReadFailed)
+      return
+    }
+    if (pageClosed()) return
+    const errors = []
+    pushResolvedResult(result, errors)
+    if (errors.length > 0) showAttachmentError(errors.join(' '))
+    else clearAttachmentError()
+    renderAttachmentStrip()
+    if (typeof prompt.focus === 'function') prompt.focus()
+  }
+
+  async function pasteLocalPaths(rawText, paths) {
+    let result
+    try {
+      result = await api.readLocalPaths(paths)
+    } catch {
+      if (!pageClosed()) {
+        insertPlainText(prompt, rawText)
+        syncComposerHeight()
+      }
+      return
+    }
+    if (pageClosed()) return
+    const errors = []
+    pushResolvedResult(result, errors)
+    const unresolved = Array.isArray(result?.unresolved) ? result.unresolved.filter((item) => typeof item === 'string' && item !== '') : []
+    if (unresolved.length > 0) {
+      insertPlainText(prompt, unresolved.join('\n'))
+      syncComposerHeight()
+    }
+    if (errors.length > 0) showAttachmentError(errors.join(' '))
+    else clearAttachmentError()
+    renderAttachmentStrip()
+  }
+
+  function clipboardFiles(data) {
+    const files = []
+    const seen = new Set()
+    if (data?.items) {
+      for (const item of data.items) {
+        if (item?.kind !== 'file' || typeof item.getAsFile !== 'function') continue
+        const file = item.getAsFile()
+        if (file !== null && file !== undefined && !seen.has(file)) {
+          seen.add(file)
+          files.push(file)
+        }
+      }
+    }
+    if (files.length === 0 && data?.files) {
+      for (const file of data.files) {
+        if (file !== null && file !== undefined && !seen.has(file)) {
+          seen.add(file)
+          files.push(file)
+        }
+      }
+    }
+    return files
+  }
+
+  function hasFileDrag(event) {
+    const types = event?.dataTransfer?.types
+    if (types === undefined || types === null) return false
+    try {
+      for (const type of types) if (type === 'Files') return true
+    } catch {
+      return false
+    }
+    return false
+  }
+
+  function showDropOverlay(show) {
+    if (dropOverlay === null) return
+    dropOverlay.hidden = !show
+  }
+
+  if (attachButton !== null) {
+    attachButton.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      void chooseAttachments()
+    })
+  }
+  if (panel !== null) {
+    panel.addEventListener('dragenter', (event) => {
+      if (!hasFileDrag(event)) return
+      event.preventDefault()
+      dropDepth += 1
+      showDropOverlay(true)
+    })
+    panel.addEventListener('dragover', (event) => {
+      if (!hasFileDrag(event)) return
+      event.preventDefault()
+      if (event.dataTransfer !== null && event.dataTransfer !== undefined) event.dataTransfer.dropEffect = 'copy'
+      showDropOverlay(true)
+    })
+    panel.addEventListener('dragleave', (event) => {
+      if (!hasFileDrag(event)) return
+      dropDepth = Math.max(0, dropDepth - 1)
+      if (dropDepth === 0) showDropOverlay(false)
+    })
+    panel.addEventListener('drop', (event) => {
+      const dt = event.dataTransfer
+      if (!hasFileDrag(event) && !(dt?.files && dt.files.length > 0)) return
+      event.preventDefault()
+      event.stopPropagation()
+      dropDepth = 0
+      showDropOverlay(false)
+      if (dt?.files && dt.files.length > 0) void addFilesFromObjects(dt.files)
+    })
+  }
+  window.addEventListener('dragover', (event) => {
+    if (hasFileDrag(event)) event.preventDefault()
+  })
+  window.addEventListener('drop', (event) => {
+    const files = event.dataTransfer?.files
+    if (!hasFileDrag(event) && !(files && files.length > 0)) return
+    event.preventDefault()
+    dropDepth = 0
+    showDropOverlay(false)
+    // Drops onto the ball itself (outside #panel) still become attachments; the panel's own
+    // handler stops propagation so a drop inside the panel is never queued twice.
+    if (files && files.length > 0) void addFilesFromObjects(files)
+  })
+
   composer.addEventListener('submit', (event) => {
     event.preventDefault()
     void submitComposer()
   })
   async function submitComposer() {
     const text = promptText(prompt).trim()
-    if (text === '') return
+    if (text === '' && pendingAttachments.length === 0) return
     if (text.length > PROMPT_LIMIT) {
       status.textContent = messages.tooLong
+      return
+    }
+    if (attachmentTotalBytes(pendingAttachments) > MAX_ATTACHMENT_TOTAL_BYTES) {
+      showAttachmentError(messages.attachTotalSend)
       return
     }
     const ready = await refreshTccGate({ forceShow: true })
@@ -2607,13 +3179,30 @@ function main() {
       await setExpanded(true)
       return
     }
-    const payload = composeSend(text, attachedSelection)
+    // The permission gate is async: re-check the queue before consuming the draft.
+    if (attachmentTotalBytes(pendingAttachments) > MAX_ATTACHMENT_TOTAL_BYTES) {
+      showAttachmentError(messages.attachTotalSend)
+      return
+    }
+    const clientId = `pc-${Date.now().toString(36)}-${(++promptClientSeq).toString(36)}`
+    const savedItems = snapshotPromptAttachments(pendingAttachments)
+    const outgoing = composeSend(text, attachedSelection)
+    const frame = promptWire(outgoing, pendingAttachments, clientId)
+    while (unackedPrompts.size >= MAX_UNACKED_PROMPTS) {
+      const oldest = unackedPrompts.keys().next().value
+      if (typeof oldest !== 'string') break
+      unackedPrompts.delete(oldest)
+    }
+    unackedPrompts.set(clientId, { text: outgoing, items: savedItems })
     clearPrompt()
     setAttachedSelection('')
     setHistoryOpen(false)
     setPermissionOpen(false)
     pinToLatest()
-    api.send(payload)
+    api.send(frame)
+    clearPendingAttachments()
+    // Local send: keep the panel visible for the turn it starts.
+    void showWorkPanel()
   }
   prompt.addEventListener('input', () => {
     syncComposerHeight()
@@ -2627,8 +3216,25 @@ function main() {
     else composer.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
   })
   prompt.addEventListener('paste', (event) => {
+    const data = event.clipboardData
+    const files = clipboardFiles(data)
+    if (files.length > 0) {
+      event.preventDefault()
+      // Screenshots and copied files become attachments, never stray text in the draft.
+      void addFilesFromObjects(files, { clipboard: true })
+      if (typeof api.reportActivity === 'function') api.reportActivity()
+      return
+    }
+    const text = data?.getData('text/plain') ?? ''
+    const paths = parseLocalPaths(text)
+    if (paths !== null && typeof api.readLocalPaths === 'function') {
+      event.preventDefault()
+      void pasteLocalPaths(text, paths)
+      if (typeof api.reportActivity === 'function') api.reportActivity()
+      return
+    }
     event.preventDefault()
-    insertPlainText(prompt, event.clipboardData?.getData('text/plain') ?? '')
+    insertPlainText(prompt, text)
     syncComposerHeight()
     if (typeof api.reportActivity === 'function') api.reportActivity()
   })
@@ -2767,6 +3373,10 @@ function main() {
     if (next === 'off') voiceSpeech = false
     voiceMode = next
     renderVoiceMeter()
+    renderVoiceButton()
+  })
+  api.onMicState?.((enabled) => {
+    applyMicState(enabled === true)
   })
   api.onVoiceLevel?.((level) => {
     if (typeof level !== 'number' || !Number.isFinite(level)) return
@@ -2777,8 +3387,10 @@ function main() {
   api.onVoiceSpeech?.((open) => {
     voiceSpeech = open === true
     renderVoiceMeter()
+    renderVoiceButton()
   })
   api.onVoicePrompt?.((text) => { void acceptVoicePrompt(text) })
+  api.onPromptAck?.((payload) => { handlePromptAck(payload) })
   api.onAttach((text) => {
     if (typeof text !== 'string' || text === '') return
     void setExpanded(true).then(() => {

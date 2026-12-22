@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
@@ -86,8 +86,11 @@ describe('model defaults', () => {
     assert.deepEqual(refreshed.catalog.groups.map((group) => group.id), ['deepseek-official', 'deepseek-account'])
     assert.equal(refreshed.changed, true)
     assert.deepEqual(store.models(), { overlay: flash, background: flash })
+    // Following the default is memory-only: it must not create a persistent pin.
+    assert.equal(existsSync(join(store.dir, 'orb-agent-models.json')), false)
     // The same answer again is not a move: a live session must not re-select.
     assert.equal((await refreshModelFallback(source, store)).changed, false)
+    assert.equal(existsSync(join(store.dir, 'orb-agent-models.json')), false)
   })
 
   it('leaves the store alone when the catalog read fails', async () => {
@@ -118,5 +121,22 @@ describe('model defaults', () => {
     assert.deepEqual(store.models(), { overlay: flash, background: flash })
     assert.ok(Date.now() - started < 1_000, 'the bounded read returns promptly')
     assert.equal(catalogCalls, 1)
+  })
+
+  it('keeps an explicit pin when the catalog fallback later moves, without adding the other track', async () => {
+    const store = new ProfileStore(profile())
+    const pinned = { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+    store.setOverlay(pinned)
+    const before = readFileSync(join(store.dir, 'orb-agent-models.json'), 'utf8')
+    const source = {
+      get: (name: string) => name === 'modelController' ? { catalog: async () => ({ groups: [official, account] }) } : undefined,
+      agentDefaultModel: { currentSelection: () => flash },
+    }
+    const refreshed = await refreshModelFallback(source, store)
+    assert.equal(refreshed.changed, true)
+    assert.deepEqual(store.models().overlay, pinned)
+    assert.deepEqual(store.models().background, flash)
+    assert.equal(readFileSync(join(store.dir, 'orb-agent-models.json'), 'utf8'), before)
+    assert.deepEqual(JSON.parse(before), { overlay: pinned })
   })
 })

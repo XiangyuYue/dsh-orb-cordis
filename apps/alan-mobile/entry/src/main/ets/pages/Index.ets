@@ -1,8 +1,9 @@
 import { common, wantConstant } from '@kit.AbilityKit'
 import { KeyboardAvoidMode as UiKeyboardAvoidMode } from '@kit.ArkUI'
 import { util } from '@kit.ArkTS'
-import { BusinessError } from '@kit.BasicServicesKit'
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit'
+import { ChatCacheStore, MAX_DRAFT_CHARS, MAX_OUTBOX_ITEMS, OutboxItem } from '../mobile/ChatCacheStore'
 import { ConnectionStore } from '../mobile/ConnectionStore'
 import { BlockAttachment, MobileBlock, OrbClient, ServerEvent, VoiceAudioClip } from '../mobile/OrbClient'
 import { VoicePlayer } from '../mobile/VoicePlayer'
@@ -27,6 +28,16 @@ interface TrayItem {
   mediaType: string
   uri: string
   size: number
+}
+
+/** The local record behind one optimistic bubble, used for retry and block-drop recovery. */
+interface OutgoingDraft {
+  key: string
+  clientId: string
+  text: string
+  tray: TrayItem[]
+  mode: string
+  serverKey: string
 }
 
 /** Palette: one near-black text colour, one gray surface, one indigo accent. */
@@ -81,7 +92,9 @@ struct Index {
   @State private sessionId: string = ''
   @State private connection: string = '未连接'
   @State private connectionDetail: string = ''
+  @State private lastFailure: string = ''
   @State private notice: string = ''
+  @State private statusToast: string = ''
   @State private draft: string = ''
   @State private running: boolean = false
   @State private messages: MobileBlock[] = []
@@ -90,6 +103,9 @@ struct Index {
   @State private tray: TrayItem[] = []
   @State private attachOpen: boolean = false
   @State private uploading: boolean = false
+  @State private settingsOpen: boolean = false
+  @State private outboxCount: number = 0
+  @State private showJump: boolean = false
   /** Downloaded photo paths per attachment id; a new Map is assigned so the bubble redraws. */
   @State private thumbs: Map<string, string> = new Map()
   /** Attachment id → why its preview could not be fetched, so the bubble shows a reason. */
@@ -97,17 +113,35 @@ struct Index {
   /** Whether the attachment overlay is on screen; the flag and `preview` move together. */
   @State private previewOpen: boolean = false
   @State private preview: PreviewItem = EMPTY_PREVIEW
-  @StorageLink('appForeground') appForeground: boolean = true
+  @StorageLink('appForeground') @Watch('onForegroundChanged') appForeground: boolean = true
   private readonly scroller: Scroller = new Scroller()
   private connectionStore: ConnectionStore | null = null
+  private cacheStore: ChatCacheStore | null = null
+  /** One client owns the whole candidate race; its activeEndpoint feeds uploads and audio. */
   private client: OrbClient | null = null
   private voicePlayer: VoicePlayer | null = null
   private thumbCache: ThumbCache | null = null
-  /** Addresses to try in order; the fallback is only attempted when the first one fails. */
-  private candidates: string[] = []
-  private candidateIndex: number = 0
-  private activeTarget: string = ''
-  private attemptGeneration: number = 0
+  private outbox: OutboxItem[] = []
+  private readonly outgoing: Map<string, OutgoingDraft> = new Map()
+  private readonly serverOutgoing: Map<string, string> = new Map()
+  /** clientId -> optimistic bubble key (and original text); oldest entries are evicted at 10. */
+  private readonly pendingInterjects: Map<string, string> = new Map()
+  /** Outcomes already applied once, so late error/block-drop frames cannot restore twice. */
+  private readonly handledFailureClients: Set<string> = new Set()
+  private readonly handledDropKeys: Set<string> = new Set()
+  /** clientId -> server user keys known BEFORE its socket send. Never persisted across restart. */
+  private readonly sendBaselines: Map<string, string[]> = new Map()
+  private saveMessagesTimer: number = -1
+  private saveDraftTimer: number = -1
+  private statusTimer: number = -1
+  private sessionSyncTimer: number = -1
+  private lastStatusAt: number = 0
+  private lastStatusText: string = ''
+  private stickToBottom: boolean = true
+  private firstShow: boolean = true
+  private initialHelloHandled: boolean = false
+  private flushingOutbox: boolean = false
+  private diagnosing: boolean = false
 
   aboutToAppear(): void {
     // OFFSET (the default) slides the whole page up behind the keyboard, which hides the header and the
@@ -120,6 +154,15 @@ struct Index {
     this.fallback = saved.fallback
     this.token = saved.token
     this.configured = saved.configured
+    this.cacheStore = new ChatCacheStore(context)
+    // Restore local memory BEFORE starting any network work: a cold launch in flight mode must
+    // paint the last conversation immediately instead of waiting for a socket that may never open.
+    this.outbox = this.cacheStore.loadOutbox()
+    this.outboxCount = this.outbox.length
+    const lastSession = this.cacheStore.getLastSessionId()
+    this.sessionId = lastSession
+    this.messages = this.withOutboxBlocks(this.cacheStore.loadMessages(lastSession), lastSession)
+    this.draft = this.cacheStore.loadDraft(lastSession)
     const first = saved.endpoint.trim() !== '' ? saved.endpoint : saved.fallback
     this.voicePlayer = new VoicePlayer(context, first, saved.token, {
       onPlaying: (playing: boolean) => { this.voicePlaying = playing },
@@ -131,10 +174,39 @@ struct Index {
 
   onPageShow(): void {
     clearReplyNotification()
-    if (this.configured && (this.client === null || !this.client.isConnected())) this.connect()
+    if (this.firstShow) {
+      this.firstShow = false
+      if (this.messages.length > 0) {
+        this.stickToBottom = true
+        this.scrollToBottom(true)
+      }
+    }
+    if (!this.configured) return
+    if (this.client === null) {
+      this.connect()
+      return
+    }
+    if (!this.client.isConnected() && !this.client.isConnecting()) this.client.reconnectNow()
+  }
+
+  onForegroundChanged(): void {
+    if (!this.appForeground) {
+      this.flushLocalNow()
+      return
+    }
+    if (this.configured && this.client !== null && !this.client.isConnected()) this.client.reconnectNow()
   }
 
   aboutToDisappear(): void {
+    if (this.saveMessagesTimer >= 0) clearTimeout(this.saveMessagesTimer)
+    if (this.saveDraftTimer >= 0) clearTimeout(this.saveDraftTimer)
+    if (this.statusTimer >= 0) clearTimeout(this.statusTimer)
+    if (this.sessionSyncTimer >= 0) clearTimeout(this.sessionSyncTimer)
+    this.saveMessagesTimer = -1
+    this.saveDraftTimer = -1
+    this.statusTimer = -1
+    this.sessionSyncTimer = -1
+    this.flushLocalNow()
     this.client?.stop()
     this.voicePlayer?.destroy()
   }
@@ -151,121 +223,454 @@ struct Index {
     return value
   }
 
-  private connect(): void {
-    this.client?.stop()
-    this.attemptGeneration += 1
-    this.notice = ''
-    const candidates: string[] = []
-    for (const raw of [this.endpoint, this.fallback]) {
-      const value = raw.trim()
-      if (value !== '' && !candidates.includes(value)) candidates.push(value)
+  /** lastGood → primary → fallback, deduplicated; lastGood only wins when still configured. */
+  private buildCandidates(): string[] {
+    const list: string[] = []
+    const primary = this.endpoint.trim()
+    const fallback = this.fallback.trim()
+    const lastGood = this.cacheStore === null ? '' : this.cacheStore.getLastGoodEndpoint()
+    // Only prefer lastGood while it is still one of the configured addresses; a user who edits
+    // the address must not keep racing an obsolete endpoint first.
+    if (lastGood !== '' && (lastGood === primary || lastGood === fallback)) list.push(lastGood)
+    for (const raw of [primary, fallback]) {
+      if (raw !== '' && !list.includes(raw)) list.push(raw)
     }
-    this.candidates = candidates
-    this.candidateIndex = 0
-    if (candidates.length === 0) {
+    return list
+  }
+
+  private connect(): void {
+    this.notice = ''
+    this.lastFailure = ''
+    this.connectionDetail = ''
+    const candidates = this.buildCandidates()
+    const token = this.token.trim()
+    if (candidates.length === 0 || token === '') {
       this.connection = '未配置'
-      this.connectionDetail = ''
       return
     }
-    this.openCandidate(this.attemptGeneration)
+    if (this.client === null) {
+      this.client = new OrbClient(candidates, token, {
+        onEvent: (event: ServerEvent) => { this.handleEvent(event) },
+        onState: (state: string, detail: string) => { this.onClientState(state, detail) }
+      })
+      this.client.start()
+      return
+    }
+    this.client.stop()
+    this.client.configure(candidates, token)
+    this.client.start()
   }
 
-  /** Start the client for the current candidate; a failed attempt hands over to the next one. */
-  private openCandidate(generation: number): void {
-    const target = this.candidates[this.candidateIndex]
-    if (target === undefined) return
-    this.client?.stop()
-    this.voicePlayer?.configure(target, this.token)
-    this.thumbCache?.configure(target, this.token)
-    this.activeTarget = target
-    this.activeHost = Index.hostOf(target)
-    this.connection = '连接中'
-    this.connectionDetail = ''
-    const client = new OrbClient(target, this.token, {
-      onEvent: (event: ServerEvent) => {
-        if (generation === this.attemptGeneration) this.handleEvent(event)
-      },
-      onState: (state: string, detail: string) => this.onClientState(generation, state, detail)
-    })
-    this.client = client
-    client.start()
-  }
-
-  private onClientState(generation: number, state: string, detail: string): void {
-    if (generation !== this.attemptGeneration) return
-    this.connection = state
-    this.connectionDetail = detail
-    if (state === '连接失败') {
-      // The socket error alone says nothing useful; the probe names the cause in one sentence.
-      void this.diagnose(generation)
-      if (this.candidates.length > 1) {
-        // Give the other address a chance before the user has to think about it. A dropped
-        // connection that once worked retries the same address instead of silently moving.
-        const next = (this.candidateIndex + 1) % this.candidates.length
-        setTimeout((): void => {
-          if (generation !== this.attemptGeneration) return
-          if (this.connection === '已连接') return
-          this.candidateIndex = next
-          this.openCandidate(generation)
-        }, 1200)
+  private onClientState(state: string, detail: string): void {
+    if (state === '连接中') {
+      this.connection = '连接中'
+      this.activeHost = ''
+      if (detail !== '') {
+        this.connectionDetail = detail
+        this.lastFailure = detail
       }
+      return
+    }
+    if (state === '已连接') {
+      this.connection = '已连接'
+      this.connectionDetail = ''
+      this.lastFailure = ''
+      const active = this.client === null ? '' : this.client.activeEndpoint()
+      this.activeHost = active === '' ? '' : Index.hostOf(active)
+      if (active !== '') {
+        this.cacheStore?.setLastGoodEndpoint(active)
+        // Only the address that actually won the race is allowed to serve HTTP and audio.
+        this.voicePlayer?.configure(active, this.token)
+        this.thumbCache?.configure(active, this.token)
+      }
+      return
+    }
+    if (state === '连接失败' || state === '已断开') {
+      this.connection = state
+      this.activeHost = ''
+      // No live turn is visible while disconnected; this also lets the user queue a normal
+      // offline prompt instead of being stuck behind an interject button that cannot send.
+      this.running = false
+      if (detail !== '') {
+        this.connectionDetail = detail
+        this.lastFailure = detail
+      }
+      // The HTTP probe explains a bare socket failure asynchronously; it never blocks the race.
+      void this.diagnose()
+      return
+    }
+    if (state === '未配置' || state === '未连接') {
+      this.connection = state
+      this.activeHost = ''
+      this.running = false
+      if (detail !== '') this.connectionDetail = detail
+      return
+    }
+    if (state === '发送失败') {
+      this.markSendingFailed(`发送失败：${detail}`)
+      return
+    }
+    if (state === '尚未连接') {
+      this.notice = '尚未连接，稍后再试。'
+      return
+    }
+    if (state === '消息异常') {
+      this.notice = `消息异常：${detail}`
     }
   }
 
-  /** Name the cause once the socket gave up; the probe is what turns a bare failure into advice. */
-  private async diagnose(generation: number): Promise<void> {
-    const target = this.activeTarget
-    const reason = await explainFailure(target, this.token)
-    if (generation !== this.attemptGeneration || this.connection !== '连接失败') return
-    this.connectionDetail = reason
+  /** Name the cause once the socket gave up; probe every candidate but stay off the race path. */
+  private async diagnose(): Promise<void> {
+    if (this.diagnosing) return
+    const candidates = this.buildCandidates()
+    if (candidates.length === 0) return
+    this.diagnosing = true
+    try {
+      const lines: string[] = []
+      for (const target of candidates) {
+        if (this.client?.isConnected() === true) return
+        const reason = await explainFailure(target, this.token)
+        lines.push(`${Index.hostOf(target)}：${reason}`)
+      }
+      if (this.client?.isConnected() === true) return
+      this.lastFailure = lines.join('；')
+      if (this.connection === '连接失败' || this.connection === '已断开') this.connectionDetail = this.lastFailure
+    } finally {
+      this.diagnosing = false
+    }
+  }
+
+  private schedulePersistMessages(): void {
+    if (this.saveMessagesTimer >= 0) clearTimeout(this.saveMessagesTimer)
+    this.saveMessagesTimer = setTimeout(() => {
+      this.saveMessagesTimer = -1
+      this.cacheStore?.saveMessages(this.sessionId, this.messages)
+    }, 300)
+  }
+
+  private schedulePersistDraft(): void {
+    if (this.saveDraftTimer >= 0) clearTimeout(this.saveDraftTimer)
+    this.saveDraftTimer = setTimeout(() => {
+      this.saveDraftTimer = -1
+      this.cacheStore?.saveDraft(this.sessionId, this.draft)
+    }, 300)
+  }
+
+  private persistOutbox(): void {
+    let pending = 0
+    for (const item of this.outbox) { if (item.localState !== 'failed') pending += 1 }
+    this.outboxCount = pending
+    this.cacheStore?.saveOutbox(this.outbox)
+  }
+
+  private flushLocalNow(): void {
+    if (this.saveMessagesTimer >= 0) clearTimeout(this.saveMessagesTimer)
+    if (this.saveDraftTimer >= 0) clearTimeout(this.saveDraftTimer)
+    this.saveMessagesTimer = -1
+    this.saveDraftTimer = -1
+    this.cacheStore?.saveMessages(this.sessionId, this.messages)
+    this.cacheStore?.saveDraft(this.sessionId, this.draft)
+    this.cacheStore?.saveOutbox(this.outbox)
+  }
+
+  private onDraftChange(value: string): void {
+    if (value.length > MAX_DRAFT_CHARS) {
+      this.draft = value.substring(0, MAX_DRAFT_CHARS)
+      this.notice = `单条草稿最多保留 ${MAX_DRAFT_CHARS} 字，超出部分已截断。`
+    } else {
+      this.draft = value
+    }
+    this.schedulePersistDraft()
+  }
+
+  private updateMessages(next: MobileBlock[]): void {
+    this.messages = next
+    this.schedulePersistMessages()
+  }
+
+  private makeLocalId(): string {
+    return `local-${Date.now()}-${Math.floor(Math.random() * 1000000)}`
+  }
+
+  private outboxBlock(item: OutboxItem): MobileBlock {
+    return {
+      key: item.key,
+      kind: 'user',
+      text: item.text,
+      running: false,
+      localState: item.localState,
+      localAt: item.createdAt
+    }
+  }
+
+  private withOutboxBlocks(base: MobileBlock[], sessionId: string): MobileBlock[] {
+    const list = base.slice()
+    for (const item of this.outbox) {
+      if (item.sessionId !== '' && item.sessionId !== sessionId) continue
+      if (list.some((block: MobileBlock) => block.key === item.key)) continue
+      list.push(this.outboxBlock(item))
+    }
+    return list
+  }
+
+  private removeOutboxByClient(clientId: string, bubbleKey: string = ''): void {
+    const next = this.outbox.filter((item: OutboxItem) => item.clientId !== clientId && (bubbleKey === '' || item.key !== bubbleKey))
+    if (next.length === this.outbox.length) return
+    this.outbox = next
+    this.persistOutbox()
+  }
+
+  private markOutboxFailed(clientId: string): boolean {
+    const index = this.outbox.findIndex((item: OutboxItem) => item.clientId === clientId)
+    if (index < 0 || this.outbox[index].localState === 'failed') return false
+    const next = this.outbox.slice()
+    const old = next[index]
+    next[index] = {
+      key: old.key, clientId: old.clientId, sessionId: old.sessionId,
+      text: old.text, createdAt: old.createdAt, localState: 'failed'
+    }
+    this.outbox = next
+    this.persistOutbox()
+    return true
+  }
+
+  /** At 50 entries the oldest item not on a socket becomes a failed bubble (manual retry only). */
+  private enqueueOutbox(text: string): boolean {
+    let movedOldest = false
+    if (this.outbox.length >= MAX_OUTBOX_ITEMS) {
+      const oldestIndex = this.outbox.findIndex((item: OutboxItem) => item.localState !== 'sending')
+      if (oldestIndex < 0) {
+        this.notice = `待发队列已满（最多 ${MAX_OUTBOX_ITEMS} 条），消息正在发送中，当前草稿已保留，请稍后再试。`
+        return false
+      }
+      const overflow = this.outbox[oldestIndex]
+      const record = this.findOutgoingByClient(overflow.clientId)
+      const bubbleKey = record !== undefined && record.serverKey !== '' ? record.serverKey : overflow.key
+      const list = this.messages.slice()
+      const bubbleIndex = list.findIndex((item: MobileBlock) => item.key === bubbleKey && item.kind === 'user')
+      if (bubbleIndex >= 0) {
+        if (list[bubbleIndex].localState !== 'failed') {
+          list[bubbleIndex] = copyBlockWithState(list[bubbleIndex], 'failed', overflow.createdAt)
+          this.updateMessages(list)
+        }
+      } else {
+        list.push({
+          key: overflow.key, kind: 'user', text: overflow.text, running: false,
+          localState: 'failed', localAt: overflow.createdAt
+        })
+        this.updateMessages(list)
+      }
+      if (record !== undefined) {
+        if (record.serverKey !== '') this.serverOutgoing.delete(record.serverKey)
+        this.sendBaselines.delete(record.clientId)
+        this.outgoing.delete(record.key)
+      }
+      this.pendingInterjects.delete(overflow.clientId)
+      this.outbox = this.outbox.filter((item: OutboxItem) => item.clientId !== overflow.clientId)
+      this.persistOutbox()
+      movedOldest = true
+    }
+    const now = Date.now()
+    const key = this.makeLocalId()
+    const item: OutboxItem = {
+      key: key, clientId: this.makeLocalId(), sessionId: this.sessionId,
+      text: text, createdAt: now, localState: 'queued'
+    }
+    const next = this.outbox.slice()
+    next.push(item)
+    this.outbox = next
+    this.persistOutbox()
+    const block: MobileBlock = {
+      key: key, kind: 'user', text: text, running: false, localState: 'queued', localAt: now
+    }
+    const list = this.messages.slice()
+    list.push(block)
+    this.updateMessages(list)
+    this.notice = movedOldest
+      ? `待发队列已满：最早一条已转为“未发出 · 点按重试”；新消息已存，共 ${this.outbox.length} 条待发`
+      : `离线，已存 ${this.outbox.length} 条待发，连上自动发出`
+    this.stickToBottom = true
+    this.scrollToBottom(true)
+    return true
+  }
+
+  private captureServerUserKeys(): string[] {
+    const keys: string[] = []
+    for (const item of this.messages) {
+      if (item.kind === 'user' && item.localState === undefined && item.key !== '') keys.push(item.key)
+    }
+    return keys
+  }
+
+  private wasKnownBeforeSend(localKey: string, serverKey: string): boolean {
+    const record = this.outgoing.get(localKey)
+    if (record === undefined) return true
+    const baseline = this.sendBaselines.get(record.clientId)
+    // No snapshot means this client never authorised a send: never infer delivery from history.
+    if (baseline === undefined) return true
+    return baseline.includes(serverKey)
+  }
+
+  private findOutgoingByClient(clientId: string): OutgoingDraft | undefined {
+    const direct = this.outgoing.get(clientId)
+    if (direct !== undefined && direct.clientId === clientId) return direct
+    let found: OutgoingDraft | undefined = undefined
+    this.outgoing.forEach((record: OutgoingDraft) => {
+      if (found === undefined && record.clientId === clientId) found = record
+    })
+    return found
+  }
+
+  /** Queued items are never sent twice; accepted/matched sends stay sending until ack or block. */
+  private async flushOutbox(): Promise<void> {
+    if (this.flushingOutbox) return
+    this.flushingOutbox = true
+    try {
+      while (true) {
+        const client = this.client
+        if (client === null || !client.isConnected()) break
+        const index = this.outbox.findIndex((item: OutboxItem) =>
+          item.localState === 'queued' && (item.sessionId === '' || item.sessionId === this.sessionId))
+        if (index < 0) break
+        const queued = this.outbox[index]
+        const sending: OutboxItem = {
+          key: queued.key, clientId: queued.clientId, sessionId: queued.sessionId,
+          text: queued.text, createdAt: queued.createdAt, localState: 'sending'
+        }
+        // Mark BEFORE entering OrbClient, so a synchronous hello/reentrant flush cannot select it again.
+        const marked = this.outbox.slice()
+        marked[index] = sending
+        this.outbox = marked
+        this.persistOutbox()
+        const baseline = this.captureServerUserKeys()
+        this.sendBaselines.set(sending.clientId, baseline)
+        this.outgoing.set(sending.key, {
+          key: sending.key, clientId: sending.clientId, text: sending.text,
+          tray: [], mode: 'prompt', serverKey: ''
+        })
+        this.updateBlockState(sending.key, 'sending', Date.now())
+        const sent = client.sendPrompt(sending.text, [], sending.clientId)
+        if (!sent) {
+          this.sendBaselines.delete(sending.clientId)
+          let reverted = false
+          const current = this.outbox.slice()
+          for (let i = 0; i < current.length; i++) {
+            const item = current[i]
+            if (item.clientId === sending.clientId && item.localState === 'sending') {
+              current[i] = {
+                key: item.key, clientId: item.clientId, sessionId: item.sessionId,
+                text: item.text, createdAt: item.createdAt, localState: 'queued'
+              }
+              reverted = true
+              break
+            }
+          }
+          if (reverted) {
+            this.outbox = current
+            this.persistOutbox()
+            this.updateBlockState(sending.key, 'queued', sending.createdAt)
+            const record = this.outgoing.get(sending.key)
+            if (record !== undefined && record.clientId === sending.clientId) this.outgoing.delete(sending.key)
+          }
+          break
+        }
+        await delay(150)
+      }
+    } finally {
+      this.flushingOutbox = false
+    }
+  }
+
+  private matchesOutgoing(local: MobileBlock, serverText: string): boolean {
+    if (local.text === serverText) return true
+    const record = this.outgoing.get(local.key)
+    if (record === undefined) return false
+    if (record.text === serverText) return true
+    if (record.text !== '' && serverText.startsWith(`${record.text}\n`)) return true
+    if (record.text === '' && (serverText.startsWith('[图片] ') || serverText.startsWith('[文件] '))) return true
+    return false
+  }
+
+  /** Snapshot merge: queued/failed are never matched; only a NEW user key may confirm sending. */
+  private mergeSnapshot(server: MobileBlock[], base: MobileBlock[]): MobileBlock[] {
+    const serverBlocks: MobileBlock[] = []
+    for (const item of server) serverBlocks.push(copyBlock(item))
+    const localOptimistic: MobileBlock[] = []
+    const seen: Set<string> = new Set()
+    for (const item of base) {
+      if (item.localState === undefined || seen.has(item.key)) continue
+      seen.add(item.key)
+      if (item.localState === 'queued' && !this.outbox.some((entry: OutboxItem) => entry.key === item.key)) continue
+      localOptimistic.push(item)
+    }
+    for (const item of this.outbox) {
+      if (item.sessionId !== '' && item.sessionId !== this.sessionId) continue
+      if (seen.has(item.key)) continue
+      seen.add(item.key)
+      localOptimistic.push(this.outboxBlock(item))
+    }
+    const kept: MobileBlock[] = []
+    const used: Set<string> = new Set()
+    for (const local of localOptimistic) {
+      if (local.localState !== 'sending' && local.localState !== 'accepted') {
+        // queued was never on a socket; failed needs explicit retry. Neither may be swallowed by history.
+        kept.push(local)
+        continue
+      }
+      let matchKey = ''
+      for (let i = 0; i < serverBlocks.length; i++) {
+        const candidate = serverBlocks[i]
+        if (candidate.kind !== 'user' || used.has(candidate.key)) continue
+        if (this.wasKnownBeforeSend(local.key, candidate.key)) continue
+        if (this.matchesOutgoing(local, candidate.text)) {
+          matchKey = candidate.key
+          break
+        }
+      }
+      const record = this.outgoing.get(local.key)
+      if (matchKey !== '') {
+        used.add(matchKey)
+        if (record !== undefined) {
+          record.serverKey = matchKey
+          this.removeOutboxByClient(record.clientId)
+          if (local.localState === 'accepted') {
+            // Acked and now replaced by its durable block: no pending state remains.
+            this.sendBaselines.delete(record.clientId)
+            this.outgoing.delete(record.key)
+          } else {
+            this.serverOutgoing.set(matchKey, local.key)
+          }
+        }
+        continue
+      }
+      let next = local
+      if (local.localState === 'sending' && local.localAt !== undefined && Date.now() - local.localAt > 300000) {
+        next = copyBlockWithState(local, 'failed', local.localAt)
+        if (record !== undefined) {
+          this.markOutboxFailed(record.clientId)
+          this.sendBaselines.delete(record.clientId)
+        }
+      }
+      kept.push(next)
+    }
+    return serverBlocks.concat(kept)
   }
 
   private handleEvent(event: ServerEvent): void {
     if (event.type === 'hello') {
-      if (event.protocol !== OrbClient.protocol) {
-        this.notice = `手机和电脑的版本对不上（电脑 ${event.protocol ?? '?'} / 手机 ${OrbClient.protocol}），更新其中一边。`
-        this.client?.stop()
-        return
-      }
-      this.name = event.name ?? '阿岚'
-      this.sessionId = event.sessionId ?? ''
-      this.running = event.running === true
-      this.messages = event.messages ?? []
-      this.voicePlayer?.sync(event.audio ?? [])
-      this.notice = ''
-      this.scrollToBottom()
+      this.handleHello(event)
       return
     }
     if (event.type === 'accepted') {
-      // The host owns the uploads now, so the composer can drop its copies. Asking for a
-      // snapshot right after covers a host that publishes the block before it knows the ids.
-      this.tray = []
-      this.client?.sync()
+      this.handleAccepted(event.clientId ?? '')
       return
     }
-    if (event.type === 'block' && event.key && event.kind && typeof event.text === 'string') {
-      const next: MobileBlock = {
-        key: event.key,
-        kind: event.kind,
-        text: event.text,
-        running: event.running === true,
-        response: event.response,
-        interrupted: event.interrupted,
-        attachments: event.attachments
-      }
-      const messages = this.messages.slice()
-      const index = messages.findIndex((item: MobileBlock) => item.key === next.key)
-      if (index >= 0) messages[index] = next
-      else messages.push(next)
-      this.messages = messages
-      if (event.kind === 'assistant' && event.running === false && !this.appForeground) {
-        notifyReply(this.name).catch(() => {})
-      }
-      this.scrollToBottom()
+    if (event.type === 'block') {
+      this.handleBlock(event)
       return
     }
     if (event.type === 'block-drop' && event.key) {
-      this.messages = this.messages.filter((item: MobileBlock) => item.key !== event.key)
+      this.handleBlockDrop(event.key)
       return
     }
     if (event.type === 'voice-audio' && event.seq !== undefined && event.id && event.url) {
@@ -293,65 +698,664 @@ struct Index {
       return
     }
     if (event.type === 'session') {
-      this.sessionId = event.sessionId ?? ''
+      this.switchSession(event.sessionId ?? '')
       return
     }
     if (event.type === 'reset') {
-      this.messages = []
+      this.outgoing.clear()
+      this.serverOutgoing.clear()
+      this.pendingInterjects.clear()
+      this.sendBaselines.clear()
+      this.handledFailureClients.clear()
+      this.handledDropKeys.clear()
+      this.failOutboxSending()
       this.running = false
+      this.updateMessages(this.withOutboxBlocks([], this.sessionId))
       return
     }
     if (event.type === 'status') {
-      this.notice = event.text ?? ''
+      this.showStatus(event.text ?? '')
       return
     }
     if (event.type === 'error') {
-      this.notice = event.message ?? '出错了，请重试。'
+      const message = event.message ?? '出错了，请重试。'
+      this.markSendingFailed(message, event.clientId ?? '')
+      return
+    }
+    if (event.type === 'pong') return
+  }
+
+  private handleHello(event: ServerEvent): void {
+    if (event.protocol !== OrbClient.protocol) {
+      this.notice = `手机和电脑的版本对不上（电脑 ${event.protocol ?? '?'} / 手机 ${OrbClient.protocol}），更新其中一边。`
+      this.client?.stop()
+      return
+    }
+    this.name = event.name ?? '阿岚'
+    const nextSession = event.sessionId ?? ''
+    let merged: MobileBlock[]
+    if (nextSession !== this.sessionId) {
+      // Never mix two sessions in one list: save the old draft/transcript, then load the new one.
+      this.cacheStore?.saveMessages(this.sessionId, this.messages)
+      this.cacheStore?.saveDraft(this.sessionId, this.draft)
+      this.outgoing.clear()
+      this.serverOutgoing.clear()
+      this.pendingInterjects.clear()
+      this.sendBaselines.clear()
+      this.handledFailureClients.clear()
+      this.handledDropKeys.clear()
+      this.failOutboxSending()
+      this.sessionId = nextSession
+      this.cacheStore?.setLastSessionId(nextSession)
+      const cached = this.cacheStore === null ? [] : this.cacheStore.loadMessages(nextSession)
+      const base = this.withOutboxBlocks(cached, nextSession)
+      this.draft = this.cacheStore === null ? '' : this.cacheStore.loadDraft(nextSession)
+      merged = this.mergeSnapshot(event.messages ?? [], base)
+    } else {
+      this.cacheStore?.setLastSessionId(nextSession)
+      merged = this.mergeSnapshot(event.messages ?? [], this.messages)
+    }
+    this.updateMessages(merged)
+    this.running = event.running === true
+    this.voicePlayer?.sync(event.audio ?? [])
+    this.notice = ''
+    if (!this.initialHelloHandled) {
+      this.initialHelloHandled = true
+      this.stickToBottom = true
+      this.scrollToBottom(true)
+    } else {
+      this.scrollToBottom(false)
+    }
+    void this.flushOutbox()
+  }
+
+  private switchSession(nextSession: string): void {
+    if (nextSession === this.sessionId) return
+    this.cacheStore?.saveMessages(this.sessionId, this.messages)
+    this.cacheStore?.saveDraft(this.sessionId, this.draft)
+    this.sessionId = nextSession
+    this.cacheStore?.setLastSessionId(nextSession)
+    this.outgoing.clear()
+    this.serverOutgoing.clear()
+    this.pendingInterjects.clear()
+    this.sendBaselines.clear()
+    this.handledFailureClients.clear()
+    this.handledDropKeys.clear()
+    this.failOutboxSending()
+    this.running = false
+    this.draft = this.cacheStore === null ? '' : this.cacheStore.loadDraft(nextSession)
+    const cached = this.cacheStore === null ? [] : this.cacheStore.loadMessages(nextSession)
+    this.updateMessages(this.withOutboxBlocks(cached, nextSession))
+    this.scrollToBottom(false)
+    // Pull the new session's snapshot once; if the throttle blocks it, retry once after 2.1s.
+    if (!(this.client?.sync() ?? false)) {
+      if (this.sessionSyncTimer >= 0) clearTimeout(this.sessionSyncTimer)
+      this.sessionSyncTimer = setTimeout(() => {
+        this.sessionSyncTimer = -1
+        this.client?.sync()
+      }, 2100)
     }
   }
 
-  /** Upload every attachment, then hand the host their ids in one prompt. */
-  private async send(): Promise<void> {
-    const text = this.draft.trim()
-    if ((text === '' && this.tray.length === 0) || this.running || this.uploading) return
-    const client = this.client
-    if (client === null || !client.isConnected()) {
-      this.notice = '还没连上，等一下再发。'
-      return
-    }
-    if (this.tray.length === 0) {
-      if (client.sendPrompt(text)) {
-        this.draft = ''
-        this.notice = ''
+  private failOutboxSending(): void {
+    let changed = false
+    const next: OutboxItem[] = []
+    for (const item of this.outbox) {
+      if (item.localState === 'sending') {
+        next.push({
+          key: item.key, clientId: item.clientId, sessionId: item.sessionId,
+          text: item.text, createdAt: item.createdAt, localState: 'failed'
+        })
+        changed = true
+      } else {
+        next.push(item)
       }
+    }
+    if (changed) {
+      this.outbox = next
+      this.persistOutbox()
+    }
+  }
+
+  /** Ack removes the outbox entry and leaves a neutral placeholder for its durable block. */
+  private handleAccepted(clientId: string): void {
+    if (clientId === '' || this.handledFailureClients.has(clientId)) return
+    let record = this.findOutgoingByClient(clientId)
+    const index = this.outbox.findIndex((item: OutboxItem) => item.clientId === clientId)
+    let bubbleKey = ''
+    if (index >= 0) {
+      const item = this.outbox[index]
+      // Only an actually sent item can be accepted. Queued/failed items ignore late acks.
+      if (item.localState !== 'sending') return
+      bubbleKey = item.key
+      this.removeOutboxByClient(clientId, item.key)
+    } else {
+      const pending = this.pendingInterjects.get(clientId)
+      if (pending !== undefined) {
+        bubbleKey = pending
+        this.pendingInterjects.delete(clientId)
+      }
+    }
+    if (record === undefined) record = this.outgoing.get(bubbleKey)
+    if (record === undefined) return
+    if (bubbleKey === '') bubbleKey = record.key
+    if (this.handledFailureClients.has(bubbleKey)) return
+    if (record.serverKey !== '') {
+      // The durable block won the race; the ack only finishes bookkeeping. Keep the block intact.
+      this.serverOutgoing.delete(record.serverKey)
+      this.sendBaselines.delete(record.clientId)
+      this.outgoing.delete(record.key)
       return
     }
-    this.uploading = true
-    const ids: string[] = []
-    try {
-      for (let index = 0; index < this.tray.length; index++) {
-        const item = this.tray[index]
-        this.notice = `正在上传 ${index + 1}/${this.tray.length}…`
-        const raw = readBytes(item.uri)
-        let data = raw
-        let mediaType = item.mediaType
-        let name = item.name
-        if (item.kind === 'image') {
-          data = await toJpeg(raw)
-          mediaType = 'image/jpeg'
-          name = name.replace(/\.[^.]+$/, '') + '.jpg'
+    const list = this.messages.slice()
+    const localIndex = list.findIndex((item: MobileBlock) => item.key === bubbleKey && item.localState !== undefined)
+    if (localIndex >= 0 && list[localIndex].localState !== 'accepted') {
+      const item = list[localIndex]
+      list[localIndex] = copyBlockWithState(item, 'accepted', item.localAt === undefined ? Date.now() : item.localAt)
+      this.updateMessages(list)
+    }
+    // The record, baseline and accepted placeholder remain until the NEW server block replaces
+    // them. This keeps FIFO unambiguous when two identical texts are in flight and never clears
+    // an unrelated draft typed while waiting.
+  }
+
+  private handleBlock(event: ServerEvent): void {
+    if (!event.key || !event.kind || typeof event.text !== 'string') return
+    const next: MobileBlock = {
+      key: event.key,
+      kind: event.kind,
+      text: event.text,
+      running: event.running === true,
+      response: event.response,
+      interrupted: event.interrupted,
+      attachments: event.attachments
+    }
+    const list = this.messages.slice()
+    let matchedLocalKey = ''
+    let matchedAccepted = false
+    if (next.kind === 'user') {
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]
+        if (item.kind === 'user' && (item.localState === 'sending' || item.localState === 'accepted') &&
+          !this.wasKnownBeforeSend(item.key, next.key) && this.matchesOutgoing(item, next.text)) {
+          matchedLocalKey = item.key
+          matchedAccepted = item.localState === 'accepted'
+          list[i] = next
+          break
         }
-        const uploaded = await uploadAttachment(this.activeTarget, this.token, data, name, mediaType)
-        ids.push(uploaded.id)
       }
-      this.notice = ''
-      if (client.sendPrompt(text, ids)) this.draft = ''
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.notice = `附件没发出去：${message}`
-    } finally {
+    }
+    if (matchedLocalKey !== '') {
+      const record = this.outgoing.get(matchedLocalKey)
+      if (record !== undefined) {
+        record.serverKey = next.key
+        this.removeOutboxByClient(record.clientId)
+        if (matchedAccepted) {
+          this.sendBaselines.delete(record.clientId)
+          this.outgoing.delete(record.key)
+        } else {
+          this.serverOutgoing.set(next.key, matchedLocalKey)
+        }
+      } else if (!matchedAccepted) {
+        this.serverOutgoing.set(next.key, matchedLocalKey)
+      }
+    } else {
+      const index = list.findIndex((item: MobileBlock) => item.key === next.key)
+      if (index >= 0) list[index] = next
+      else list.push(next)
+    }
+    this.updateMessages(list)
+    if (next.kind === 'assistant' && next.running === false && !this.appForeground) {
+      notifyReply(this.name).catch(() => {})
+    }
+    this.scrollToBottom(false)
+  }
+
+  /**
+   * A drop and its accompanying error race over two sockets. Remember both dimensions (server key
+   * and clientId) and move the text exactly once: into an EMPTY draft, or keep ONE failed bubble
+   * when the user has typed new content. Accepted/error never clear the new draft.
+   */
+  private handleBlockDrop(key: string): void {
+    if (this.handledDropKeys.has(key)) return
+    this.handledDropKeys.add(key)
+    const mapped = this.serverOutgoing.get(key)
+    let localKey = mapped === undefined ? key : mapped
+    let record = this.outgoing.get(localKey)
+    if (record === undefined) {
+      const pending = this.pendingInterjects.get(key)
+      if (pending !== undefined) {
+        localKey = pending
+        record = this.outgoing.get(localKey)
+      }
+    }
+    if (record === undefined) {
+      this.outgoing.forEach((candidate: OutgoingDraft) => {
+        if (record === undefined && candidate.serverKey === key) record = candidate
+      })
+    }
+    if (record !== undefined) {
+      localKey = record.key
+      this.handledFailureClients.add(record.clientId)
+      this.pendingInterjects.delete(record.clientId)
+      this.handledFailureClients.add(localKey)
+    } else {
+      this.handledFailureClients.add(localKey)
+    }
+    const list = this.messages.slice()
+    let index = list.findIndex((item: MobileBlock) => item.key === key)
+    if (index < 0) {
+      index = list.findIndex((item: MobileBlock) => item.key === localKey && item.localState !== undefined)
+    }
+    let removed: MobileBlock | null = null
+    if (index >= 0) removed = list[index]
+    if (removed === null && record === undefined) return
+    let restoreText = ''
+    if (record !== undefined) restoreText = record.text
+    else if (removed !== null && removed.kind === 'user') restoreText = visibleText(removed.text)
+    const hasNewDraft = this.draft.trim() !== ''
+    if (!hasNewDraft) {
+      // The empty composer receives the only copy; remove both the durable/server block and any
+      // optimistic placeholder carrying the same local key.
+      let changed = false
+      for (let i = list.length - 1; i >= 0; i--) {
+        const item = list[i]
+        if (item.key === key || (item.key === localKey && item.localState !== undefined)) {
+          list.splice(i, 1)
+          changed = true
+        }
+      }
+      if (changed) this.updateMessages(list)
+      if (restoreText !== '') {
+        this.draft = restoreText
+        this.schedulePersistDraft()
+      }
+      if (record !== undefined && record.tray.length > 0 && this.tray.length === 0) this.tray = record.tray.slice()
+      this.notice = restoreText !== '' ? '发送未成功，文字已退回输入框。' : '发送未成功，附件已退回输入框。'
+      const stalePending: string[] = []
+      this.pendingInterjects.forEach((value: string, client: string) => { if (value === localKey) stalePending.push(client) })
+      for (const client of stalePending) this.pendingInterjects.delete(client)
+      if (record !== undefined) {
+        this.serverOutgoing.delete(key)
+        this.sendBaselines.delete(record.clientId)
+        this.outgoing.delete(localKey)
+        this.removeOutboxByClient(record.clientId, localKey)
+      } else {
+        this.outgoing.delete(localKey)
+        this.removeOutboxByClient(localKey, localKey)
+      }
+      return
+    }
+    // There is already a new draft in the composer. Keep it untouched and turn the failed copy
+    // into a retryable bubble; both texts are distinct user content, neither is duplicated.
+    if (index >= 0 && removed !== null) {
+      const at = removed.localAt === undefined ? Date.now() : removed.localAt
+      list[index] = copyBlockWithState(removed, 'failed', at)
+      this.updateMessages(list)
+    } else if (record !== undefined) {
+      this.failBubble(record.key)
+    }
+    if (record !== undefined) this.markOutboxFailed(record.clientId)
+    this.notice = '发送未成功，现有草稿已保留；失败消息可单独重试。'
+  }
+
+  private failBubble(key: string): boolean {
+    const list = this.messages.slice()
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
+      if (item.key === key && item.kind === 'user') {
+        if (item.localState === 'failed') return false
+        list[i] = copyBlockWithState(item, 'failed', item.localAt === undefined ? Date.now() : item.localAt)
+        this.updateMessages(list)
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Error with clientId: keep the failed bubble as the single copy (no automatic draft restore),
+   * and persist sending outbox entries as failed. A repeated error or one after block-drop is a
+   * pure no-op apart from the notice. A later block-drop may still re-home this bubble to an
+   * empty draft, but never twice (drop keys have their own handled set).
+   */
+  private markOneSendingFailed(clientId: string, detail: string): void {
+    if (this.handledFailureClients.has(clientId)) {
+      this.notice = detail
+      return
+    }
+    this.handledFailureClients.add(clientId)
+    const pendingLocal = this.pendingInterjects.get(clientId)
+    if (pendingLocal !== undefined) this.pendingInterjects.delete(clientId)
+    let record = this.findOutgoingByClient(clientId)
+    if (record === undefined && pendingLocal !== undefined) record = this.outgoing.get(pendingLocal)
+    const outIndex = this.outbox.findIndex((item: OutboxItem) => item.clientId === clientId)
+    if (outIndex >= 0) {
+      this.markOutboxFailed(clientId)
+      this.handledFailureClients.add(this.outbox[outIndex].key)
+    }
+    let localKey = pendingLocal === undefined ? clientId : pendingLocal
+    if (record !== undefined) localKey = record.key
+    else if (outIndex >= 0) localKey = this.outbox[outIndex].key
+    const targetKey = record !== undefined && record.serverKey !== '' ? record.serverKey : localKey
+    this.failBubble(targetKey)
+    if (record !== undefined) {
+      this.handledFailureClients.add(record.clientId)
+      this.sendBaselines.delete(record.clientId)
+    }
+    this.notice = detail
+  }
+
+  /** Legacy error frames without an id cannot correlate safely; fail visibly, never guess a draft. */
+  private markSendingFailed(detail: string, clientId: string = ''): void {
+    if (clientId !== '') {
+      this.markOneSendingFailed(clientId, detail)
+      return
+    }
+    let changed = false
+    const next: MobileBlock[] = []
+    for (const item of this.messages) {
+      if (item.localState === 'sending') {
+        next.push(copyBlockWithState(item, 'failed', item.localAt === undefined ? Date.now() : item.localAt))
+        changed = true
+      } else {
+        next.push(item)
+      }
+    }
+    if (changed) this.updateMessages(next)
+    this.failOutboxSending()
+    this.notice = detail
+  }
+
+  private showStatus(text: string): void {
+    if (text === '') return
+    const now = Date.now()
+    if (text === this.lastStatusText && now - this.lastStatusAt < 1200) return
+    this.lastStatusText = text
+    this.lastStatusAt = now
+    this.statusToast = text
+    if (this.statusTimer >= 0) clearTimeout(this.statusTimer)
+    this.statusTimer = setTimeout(() => {
+      this.statusTimer = -1
+      this.statusToast = ''
+    }, 3500)
+  }
+
+  private localAttachments(tray: TrayItem[]): BlockAttachment[] {
+    const out: BlockAttachment[] = []
+    for (const item of tray) {
+      const image = item.kind === 'image'
+      const att: BlockAttachment = {
+        kind: image ? 'image' : 'file',
+        attachmentId: `local-${item.key}`,
+        mediaType: image ? 'image/jpeg' : item.mediaType,
+        name: image ? jpegName(item.name) : item.name,
+        bytes: item.size,
+        localUri: item.uri
+      }
+      out.push(att)
+    }
+    return out
+  }
+
+  /** One send path for both prompt and interject; interject is never queued offline. */
+  private async sendDraft(mode: string): Promise<void> {
+    if (this.uploading) return
+    const text = this.draft.trim()
+    const tray = this.tray.slice()
+    if (text === '' && tray.length === 0) return
+    const client = this.client
+    const connected = client !== null && client.isConnected()
+    if (mode === 'interject') {
+      if (!connected) {
+        this.notice = '未连接，打断未发出，文字已保留在输入框'
+        return
+      }
+    } else if (!connected) {
+      if (tray.length > 0) {
+        this.notice = '离线时附件不能待发，已保留在输入框；联网后再发送。'
+        return
+      }
+      if (!this.enqueueOutbox(text)) return
+      this.draft = ''
+      this.schedulePersistDraft()
+      return
+    }
+    const now = Date.now()
+    const key = this.makeLocalId()
+    const localAtts = this.localAttachments(tray)
+    const block: MobileBlock = {
+      key: key,
+      kind: 'user',
+      text: attachmentBubble(text, localAtts),
+      running: false,
+      localState: 'sending',
+      localAt: now
+    }
+    if (localAtts.length > 0) block.attachments = localAtts
+    const list = this.messages.slice()
+    list.push(block)
+    this.updateMessages(list)
+    const record: OutgoingDraft = {
+      key: key, clientId: key, text: text, tray: tray, mode: mode, serverKey: ''
+    }
+    this.outgoing.set(key, record)
+    this.draft = ''
+    this.tray = []
+    this.schedulePersistDraft()
+    this.stickToBottom = true
+    this.scrollToBottom(true)
+    const ids: string[] = []
+    if (tray.length > 0) {
+      this.uploading = true
+      try {
+        for (let i = 0; i < tray.length; i++) {
+          const item = tray[i]
+          const live = this.client
+          if (live === null || !live.isConnected()) throw new Error('连接已断开，附件没有发出')
+          const endpoint = live.activeEndpoint()
+          if (endpoint === '') throw new Error('当前没有可用的连接地址')
+          this.notice = `正在上传 ${i + 1}/${tray.length}…`
+          const raw = readBytes(item.uri)
+          let data = raw
+          let mediaType = item.mediaType
+          let name = item.name
+          if (item.kind === 'image') {
+            data = await toJpeg(raw)
+            mediaType = 'image/jpeg'
+            name = jpegName(item.name)
+          }
+          const uploaded = await uploadAttachment(endpoint, this.token, data, name, mediaType)
+          ids.push(uploaded.id)
+        }
+        this.notice = ''
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        this.uploading = false
+        this.markSendingFailed(`附件没发出去：${message}`, key)
+        return
+      }
       this.uploading = false
     }
+    const live = this.client
+    if (live === null || !live.isConnected()) {
+      this.markSendingFailed('发送失败：连接已断开，消息未发出。', key)
+      return
+    }
+    if (mode === 'interject' && !this.pendingInterjects.has(key)) {
+      if (this.pendingInterjects.size >= 10) {
+        let oldest = ''
+        this.pendingInterjects.forEach((value: string, pendingKey: string) => { if (oldest === '') oldest = pendingKey })
+        if (oldest !== '') this.pendingInterjects.delete(oldest)
+      }
+      this.pendingInterjects.set(key, key)
+    }
+    // Snapshot only authoritative server keys known before this exact socket send.
+    this.sendBaselines.set(key, this.captureServerUserKeys())
+    const ok = mode === 'interject' ? live.sendInterject(text, ids, key) : live.sendPrompt(text, ids, key)
+    if (!ok) this.markSendingFailed('发送失败：消息未发出。', key)
+  }
+
+  private stopTurn(): void {
+    const client = this.client
+    if (client === null || !client.isConnected()) {
+      this.notice = '尚未连接，无法停止。'
+      return
+    }
+    if (!client.stopTurn()) this.notice = '停止指令没有发出，请稍后再试。'
+  }
+
+  private async retryBlock(item: MobileBlock): Promise<void> {
+    if (item.localState !== 'failed' || this.uploading) return
+    // A persisted outbox item keeps its bubble key but MUST get a fresh clientId on explicit retry.
+    let outIndex = this.outbox.findIndex((entry: OutboxItem) => entry.key === item.key && entry.localState === 'failed')
+    if (outIndex < 0) {
+      const mappedLocal = this.serverOutgoing.get(item.key)
+      if (mappedLocal !== undefined) {
+        outIndex = this.outbox.findIndex((entry: OutboxItem) => entry.key === mappedLocal && entry.localState === 'failed')
+      }
+    }
+    if (outIndex >= 0) {
+      const old = this.outbox[outIndex]
+      const now = Date.now()
+      const retried: OutboxItem = {
+        key: old.key, clientId: this.makeLocalId(), sessionId: old.sessionId,
+        text: old.text, createdAt: now, localState: 'queued'
+      }
+      const next = this.outbox.slice()
+      next[outIndex] = retried
+      this.outbox = next
+      this.persistOutbox()
+      const oldRecord = this.outgoing.get(old.key)
+      if (oldRecord !== undefined) {
+        if (oldRecord.serverKey !== '') this.serverOutgoing.delete(oldRecord.serverKey)
+        this.sendBaselines.delete(oldRecord.clientId)
+        this.outgoing.delete(old.key)
+      }
+      this.sendBaselines.delete(old.clientId)
+      this.handledFailureClients.delete(old.key)
+      this.pendingInterjects.delete(old.clientId)
+      const list = this.messages.slice()
+      const failedIndex = list.findIndex((entry: MobileBlock) => entry.key === item.key && entry.localState === 'failed')
+      if (failedIndex >= 0) {
+        // Outbox items are text-only; normalise a failed server-key bubble back to the outbox key.
+        list[failedIndex] = {
+          key: old.key, kind: 'user', text: old.text, running: false, localState: 'queued', localAt: now
+        }
+        this.updateMessages(list)
+      } else {
+        this.updateBlockState(old.key, 'queued', now)
+      }
+      if (this.client?.isConnected() !== true) this.notice = '已重新排队，连接后发送。'
+      await this.flushOutbox()
+      return
+    }
+    let record = this.outgoing.get(item.key)
+    let recordKey = item.key
+    if (record === undefined) {
+      // A server block may carry the failure while the original local record keeps attachments.
+      const localKey = this.serverOutgoing.get(item.key)
+      if (localKey !== undefined) {
+        record = this.outgoing.get(localKey)
+        if (record !== undefined) recordKey = localKey
+      }
+    }
+    let text = visibleText(item.text)
+    let tray: TrayItem[] = []
+    let mode = 'prompt'
+    if (record !== undefined) {
+      text = record.text
+      tray = record.tray.slice()
+      mode = record.mode
+    } else if (item.attachments !== undefined && item.attachments.length > 0) {
+      this.notice = '附件需要重新选择，文字已放回输入框。'
+    }
+    if (text === '' && tray.length === 0) {
+      this.notice = '这条消息没有可重试的内容。'
+      return
+    }
+    if (this.draft.trim() !== '' && this.draft.trim() !== text) {
+      this.notice = '输入框里有新内容，先处理再重试。'
+      return
+    }
+    this.draft = text
+    if (tray.length > 0) this.tray = tray
+    this.removeMessage(item.key)
+    this.outgoing.delete(recordKey)
+    if (this.serverOutgoing.get(item.key) !== undefined) this.serverOutgoing.delete(item.key)
+    this.schedulePersistDraft()
+    // sendDraft allocates a fresh bubble key / clientId, so a late failure of the previous try
+    // cannot mark this retry failed. Failed interjects also come back here and are never auto-sent.
+    await this.sendDraft(mode)
+  }
+
+  private removeMessage(key: string): void {
+    this.updateMessages(this.messages.filter((item: MobileBlock) => item.key !== key))
+  }
+
+  private updateBlockState(key: string, state: string, at: number): void {
+    const list = this.messages.slice()
+    const index = list.findIndex((item: MobileBlock) => item.key === key)
+    if (index < 0) return
+    list[index] = copyBlockWithState(list[index], state, at)
+    this.updateMessages(list)
+  }
+
+  private manualSync(): void {
+    const client = this.client
+    if (client === null || !client.isConnected()) {
+      this.notice = '尚未连接，无法同步。'
+      return
+    }
+    this.notice = client.sync() ? '正在同步…' : '同步太频繁，稍后再试。'
+  }
+
+  private saveAndConnect(): void {
+    const endpoint = this.endpoint.trim()
+    const fallback = this.fallback.trim()
+    const token = this.token.trim()
+    if ((endpoint === '' && fallback === '') || token === '') {
+      this.notice = '请填写电脑地址和配对令牌。'
+      return
+    }
+    this.endpoint = endpoint
+    this.fallback = fallback
+    this.token = token
+    this.connectionStore?.save(endpoint, fallback, token)
+    this.configured = true
+    this.settingsOpen = false
+    this.connect()
+  }
+
+  private copyText(text: string): void {
+    if (text === '') return
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.notice = '已复制'
+      }).catch((error: BusinessError) => {
+        this.notice = `复制失败：${error.message}`
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.notice = `复制失败：${message}`
+    }
+  }
+
+  private pillLabel(): string {
+    if (this.connection === '已连接') return '已连接'
+    if (this.connection === '连接中') return '连接中…'
+    return '未连接'
+  }
+
+  private statusColor(): string {
+    if (this.connection === '已连接') return ONLINE
+    if (this.connection === '连接中') return '#D9A63C'
+    return '#C4C4C9'
+  }
+
+  private static hostOfEndpoint(raw: string): string {
+    return Index.hostOf(raw)
   }
 
   private addToTray(items: PickedItem[]): void {
@@ -404,10 +1408,18 @@ struct Index {
     }
   }
 
-  private scrollToBottom(): void {
+  private scrollToBottom(force: boolean = false): void {
+    if (!force && !this.stickToBottom) return
+    this.showJump = false
     setTimeout((): void => {
       this.scroller.scrollEdge(Edge.Bottom)
     }, 30)
+  }
+
+  private jumpToBottom(): void {
+    this.stickToBottom = true
+    this.showJump = false
+    this.scroller.scrollEdge(Edge.Bottom)
   }
 
   @Builder
@@ -476,14 +1488,7 @@ struct Index {
           .backgroundColor(INK)
           .fontColor(Color.White)
           .enabled((this.endpoint.trim() !== '' || this.fallback.trim() !== '') && this.token.trim() !== '')
-          .onClick(() => {
-            this.connectionStore?.save(this.endpoint, this.fallback, this.token)
-            this.endpoint = this.endpoint.trim()
-            this.fallback = this.fallback.trim()
-            this.token = this.token.trim()
-            this.configured = true
-            this.connect()
-          })
+          .onClick(() => { this.saveAndConnect() })
       }
         .width('100%')
         .margin({ bottom: 10 })
@@ -521,20 +1526,16 @@ struct Index {
         .height(36)
         .borderRadius(12)
         .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
-      Column({ space: 3 }) {
+      Column({ space: 2 }) {
         Text(this.name)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
           .fontColor(INK)
-        Row() {
-          this.StatusDot()
-          Text(this.activeHost === '' ? this.connection : `${this.connection} · ${this.activeHost}`)
-            .fontSize(11)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .fontColor(SUB)
-        }
-          .width('100%')
+        Text(this.connection === '已连接' && this.activeHost !== '' ? this.activeHost : '手机与电脑里的同一个阿岚')
+          .fontSize(11)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontColor(SUB)
       }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -546,37 +1547,165 @@ struct Index {
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
           .backgroundColor(ACCENT_SOFT)
           .borderRadius(9)
-          .margin({ right: 6 })
+          .margin({ right: 5 })
       }
       Text(this.voiceEnabled ? '语音' : '静音')
         .fontSize(12)
         .fontColor(this.voiceEnabled ? INK : SUB)
-        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+        .padding({ left: 8, right: 8, top: 6, bottom: 6 })
         .backgroundColor(this.voiceEnabled ? SURFACE : Color.Transparent)
         .borderRadius(10)
         .onClick(() => {
           this.voiceEnabled = !this.voiceEnabled
           this.voicePlayer?.setEnabled(this.voiceEnabled)
         })
-      Text('设置')
-        .fontSize(12)
-        .fontColor(SUB)
-        .padding({ left: 10, right: 6, top: 6, bottom: 6 })
+      // The status pill is both a live indicator and the reconnect/settings entry point.
+      Row({ space: 5 }) {
+        this.StatusDot()
+        Text(this.pillLabel())
+          .fontSize(12)
+          .fontColor(this.connection === '已连接' ? ONLINE : this.connection === '连接中' ? '#A27716' : SUB)
+      }
+        .padding({ left: 9, right: 10, top: 6, bottom: 6 })
+        .backgroundColor(this.connection === '已连接' ? '#EAF7EF' : SURFACE)
+        .borderRadius(12)
+        .margin({ left: 4 })
         .onClick(() => {
-          this.client?.stop()
-          this.configured = false
+          if (this.configured && this.client !== null && !this.client.isConnected()) this.client.reconnectNow()
+          this.settingsOpen = true
         })
     }
       .width('100%')
       .height(60)
-      .padding({ left: 16, right: 10 })
+      .padding({ left: 16, right: 12 })
+  }
+
+  /** Connection settings moved off the chat page into one compact sheet. */
+  @Builder
+  SettingsOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+        .onClick(() => { this.settingsOpen = false })
+      Column({ space: 10 }) {
+        Row() {
+          Text('连接设置')
+            .fontSize(19)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(INK)
+          Blank()
+          Text('关闭')
+            .fontSize(13)
+            .fontColor(SUB)
+            .padding({ left: 10, right: 4, top: 4, bottom: 4 })
+            .onClick(() => { this.settingsOpen = false })
+        }
+          .width('100%')
+        Text(`当前状态：${this.pillLabel()}${this.activeHost === '' ? '' : ` · ${this.activeHost}`}`)
+          .width('100%')
+          .fontSize(12)
+          .fontColor(SUB)
+        Text(this.buildCandidates().length === 0 ? '还没有填写电脑地址。' : `候选地址：${this.buildCandidates().join('  →  ')}`)
+          .width('100%')
+          .fontSize(11)
+          .lineHeight(17)
+          .fontColor(SUB)
+        if (this.lastFailure !== '' || this.connectionDetail !== '') {
+          Text(`上次原因：${this.lastFailure !== '' ? this.lastFailure : this.connectionDetail}`)
+            .width('100%')
+            .fontSize(11)
+            .lineHeight(17)
+            .fontColor(DANGER)
+        }
+        TextInput({ text: this.endpoint, placeholder: '主地址，例如 192.168.1.100:17381' })
+          .height(48)
+          .fontSize(14)
+          .fontColor(INK)
+          .placeholderColor(SUB)
+          .backgroundColor(SURFACE)
+          .borderRadius(14)
+          .padding({ left: 14, right: 14 })
+          .onChange((value: string) => { this.endpoint = value })
+        TextInput({ text: this.fallback, placeholder: '备用地址（可留空），例如 https://域名' })
+          .height(48)
+          .fontSize(14)
+          .fontColor(INK)
+          .placeholderColor(SUB)
+          .backgroundColor(SURFACE)
+          .borderRadius(14)
+          .padding({ left: 14, right: 14 })
+          .onChange((value: string) => { this.fallback = value })
+        TextInput({ text: this.token, placeholder: '配对令牌' })
+          .type(InputType.Password)
+          .height(48)
+          .fontSize(14)
+          .fontColor(INK)
+          .placeholderColor(SUB)
+          .backgroundColor(SURFACE)
+          .borderRadius(14)
+          .padding({ left: 14, right: 14 })
+          .onChange((value: string) => { this.token = value })
+        Button('保存并连接')
+          .width('100%')
+          .height(46)
+          .borderRadius(15)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(INK)
+          .fontColor(Color.White)
+          .enabled((this.endpoint.trim() !== '' || this.fallback.trim() !== '') && this.token.trim() !== '')
+          .onClick(() => { this.saveAndConnect() })
+        Row({ space: 8 }) {
+          Button(this.connection === '已连接' ? '连接正常' : '立即重连')
+            .layoutWeight(1)
+            .height(42)
+            .borderRadius(14)
+            .fontSize(13)
+            .backgroundColor(SURFACE)
+            .fontColor(INK)
+            .enabled(this.connection !== '已连接')
+            .onClick(() => { if (this.connection !== '已连接') this.client?.reconnectNow() })
+          Button('手动同步')
+            .layoutWeight(1)
+            .height(42)
+            .borderRadius(14)
+            .fontSize(13)
+            .backgroundColor(SURFACE)
+            .fontColor(INK)
+            .onClick(() => { this.manualSync() })
+        }
+          .width('100%')
+        if (this.notice !== '') {
+          Text(this.notice)
+            .width('100%')
+            .fontSize(11)
+            .lineHeight(17)
+            .fontColor(SUB)
+        }
+      }
+        .width('92%')
+        .padding(18)
+        .backgroundColor(Color.White)
+        .borderRadius(22)
+    }
+      .width('100%')
+      .height('100%')
   }
 
   /** A sent photo: drawn from the host's copy, so it survives a reconnect and a restart. */
   @Builder
   PhotoCard(att: BlockAttachment) {
     Stack() {
-      if (this.thumbPath(att.attachmentId) !== '') {
+      if (att.localUri !== undefined && att.localUri !== '') {
+        Image(att.localUri)
+          .width(200)
+          .height(photoHeightOf(att))
+          .objectFit(ImageFit.Cover)
+          .borderRadius(16)
+          .backgroundColor(SURFACE)
+      } else if (this.thumbPath(att.attachmentId) !== '') {
         Image(this.thumbPath(att.attachmentId))
           .width(200)
           .height(photoHeightOf(att))
@@ -658,6 +1787,7 @@ struct Index {
   }
 
   private async loadThumb(att: BlockAttachment): Promise<void> {
+    if (att.localUri !== undefined || att.attachmentId.startsWith('local-')) return
     const cache = this.thumbCache
     if (cache === null || this.thumbs.has(att.attachmentId) || this.thumbErrors.has(att.attachmentId)) return
     try {
@@ -687,6 +1817,11 @@ struct Index {
   private async openAttachment(att: BlockAttachment): Promise<void> {
     const title = attachmentName(att)
     const meta = sizeLabel(att.bytes === undefined ? 0 : att.bytes)
+    if (att.localUri !== undefined && att.localUri !== '') {
+      this.preview = { kind: 'image', title: title, meta: meta, uri: att.localUri, path: '', text: '' }
+      this.previewOpen = true
+      return
+    }
     this.preview = { kind: 'loading', title: title, meta: meta, uri: '', path: '', text: '' }
     this.previewOpen = true
     const cache = this.thumbCache
@@ -810,8 +1945,6 @@ struct Index {
   @Builder
   PreviewOverlay() {
     Stack({ alignContent: Alignment.Center }) {
-      // The scrim is a sibling of the card on purpose: only the dark ring around the card
-      // closes the preview, so a tap while reading a long text does not dismiss it.
       Column()
         .width('100%')
         .height('100%')
@@ -833,16 +1966,13 @@ struct Index {
           }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
-          // Saving works for every kind: a picture or a log is just as worth keeping as a pdf.
           this.PreviewAction('保存', () => { void this.savePreview() })
-          // Only a format we cannot draw ourselves needs the escape hatch to another app.
           if (this.preview.kind === 'other') {
             this.PreviewAction('其他应用', () => { void this.openWithOther() })
           }
           this.PreviewAction('关闭', () => { this.closePreview() })
         }
           .width('100%')
-
         if (this.preview.kind === 'image') {
           Image(this.preview.uri)
             .width('100%')
@@ -850,7 +1980,6 @@ struct Index {
             .objectFit(ImageFit.Contain)
             .borderRadius(10)
         } else if (this.preview.kind === 'text') {
-          // Scroll, not Text alone: a 60 KB log is taller than the screen.
           Scroll() {
             Text(this.preview.text)
               .width('100%')
@@ -913,7 +2042,7 @@ struct Index {
     } else if (item.kind === 'user') {
       Row() {
         Blank()
-        Column({ space: 6 }) {
+        Column({ space: 5 }) {
           if (item.attachments !== undefined && item.attachments.length > 0) {
             ForEach(item.attachments, (att: BlockAttachment) => {
               if (att.kind === 'image') {
@@ -933,6 +2062,22 @@ struct Index {
               .padding({ left: 14, right: 14, top: 10, bottom: 10 })
               .backgroundColor(SURFACE)
               .borderRadius(18)
+              .gesture(LongPressGesture().onAction(() => { this.copyText(bubbleText(item)) }))
+          }
+          if (item.localState === 'sending') {
+            Text('发送中…')
+              .fontSize(10)
+              .fontColor(SUB)
+          } else if (item.localState === 'queued') {
+            Text('待发送')
+              .fontSize(10)
+              .fontColor(ACCENT)
+          } else if (item.localState === 'failed') {
+            Text('未发出 · 点按重试')
+              .fontSize(11)
+              .fontColor(DANGER)
+              .padding({ top: 1, bottom: 2 })
+              .onClick(() => { void this.retryBlock(item) })
           }
         }
           .alignItems(HorizontalAlign.End)
@@ -954,8 +2099,6 @@ struct Index {
           .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
           .margin({ top: 2 })
         Column({ space: 6 }) {
-          // 她自己也会发附件过来：图和文件画成和「他发的」一样的卡，只是排在文字上面，
-          // 不套气泡、不右对齐——助手消息本来就没有气泡，加个气泡会把现有版式撑歪。
           if (item.attachments !== undefined && item.attachments.length > 0) {
             ForEach(item.attachments, (att: BlockAttachment) => {
               if (att.kind === 'image') {
@@ -972,6 +2115,7 @@ struct Index {
               .lineHeight(24)
               .fontColor(INK)
               .copyOption(CopyOptions.LocalDevice)
+              .gesture(LongPressGesture().onAction(() => { this.copyText(bubbleText(item)) }))
           }
           if (item.interrupted === true) {
             Text('已停止')
@@ -1017,7 +2161,7 @@ struct Index {
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
       .backgroundColor(SURFACE)
       .borderRadius(12)
-      .onClick(() => { this.draft = label })
+      .onClick(() => { this.onDraftChange(label) })
   }
 
   @Builder
@@ -1108,8 +2252,6 @@ struct Index {
         this.AttachMenu()
       }
       if (this.tray.length > 0) {
-        // A horizontal List, not a Scroll: List keeps the first thumbnail against the left edge,
-        // so one attachment does not float in the middle of the composer.
         List({ space: 8 }) {
           ForEach(this.tray, (item: TrayItem) => {
             ListItem() {
@@ -1123,7 +2265,7 @@ struct Index {
           .scrollBar(BarState.Off)
       }
       Column({ space: 2 }) {
-        TextArea({ text: this.draft, placeholder: '和阿岚说点什么…' })
+        TextArea({ text: this.draft, placeholder: this.running ? '输入要打断插入的新指令…' : '和阿岚说点什么…' })
           .width('100%')
           .constraintSize({ minHeight: 44, maxHeight: 132 })
           .fontSize(15)
@@ -1131,12 +2273,11 @@ struct Index {
           .placeholderColor(SUB)
           .backgroundColor(Color.Transparent)
           .padding({ left: 12, right: 12, top: 10, bottom: 4 })
-          .onChange((value: string) => { this.draft = value })
+          .onChange((value: string) => { this.onDraftChange(value) })
           .onFocus(() => {
-            // The page resizes while the keyboard animates in; scroll again once it has settled.
-            setTimeout((): void => { this.scroller.scrollEdge(Edge.Bottom) }, 350)
+            if (this.stickToBottom) setTimeout((): void => { this.scroller.scrollEdge(Edge.Bottom) }, 350)
           })
-        Row() {
+        Row({ space: 8 }) {
           Stack() {
             Text('+')
               .fontSize(22)
@@ -1152,17 +2293,29 @@ struct Index {
             Text(`${this.tray.length} 个附件`)
               .fontSize(11)
               .fontColor(SUB)
-              .margin({ left: 8 })
+          }
+          if (this.outboxCount > 0) {
+            Text(`待发 ${this.outboxCount}`)
+              .fontSize(10)
+              .fontColor(ACCENT)
           }
           Blank()
           if (this.running) {
-            Text('停止')
+            Text(this.uploading ? '发送中…' : '打断插入')
               .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+              .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+              .backgroundColor(this.canInterject() ? ACCENT : '#D3D3D8')
+              .borderRadius(16)
+              .onClick(() => { void this.sendDraft('interject') })
+            Text('■ 停止')
+              .fontSize(12)
               .fontColor(INK)
-              .padding({ left: 16, right: 16, top: 9, bottom: 9 })
+              .padding({ left: 12, right: 12, top: 9, bottom: 9 })
               .backgroundColor(Color.White)
               .borderRadius(16)
-              .onClick(() => this.client?.stopTurn())
+              .onClick(() => { this.stopTurn() })
           } else {
             Stack() {
               if (this.uploading) {
@@ -1181,7 +2334,7 @@ struct Index {
               .height(34)
               .borderRadius(17)
               .backgroundColor(this.canSend() ? INK : '#D3D3D8')
-              .onClick(() => { void this.send() })
+              .onClick(() => { void this.sendDraft('prompt') })
           }
         }
           .width('100%')
@@ -1199,38 +2352,75 @@ struct Index {
     return !this.uploading && !this.running && (this.draft.trim() !== '' || this.tray.length > 0)
   }
 
+  private canInterject(): boolean {
+    return !this.uploading && (this.draft.trim() !== '' || this.tray.length > 0)
+  }
+
   @Builder
   ChatPage() {
     Column() {
       this.Header()
-      List({ scroller: this.scroller }) {
-        if (this.messages.length === 0) {
+      if (this.statusToast !== '') {
+        Text(this.statusToast)
+          .width('100%')
+          .maxLines(2)
+          .fontSize(11)
+          .lineHeight(17)
+          .fontColor(ACCENT)
+          .textAlign(TextAlign.Center)
+          .padding({ left: 18, right: 18, top: 6, bottom: 6 })
+          .backgroundColor(ACCENT_SOFT)
+      }
+      Stack({ alignContent: Alignment.Bottom }) {
+        List({ scroller: this.scroller }) {
+          if (this.messages.length === 0) {
+            ListItem() {
+              this.Welcome()
+            }
+          }
+          ForEach(this.messages, (item: MobileBlock) => {
+            ListItem() {
+              this.MessageRow(item)
+            }
+          }, (item: MobileBlock) => `${item.key}:${item.text.length}:${item.running ? 1 : 0}:${item.localState === undefined ? '' : item.localState}:${item.interrupted === true ? 1 : 0}`)
           ListItem() {
-            this.Welcome()
+            Column().height(12)
           }
         }
-        ForEach(this.messages, (item: MobileBlock) => {
-          ListItem() {
-            this.MessageRow(item)
-          }
-        }, (item: MobileBlock) => `${item.key}:${item.text.length}:${item.running ? 1 : 0}`)
-        ListItem() {
-          Column().height(12)
+          .width('100%')
+          .height('100%')
+          .scrollBar(BarState.Off)
+          .padding({ left: 16, right: 16 })
+          .onScrollIndex((_start: number, end: number, _center: number) => {
+            const atBottom = this.messages.length === 0 || end >= this.messages.length - 1
+            this.stickToBottom = atBottom
+            this.showJump = !atBottom && this.messages.length > 2
+          })
+          .onReachEnd(() => {
+            this.stickToBottom = true
+            this.showJump = false
+          })
+        if (this.showJump) {
+          Text('↓ 回到底部')
+            .fontSize(11)
+            .fontColor(ACCENT)
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .backgroundColor(Color.White)
+            .borderRadius(15)
+            .shadow({ radius: 12, color: '#22000000', offsetY: 3 })
+            .margin({ bottom: 10 })
+            .onClick(() => { this.jumpToBottom() })
         }
       }
         .layoutWeight(1)
         .width('100%')
-        .scrollBar(BarState.Off)
-        .padding({ left: 16, right: 16 })
-      if (this.notice !== '' || (this.connectionDetail !== '' && this.connection !== '已连接')) {
-        Text(this.notice !== '' ? this.notice : this.connectionDetail)
+      if (this.notice !== '') {
+        Text(this.notice)
           .width('100%')
           .maxLines(3)
           .fontSize(11)
           .lineHeight(17)
-          // 「已保存到手机：xx」这类成功提示不该是红的——那一行一直是告警色，用户会以为它失败了。
-          // 没有为它单独加状态：提示语只有这一种前缀是成功，用词是固定的。
-          .fontColor(this.notice.startsWith('已保存') ? SUB : DANGER)
+          .fontColor(this.notice.startsWith('已保存') || this.notice.startsWith('已复制') || this.notice.startsWith('离线') || this.notice.startsWith('正在同步') ? SUB : DANGER)
           .padding({ left: 20, right: 20, top: 4, bottom: 6 })
       }
       this.Composer()
@@ -1240,8 +2430,6 @@ struct Index {
   }
 
   build() {
-    // The overlay has to cover the whole page (input bar included), so the page itself becomes
-    // the first child of a Stack instead of its root layout.
     Stack() {
       Column() {
         if (this.configured) {
@@ -1255,6 +2443,9 @@ struct Index {
         .backgroundColor(Color.White)
       if (this.previewOpen) {
         this.PreviewOverlay()
+      }
+      if (this.settingsOpen) {
+        this.SettingsOverlay()
       }
     }
       .width('100%')
@@ -1272,13 +2463,49 @@ function visibleText(text: string): string {
   return kept.join('\n').trim()
 }
 
-/**
- * The text one bubble shows. Labels are hidden only when the media that replaces them is
- * really there: hiding them without a photo to draw leaves an empty, unexplained gap.
- */
+/** The text one bubble shows. Labels are hidden only when the media that replaces them is there. */
 function bubbleText(item: MobileBlock): string {
   const hasMedia = item.attachments !== undefined && item.attachments.length > 0
   return hasMedia ? visibleText(item.text) : item.text
+}
+
+function copyBlock(item: MobileBlock): MobileBlock {
+  const next: MobileBlock = { key: item.key, kind: item.kind, text: item.text, running: item.running }
+  if (item.response === true) next.response = true
+  if (item.interrupted === true) next.interrupted = true
+  if (item.attachments !== undefined) next.attachments = item.attachments
+  return next
+}
+
+function copyBlockWithState(item: MobileBlock, state: string, at: number): MobileBlock {
+  const next: MobileBlock = { key: item.key, kind: item.kind, text: item.text, running: item.running }
+  if (item.response === true) next.response = true
+  if (item.interrupted === true) next.interrupted = true
+  if (item.attachments !== undefined) next.attachments = item.attachments
+  next.localState = state
+  next.localAt = at
+  return next
+}
+
+/** Mirror the host's attachment label lines so the optimistic bubble matches its echo exactly. */
+function attachmentBubble(text: string, attachments: BlockAttachment[]): string {
+  if (attachments.length === 0) return text
+  const labels: string[] = []
+  for (const att of attachments) {
+    const name = att.name === undefined ? '附件' : att.name
+    labels.push(`${att.kind === 'image' ? '[图片]' : '[文件]'} ${name}`)
+  }
+  return text === '' ? labels.join('\n') : `${text}\n${labels.join('\n')}`
+}
+
+function jpegName(name: string): string {
+  return `${name.replace(/\.[^.]+$/, '')}.jpg`
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise<void>((resolve: () => void) => {
+    setTimeout(() => { resolve() }, ms)
+  })
 }
 
 /** Fixed width, height follows the real aspect ratio so a portrait photo is not cropped. */
@@ -1289,10 +2516,6 @@ function photoHeightOf(att: BlockAttachment): number {
   return Math.max(110, Math.min(300, Math.round(200 * (height / width))))
 }
 
-/**
- * The readable name of an attachment. The store keeps a percent-encoded leaf on disk and
- * some older messages quote it verbatim, so decode until it stops changing.
- */
 function attachmentName(att: BlockAttachment): string {
   const raw = att.name === undefined ? '' : att.name
   if (raw === '') return '文件'
@@ -1300,8 +2523,6 @@ function attachmentName(att: BlockAttachment): string {
   let value = raw
   for (let round = 0; round < 3; round++) {
     if (!/%[0-9A-Fa-f]{2}/.test(value)) break
-    // The store truncates a long name at 120 characters, which can cut a %XX escape in
-    // half; a dangling escape makes decodeURIComponent throw for the whole string.
     const cleaned = value.replace(/%[0-9A-Fa-f]{0,1}$/, '')
     let next = cleaned
     try {
@@ -1322,18 +2543,12 @@ function extensionOf(name: string): string {
   return extension.length > 5 ? 'FILE' : extension
 }
 
-/** Whether the overlay may show this file as text. Unknown suffixes are not guessed at. */
 function isTextLike(name: string): boolean {
   const dot = name.lastIndexOf('.')
   if (dot < 0 || dot === name.length - 1) return false
   return TEXT_SUFFIXES.includes(name.substring(dot + 1).toLowerCase())
 }
 
-/**
- * The first `limit` bytes of a file as UTF-8 text. Deliberately capped: a log can be megabytes
- * and a phone screen shows a few thousand characters, so reading it all would cost memory and
- * time for nothing. A multi-byte character split by the cap degrades to one replacement glyph.
- */
 function readTextHead(path: string, limit: number): string {
   const head = new ArrayBuffer(limit)
   let read = 0
@@ -1348,21 +2563,12 @@ function readTextHead(path: string, limit: number): string {
   }
   const decoder = util.TextDecoder.create('utf-8')
   const text = decoder.decodeToString(new Uint8Array(head, 0, read))
-  // A cut file ends mid-sentence; say why instead of letting it look like the whole thing.
   if (truncated) return `${text}\n\n…（文件较大，这里只显示前 ${limit} 字节）`
   return text
 }
 
-/** Copy block size: big enough to keep the loop cheap, small enough to bound the buffer. */
 const COPY_CHUNK = 65536
 
-/**
- * Bytes from `source` to `target`, both opened here.
- *
- * Why not `fileIo.copyFile`: the destination comes back from the system save dialog as a URI,
- * and whether a path-based copy API accepts that URI is a per-platform detail. Reading and
- * writing explicit blocks works for both a plain path and a picker URI.
- */
 function copyTo(source: string, target: string): void {
   const input = fileIo.openSync(source, fileIo.OpenMode.READ_ONLY)
   try {
@@ -1371,7 +2577,6 @@ function copyTo(source: string, target: string): void {
       const chunk = new ArrayBuffer(COPY_CHUNK)
       let read = fileIo.readSync(input.fd, chunk)
       while (read > 0) {
-        // Only the bytes actually read: writing the whole buffer would append stale tail bytes.
         fileIo.writeSync(output.fd, read === COPY_CHUNK ? chunk : chunk.slice(0, read))
         read = fileIo.readSync(input.fd, chunk)
       }
@@ -1383,7 +2588,6 @@ function copyTo(source: string, target: string): void {
   }
 }
 
-/** The mime a viewer app will match on; the wildcard type when we do not know the suffix. */
 function mimeOf(name: string): string {
   const dot = name.lastIndexOf('.')
   if (dot < 0 || dot === name.length - 1) return '*/*'

@@ -16,10 +16,14 @@ import type { MobileAudioClip, MobileAudioOutbox } from './mobile-audio.ts'
 export const MOBILE_SETTINGS_FILE = 'orb-mobile.json'
 export const MOBILE_PROTOCOL_VERSION = 3
 export const MOBILE_DEFAULT_PORT = 17381
-const MOBILE_MAX_MESSAGE_BYTES = 16 * 1024
+const MOBILE_MAX_MESSAGE_BYTES = 64 * 1024
 const MOBILE_MAX_PROMPT_CHARS = 8000
 const MOBILE_MAX_CLIENTS = 4
 const MOBILE_HEARTBEAT_MS = 30_000
+/** A phone's hello and the sync it sends on open share one snapshot build for this long. */
+const MOBILE_SNAPSHOT_TTL_MS = 1000
+/** Identical syncs from one socket inside this window are answered by the hello already sent. */
+const MOBILE_SYNC_COALESCE_MS = 500
 /** One photo or one document; larger uploads are refused before a byte is buffered. */
 export const MOBILE_MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 /** How many uploads one turn may carry. */
@@ -95,6 +99,11 @@ interface MobileCallbacks {
   readonly name: () => string
   readonly snapshot: () => MobileSnapshot
   readonly prompt: (text: string, attachments: readonly MobileAttachment[]) => Promise<void>
+  /**
+   * Interrupt the running turn and take over with this message. Optional so an older host keeps
+   * serving prompt/stop; the phone gets a clear error instead of a silently ignored interject.
+   */
+  readonly interject?: (text: string, attachments: readonly MobileAttachment[]) => Promise<void>
   readonly stop: () => Promise<void>
   /** Serve one stored attachment back to the phone, which draws it in the transcript. */
   readonly readAttachment?: (attachmentId: string) => { readonly mediaType: string; readonly data: Buffer } | undefined
@@ -168,6 +177,11 @@ export class MobileGateway {
   private readonly uploads = new Map<string, PendingUpload>()
   private heartbeat: ReturnType<typeof setInterval> | undefined
   private settings: MobileSettings | undefined
+  /** Built snapshots for a short window; invalidated by every state change below. */
+  private snapshotCache: { at: number; value: MobileSnapshot } | undefined
+  private snapshotVersion = 0
+  /** The snapshot version + time each socket last received, so a redundant sync can be merged. */
+  private snapshotDelivered = new WeakMap<LiveSocket, { version: number; at: number }>()
 
   constructor(private readonly callbacks: MobileCallbacks, private readonly audio?: MobileAudioOutbox) {}
 
@@ -203,21 +217,26 @@ export class MobileGateway {
 
   /** Send a runtime event to every phone, reducing it to the public chat schema first. */
   publish(message: unknown): void {
-    if (this.clients.size === 0) return
     const event = publicEvent(message)
     if (!event) return
+    // Even with no phone connected: a snapshot cached for an earlier phone must not be served
+    // stale to the next one after state moved on.
+    this.invalidateSnapshot()
+    if (this.clients.size === 0) return
     const payload = JSON.stringify(event)
     for (const client of this.clients) this.send(client, payload)
   }
 
   /** Audio metadata stays on WebSocket; the WAV bytes use the authenticated HTTP route below. */
   publishAudio(clip: MobileAudioClip): void {
+    this.invalidateSnapshot()
     if (this.clients.size === 0) return
     const payload = JSON.stringify({ type: 'voice-audio', ...clip })
     for (const client of this.clients) this.send(client, payload)
   }
 
   publishVoiceStop(): void {
+    this.invalidateSnapshot()
     if (this.clients.size === 0) return
     const payload = JSON.stringify({ type: 'voice-audio-stop' })
     for (const client of this.clients) this.send(client, payload)
@@ -229,6 +248,9 @@ export class MobileGateway {
     for (const client of this.clients) client.terminate()
     this.clients.clear()
     this.uploads.clear()
+    this.snapshotCache = undefined
+    this.snapshotVersion += 1
+    this.snapshotDelivered = new WeakMap()
     const sockets = this.sockets
     const server = this.server
     this.sockets = undefined
@@ -486,19 +508,43 @@ export class MobileGateway {
       return
     }
     if (message.type === 'sync') {
+      // The client's open handler sends a sync right after the connect-time hello. When the
+      // same state was already delivered to this socket moments ago, there is nothing new to
+      // say: answer with the hello it already has instead of rebuilding the whole snapshot.
+      const last = this.snapshotDelivered.get(socket)
+      if (last !== undefined && last.version === this.snapshotVersion && Date.now() - last.at < MOBILE_SYNC_COALESCE_MS) return
       this.sendSnapshot(socket)
       return
     }
     if (message.type === 'ping') {
+      // Liveness only: no model, no disk, no snapshot rebuild.
       this.send(socket, JSON.stringify({ type: 'pong', at: Date.now() }))
       return
     }
     if (message.type === 'stop') {
       await this.callbacks.stop()
+      this.invalidateSnapshot()
       return
     }
-    if (message.type !== 'prompt' || typeof message.text !== 'string') {
-      this.send(socket, JSON.stringify({ type: 'error', message: '不支持的消息类型。' }))
+    // Every refusal of a prompt/interject carries the sender's clientId, so the phone can fail
+    // and restore exactly that optimistic bubble. An ack is sent only after the callback
+    // resolved without throwing: a rejected prompt (including a failed preempt) is never
+    // followed by an "accepted" that would wipe the restored draft.
+    const clientId = typeof message.clientId === 'string' ? message.clientId.slice(0, 100) : undefined
+    const refuse = (text: string): void => {
+      this.send(socket, JSON.stringify({ type: 'error', message: text, ...(clientId === undefined ? {} : { clientId }) }))
+    }
+    if (message.type !== 'prompt' && message.type !== 'interject') {
+      refuse('不支持的消息类型。')
+      return
+    }
+    if (typeof message.text !== 'string') {
+      refuse('消息格式不正确。')
+      return
+    }
+    const interject = message.type === 'interject'
+    if (interject && this.callbacks.interject === undefined) {
+      refuse('当前宿主不支持打断插入。')
       return
     }
     const text = message.text.trim()
@@ -507,35 +553,60 @@ export class MobileGateway {
       : []
     const attachments = ids.length === 0 ? [] : this.takeUploads(ids)
     if (attachments === undefined) {
-      this.send(socket, JSON.stringify({ type: 'error', message: '附件已经过期，请重新选一次。' }))
+      refuse('附件已经过期，请重新选一次。')
       return
     }
     if ((text === '' && attachments.length === 0) || text.length > MOBILE_MAX_PROMPT_CHARS) {
-      this.send(socket, JSON.stringify({ type: 'error', message: `一句话最多 ${MOBILE_MAX_PROMPT_CHARS} 字。` }))
+      refuse(`一句话最多 ${MOBILE_MAX_PROMPT_CHARS} 字。`)
       return
     }
     try {
-      await this.callbacks.prompt(text, attachments)
+      // Both take the same upload-id → MobileAttachment path. prompt is the normal send;
+      // interject is the explicit "stop the running turn and take over with this" entry.
+      // Both reject when the host did not really take the message (e.g. the old turn could
+      // not be stopped, or the session refused the prompt).
+      if (interject) await this.callbacks.interject?.(text, attachments)
+      else await this.callbacks.prompt(text, attachments)
     } catch (error) {
       // The uploads stay pending: the phone can retry the same pick without re-picking a file.
-      this.send(socket, JSON.stringify({ type: 'error', message: promptFailure(error) }))
+      refuse(promptFailure(error))
       return
     }
+    this.invalidateSnapshot()
     this.commitUploads(attachments)
-    logMobile(`prompt ${text.length} chars, ${attachments.length} attachments`)
+    logMobile(`${interject ? 'interject' : 'prompt'} ${text.length} chars, ${attachments.length} attachments`)
     this.send(socket, JSON.stringify({
       type: 'accepted',
-      ...(typeof message.clientId === 'string' ? { clientId: message.clientId.slice(0, 100) } : {}),
+      ...(clientId === undefined ? {} : { clientId }),
     }))
   }
 
   private sendSnapshot(socket: LiveSocket): void {
+    const snapshot = this.currentSnapshot()
     this.send(socket, JSON.stringify({
       type: 'hello',
       protocol: MOBILE_PROTOCOL_VERSION,
       name: this.callbacks.name(),
-      ...this.callbacks.snapshot(),
+      ...snapshot,
     }))
+    this.snapshotDelivered.set(socket, { version: this.snapshotVersion, at: Date.now() })
+  }
+
+  /** Reuse one snapshot build for the hello + immediate sync pair; never for stale state. */
+  private currentSnapshot(): MobileSnapshot {
+    const now = Date.now()
+    if (this.snapshotCache !== undefined && now - this.snapshotCache.at <= MOBILE_SNAPSHOT_TTL_MS) {
+      return this.snapshotCache.value
+    }
+    const value = this.callbacks.snapshot()
+    this.snapshotCache = { at: now, value }
+    return value
+  }
+
+  /** State moved on: drop the cached snapshot and stop coalescing syncs into the old hello. */
+  private invalidateSnapshot(): void {
+    this.snapshotVersion += 1
+    this.snapshotCache = undefined
   }
 
   private send(socket: LiveSocket, payload: string): void {

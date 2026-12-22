@@ -32,8 +32,30 @@ contextBridge.exposeInMainWorld('dshOrb', {
   syncStrip() {
     return ipcRenderer.invoke('orb:sync-strip')
   },
-  send(text) {
-    ipcRenderer.send('orb:prompt', text)
+  send(message) {
+    // Plain strings stay the legacy prompt path; objects carry explicit types so the
+    // main process can whitelist what the page may forward to the host socket.
+    if (typeof message === 'string') {
+      ipcRenderer.send('orb:prompt', message)
+      return
+    }
+    if (message === null || typeof message !== 'object') return
+    if (message.type === 'prompt') {
+      ipcRenderer.send('orb:prompt', message)
+      return
+    }
+    if (message.type === 'set-mic') {
+      ipcRenderer.send('orb:set-mic', message.enabled === true)
+    }
+  },
+  setMic(enabled) {
+    ipcRenderer.send('orb:set-mic', enabled === true)
+  },
+  pickAttachments() {
+    return ipcRenderer.invoke('orb:pick-attachments')
+  },
+  readLocalPaths(paths) {
+    return ipcRenderer.invoke('orb:read-local-paths', Array.isArray(paths) ? paths : [])
   },
   answerQuestion(id, answers) {
     ipcRenderer.send('orb:question-answer', { id, answers })
@@ -95,6 +117,9 @@ contextBridge.exposeInMainWorld('dshOrb', {
   onStatus(callback) {
     ipcRenderer.on('orb:status', (_event, text) => callback(text))
   },
+  onPromptAck(callback) {
+    ipcRenderer.on('orb:prompt-ack', (_event, payload) => callback(payload))
+  },
   onSession(callback) {
     ipcRenderer.on('orb:session', (_event, sessionId) => callback(sessionId))
   },
@@ -142,6 +167,9 @@ contextBridge.exposeInMainWorld('dshOrb', {
   },
   onVoiceMode(callback) {
     ipcRenderer.on('orb:voice-mode', (_event, mode) => callback(mode))
+  },
+  onMicState(callback) {
+    ipcRenderer.on('orb:mic-state', (_event, enabled) => callback(enabled === true))
   },
   onVoiceLevel(callback) {
     ipcRenderer.on('orb:voice-level', (_event, level) => callback(level))

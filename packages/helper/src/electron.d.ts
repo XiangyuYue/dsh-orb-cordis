@@ -107,6 +107,11 @@ declare module 'electron' {
       cancelId?: number
       noLink?: boolean
     }): Promise<{ response: number }>
+    showOpenDialog(window: BrowserWindow, options: {
+      title?: string
+      properties?: string[]
+      filters?: Array<{ name: string; extensions: string[] }>
+    }): Promise<{ canceled: boolean; filePaths: string[] }>
   }
 
   export const screen: {

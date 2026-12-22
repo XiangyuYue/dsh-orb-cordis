@@ -21,6 +21,11 @@ export interface VoiceSettings {
    * restores the user's combination.
    */
   voiceEnabled: boolean
+  /**
+   * 收音开关（只关麦克风聆听，不影响 TTS 播报、文字聊天或手机回合）。
+   * 出厂 true；老 orb-voice.json 没有这个键时按 true 读。false 时不唤醒、不插话、不录音转写。
+   */
+  micEnabled: boolean
   wakeEnabled: boolean
   /** One phrase per entry. Empty means there is no wake word. */
   wakeWords: string[]
@@ -39,6 +44,22 @@ export interface VoiceSettings {
   bargeIn: boolean
   /** 一段话判定结束所需的静音毫秒数。出厂 1000；调大更容忍停顿。 */
   asrSilenceMs: number
+  /**
+   * Silero VAD 语音概率门槛。原实现硬编码 0.5；出厂 0.6，调高更不容易被环境声触发。
+   * 0.3–0.95，步进 0.01。传进子进程 sherpa VAD 的 sileroVad.threshold。
+   */
+  vadThreshold: number
+  /**
+   * 非关键词普通语句的最短有效语音时长（毫秒）。原实现硬编码 250ms；出厂 500。
+   * 关键词命中（KWS）、明确停止词、退下口令、插话词不受此限制。
+   * 100–3000，步进 1。
+   */
+  minSpeechMs: number
+  /**
+   * 一段有效语音的原始 PCM RMS 能量下限（0–1 满幅）。出厂 0.008（约 -42 dBFS）。
+   * 低于它且不是关键词/停止词/退下口令的片段按底噪丢弃。0–0.2，步进 0.0001。
+   */
+  minSpeechRms: number
   /**
    * 识别走哪条路：`cloud` 用百炼 qwen3-asr-flash（复用同一把 key），`local` 用本机 SenseVoice。
    * 同一段实测音频：本机 int8 把「语音模型」听成「语因模型」，云端识别正确。
@@ -84,6 +105,7 @@ export interface VoiceSettings {
 export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   // A profile that has never saved voice settings starts with the whole feature off.
   voiceEnabled: false,
+  micEnabled: true,
   wakeEnabled: true,
   wakeWords: ['你好大肥鱼'],
   asrBackend: 'cloud',
@@ -95,6 +117,9 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   commandEnabled: true,
   bargeIn: true,
   asrSilenceMs: 1000,
+  vadThreshold: 0.6,
+  minSpeechMs: 500,
+  minSpeechRms: 0.008,
   interjectKeyword: '大肥鱼',
   dismissPhrases: ['你退下吧', '退下吧', '退一下吧'],
   dismissReply: '好的，再见',
@@ -148,6 +173,7 @@ export function parseVoiceSettings(value: unknown, options: ParseVoiceOptions = 
   if (item === undefined) return clone(DEFAULT_VOICE_SETTINGS)
   return {
     voiceEnabled: flag(item.voiceEnabled, options.legacyMaster === true),
+    micEnabled: flag(item.micEnabled, DEFAULT_VOICE_SETTINGS.micEnabled),
     wakeEnabled: flag(item.wakeEnabled, DEFAULT_VOICE_SETTINGS.wakeEnabled),
     wakeWords: phrases(item.wakeWords, DEFAULT_VOICE_SETTINGS.wakeWords),
     wakeThreshold: numberIn(item.wakeThreshold, 0.05, 0.9, DEFAULT_VOICE_SETTINGS.wakeThreshold, 2),
@@ -158,6 +184,9 @@ export function parseVoiceSettings(value: unknown, options: ParseVoiceOptions = 
     commandEnabled: flag(item.commandEnabled, DEFAULT_VOICE_SETTINGS.commandEnabled),
     bargeIn: flag(item.bargeIn, DEFAULT_VOICE_SETTINGS.bargeIn),
     asrSilenceMs: numberIn(item.asrSilenceMs, 300, 3000, DEFAULT_VOICE_SETTINGS.asrSilenceMs, 0),
+    vadThreshold: numberIn(item.vadThreshold, 0.3, 0.95, DEFAULT_VOICE_SETTINGS.vadThreshold, 2),
+    minSpeechMs: numberIn(item.minSpeechMs, 100, 3000, DEFAULT_VOICE_SETTINGS.minSpeechMs, 0),
+    minSpeechRms: numberIn(item.minSpeechRms, 0, 0.2, DEFAULT_VOICE_SETTINGS.minSpeechRms, 4),
     asrBackend: item.asrBackend === 'local' ? 'local' : 'cloud',
     interjectKeyword: text(item.interjectKeyword, DEFAULT_VOICE_SETTINGS.interjectKeyword, PHRASE_CHARS),
     dismissPhrases: phrases(item.dismissPhrases, DEFAULT_VOICE_SETTINGS.dismissPhrases),

@@ -22,7 +22,7 @@ import { apply, name, PRESET_ROOT } from '../src/preset-root.ts'
 
 const GUI_TOOLS = [
   'click', 'drag', 'hotkey', 'input_text', 'list_apps', 'long_press', 'long_wait',
-  'open_app', 'open_in_browser', 'open_in_finder', 'screenshot', 'scroll', 'wait',
+  'open_app', 'open_in_browser', 'open_in_finder', 'screenshot', 'scroll', 'ui_act', 'ui_tree', 'wait',
 ]
 
 const SOURCE_OVERLAY = fileURLToPath(new URL('../cordis.source.patch.yml', import.meta.url))
@@ -80,18 +80,38 @@ describe('computer-use overlay and extra root', () => {
     expect(built).toContain('id: preset-computer-use')
     expect(built).toContain('name: \'@deepseek-ai/dsh-agent-preset\'')
     expect(built).toContain('name: \'dsh-orb/computer-use\'')
-    expect(built).not.toContain('name: \'dsh-orb/computer-use/code-agent\'')
+    // dsh.162 temporarily unmounted code-agent; dsh.166 restores it in the preset group.
+    // The app-level registry row provides the shared registry outside that group.
+    expect(built).toContain("- id: tool-code-agent")
+    expect(built).toContain("name: 'dsh-orb/computer-use/code-agent'")
+    expect(built).toContain("name: 'dsh-orb/computer-use/code-agent-registry'")
+    expect(built).toContain("name: 'dsh-orb/computer-use/screen-watch'")
     expect(built).not.toContain('name: \'dsh-orb/computer-use/read-feed\'')
     expect(built).toContain('name: \'@deepseek-ai/dsh-tool-web\'')
     expect(built).not.toContain('computer-use-preset-root')
   })
 
-  it('tells the agent to answer in reply text before the first tool call', async () => {
-    for (const file of [BUILT_OVERLAY, COMPOSITION]) {
+  it('keeps the secretary delegation and evidence constraints', async () => {
+    const perFile: Record<string, string[]> = {
+      [BUILT_OVERLAY]: [
+        '主动派后台',
+        '先快速核实关键产出真实存在',
+        '说「做完了」之前要有证据：控件树里的新状态、截图或文件内容。',
+      ],
+      [COMPOSITION]: [
+        // Reply in one normal sentence before acting, delegate heavy work, and verify before reporting done.
+        '需要工具时，先用一句普通回复告诉用户你要做什么，再在同一轮发起工具调用。',
+        '就派后台。',
+        '先核实产物真实存在',
+        '报完成前必须有截图、控件树或文件证据。',
+      ],
+    }
+    for (const [file, phrases] of Object.entries(perFile)) {
       const text = await readFile(file, 'utf8')
-      expect(text).toContain('one short sentence of normal reply text')
-      expect(text).toContain('Never start that work with tools alone')
-      expect(text).toContain('not reasoning')
+      for (const phrase of phrases) expect(text, file).toContain(phrase)
+      for (const common of ['code_agent_status', 'code_agent_stop', 'session_id', 'cwd']) {
+        expect(text, file).toContain(common)
+      }
     }
   })
 
@@ -152,7 +172,7 @@ describe('computer-use scoped registration', () => {
   }))
     expect(ctx.tools.getAll().map(schema => schema.name).some(tool => GUI_TOOLS.includes(tool)))
       .toBe(false)
-    expect(ctx.tools.schemas(key).map(schema => schema.name).sort()).toEqual(GUI_TOOLS)
-    expect(ctx.tools.schemas(key).map(schema => schema.name)).not.toContain('code_agent')
+    expect(ctx.tools.getAll(key as never).map(schema => schema.name).sort()).toEqual(GUI_TOOLS)
+    expect(ctx.tools.getAll(key as never).map(schema => schema.name)).not.toContain('code_agent')
   })
 })

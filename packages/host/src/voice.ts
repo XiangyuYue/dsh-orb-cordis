@@ -25,6 +25,7 @@ import {
   type QueueEvent,
   type QueueState,
 } from '@dsh-orb/voice/queue'
+import { isSubstantiveInstruction, noiseReason } from '@dsh-orb/voice/noise'
 import { hasWakeWord, ttsReady, type VoiceSettings } from '@dsh-orb/voice/settings'
 import { VoiceTrace } from '@dsh-orb/voice/trace'
 
@@ -81,6 +82,11 @@ export interface VoiceControllerOptions {
   audio?(frame: { id: string, rate: number, frames: number, pcm: string, key?: string, text?: string }): void
   /** Desktop stop/interject also stops any phone playing the mirrored clip. */
   audioStop?(): void
+  /**
+   * Persist the microphone (收音) switch. The host writes the same orb-voice.json the
+   * settings page uses, so a ball toggle and a settings save never disagree.
+   */
+  persistMicEnabled?(enabled: boolean): void
 }
 
 const RESTART_LIMIT = 3
@@ -162,8 +168,17 @@ export class VoiceController {
    * 不能直接关掉 TTS——手机播的是宿主镜像出去的那份 PCM，关掉合成等于把手机关一起哑了。
    */
   private silent = false
+  /** setSilent 刚被调用、还没等到本轮 beginTurn。用于区分手机回合与无提示的唤醒回合。 */
+  private silentPending = false
   /** 上次发给子进程的设备占用。提问卡关掉后重新打开时用来把种子清零。 */
   private device = false
+  /**
+   * 收音开关的本地覆盖。undefined 时跟随已保存的 settings.micEnabled；setMicEnabled
+   * 立即生效，applySettings（设置文件被外部保存）重新交给存储值。
+   */
+  private micOverride: boolean | undefined
+  /** 关麦时正在收音的语音段作废；迟到的 ASR utterance 不得补发。 */
+  private readonly discardedSpeechIds = new Set<string>()
   /** 停止或退下之后，被停的那一轮剩下的正文都不播，直到下一轮开始。 */
   private muted = false
   /** 停止或退下已经发出、执行还没真正停下。这段时间不听。 */
@@ -195,9 +210,11 @@ export class VoiceController {
    */
   private settings(): VoiceSettings {
     const settings = this.options.settings()
-    if (settings.voiceEnabled !== false) return settings
+    const mic = this.micEnabled()
+    if (settings.voiceEnabled !== false) return { ...settings, micEnabled: mic }
     return {
       ...settings,
+      micEnabled: mic,
       wakeEnabled: false,
       commandEnabled: false,
       ttsEnabled: false,
@@ -238,7 +255,9 @@ export class VoiceController {
     this.micKnown = false
     this.echoCancel = false
     this.device = false
+    this.discardedSpeechIds.clear()
     this.mode = 'off'
+    this.silentPending = false
     this.hold = false
     this.setSpeech(false)
     this.speechBodyBusy = false
@@ -263,6 +282,7 @@ export class VoiceController {
    * collapsed, so the system does not show a microphone no decoder reads.
    */
   private deviceWanted(settings = this.settings(), presence = this.options.presence()): boolean {
+    if (!this.micEnabled() || this.mobileQuiet()) return false
     return holdsDevice({
       wakeEnabled: settings.wakeEnabled,
       wakeWords: settings.wakeWords,
@@ -292,6 +312,9 @@ export class VoiceController {
   applySettings(): void {
     debug(`apply-settings live=${this.live} tts=${this.ttsOn()} enabled=${this.queue.enabled}`)
     if (this.closing) return
+    // 设置文件（设置页、球菜单、持久化回调）是收音开关的最终来源。
+    this.micOverride = undefined
+    if (!this.micEnabled()) this.dropListening()
     if (!this.live) {
       // The child died or never started. A settings save — including the one that
       // follows a finished model download — is the user telling us the cause may be
@@ -304,6 +327,62 @@ export class VoiceController {
     this.pushConfigure()
     this.pushListen(true)
     this.poll()
+  }
+
+  /**
+   * 当前真实收音开关。micEnabled=false 时只关麦克风聆听：不唤醒、不 VAD、不 ASR、
+   * 不插话/打断；TTS 播报、文字聊天、手机回合完全不受影响。
+   */
+  micEnabled(): boolean {
+    if (this.micOverride !== undefined) return this.micOverride
+    return this.options.settings().micEnabled !== false
+  }
+
+  /**
+   * 一键开关收音。关闭立即生效：作废当前语音段、清掉待决停止/VAD 打断定时器、把子进程
+   * 的 KWS/VAD/ASR 缓冲复位并把聆听模式切到 off（不占设备），最后持久化。
+   * 打开按当前 voiceEnabled/wakeEnabled/commandEnabled/pinned 状态回到唤醒或原有模式，
+   * 不会因为关麦前是 wake 就把开麦变成永久 command。任何内部恢复路径都先查 micEnabled，
+   * 只有显式调用本方法才重新开麦。
+   */
+  setMicEnabled(enabled: boolean): void {
+    const before = this.micEnabled()
+    this.micOverride = enabled
+    if (!enabled) this.dropListening()
+    try {
+      this.options.persistMicEnabled?.(enabled)
+    } catch (error) {
+      debug(`persist mic failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!this.live) {
+      this.mode = 'off'
+      this.options.send({ type: 'voice-mode', mode: 'off' })
+      this.options.send({ type: 'voice-level', value: 0 })
+      return
+    }
+    // configure 里带 micEnabled，子进程据此静音/解除并清缓冲；mic-mute 是即时兜底。
+    this.pushConfigure()
+    this.link?.send({ type: 'mic-mute', muted: !enabled })
+    this.pushListen(true)
+    if (enabled) this.poll()
+    debug(`set-mic before=${before} after=${enabled} mode=${this.mode}`)
+  }
+
+  /**
+   * 丢弃一切正在收音/待识别的状态。只影响麦克风链路：播放队列、TTS、文字聊天不动。
+   * 关麦时已经在 VAD/ASR 里的段用 speechId 记入作废集合，稍后到达的 utterance 直接丢。
+   */
+  private dropListening(): void {
+    this.clearPendingStops()
+    this.clearVadBarge()
+    if (this.activeSpeechId) this.discardedSpeechIds.add(this.activeSpeechId)
+    for (const speechId of this.vadSpeechTurns.keys()) this.discardedSpeechIds.add(speechId)
+    this.activeSpeechId = undefined
+    this.speechBodyBusy = false
+    this.setSpeech(false)
+    this.mode = 'off'
+    this.options.send({ type: 'voice-mode', mode: 'off' })
+    this.options.send({ type: 'voice-level', value: 0 })
   }
 
   /** The page owns the gesture; keep the state even while the child is restarting. */
@@ -324,9 +403,16 @@ export class VoiceController {
 
   beginTurn(): void {
     debug('beginTurn')
+    // 手机回合由 setSilent(true) 紧接着 beginTurn 标记；其他入口（唤醒、主动开口、
+    // 恢复会话）没有这个标记，上一轮手机回合的 silent 不能遗留到这一轮。
+    const mobile = this.silentPending && this.silent
+    this.silentPending = false
+    if (!mobile) this.silent = false
     this.voiceTurn += 1
     this.clearPendingStops()
     this.agentBusy = true
+    // 手机回合电脑只负责合成+镜像，不参与聆听：整轮（含静音播报尾巴）都不占麦克风。
+    if (this.mobileQuiet()) this.dropListening()
     this.muted = false
     this.stopping = false
     this.silencedSteps.clear()
@@ -350,6 +436,21 @@ export class VoiceController {
    */
   setSilent(silent: boolean): void {
     this.silent = silent
+    this.silentPending = true
+    if (!silent) return
+    // 手机回合：电脑这边不响，也不该一直挂在 interject 上听手机外放/环境声。
+    // TTS 合成与镜像音频照旧；只是麦克风聆听在这轮期间被抑制。
+    if (this.mobileQuiet()) this.dropListening()
+    if (this.live) this.pushListen(false)
+  }
+
+  /**
+   * 手机发起的回合进行中（或它的静音镜像尾巴还在播）时，电脑端不参与聆听。
+   * 否则 beginTurn 会把 PC 麦克风挂进 interject，VAD 把手机外放/环境声转写成插话；
+   * 而且静音播放没有可参考的回声，AEC 也挡不住。回合结束且队列清空后自动恢复。
+   */
+  private mobileQuiet(): boolean {
+    return this.silent && (this.agentBusy || bodyBusy(this.queue) || localBusy(this.queue))
   }
 
   /**
@@ -495,7 +596,8 @@ export class VoiceController {
 
   /** What the child was last told to listen for. Tests read this. */
   listenMode(): ListenMode {
-    return this.mode
+    // 关麦或手机回合静音聆听时对外稳定报 off：页面 meter 熄灭，宿主也不会把任何列当成在听。
+    return this.micEnabled() && !this.mobileQuiet() ? this.mode : 'off'
   }
 
   /** Whether the child has an open VAD speech segment. A reloaded page seeds its ASR lamp from this. */
@@ -508,7 +610,7 @@ export class VoiceController {
     return {
       hold: this.hold,
       pinned: this.pinned,
-      mode: this.mode,
+      mode: this.listenMode(),
       queued: [
         ...view.playing ? [view.playing.text] : [],
         ...view.queued.map((item) => item.text),
@@ -519,6 +621,18 @@ export class VoiceController {
   private onChild(message: unknown): void {
     const record = asRecord(message)
     const type = record?.type
+    // 关麦时除设备状态、播放音频/结束回执外的语音事件一律不上报：子进程即使有迟到帧，
+    // 也绝不会变成唤醒、电平、VAD 边沿、partial、stop-intent 或 utterance。
+    const micEvent = type === 'wake' || type === 'speech' || type === 'barge-in' || type === 'level'
+      || type === 'utterance' || type === 'partial' || type === 'stop-intent'
+    if (micEvent && (!this.micEnabled() || this.mobileQuiet())) {
+      if (type === 'utterance' || type === 'partial') {
+        const lateId = typeof record?.speechId === 'string' ? record.speechId : undefined
+        if (lateId) this.discardedSpeechIds.add(lateId)
+      }
+      if (type === 'speech') this.setSpeech(false)
+      return
+    }
     if (type === 'mic') {
       this.micKnown = true
       this.micOpen = record?.open === true
@@ -569,6 +683,12 @@ export class VoiceController {
     }
     if (type === 'utterance' && typeof record?.text === 'string') {
       const speechId = typeof record?.speechId === 'string' ? record.speechId : undefined
+      if (speechId && this.discardedSpeechIds.delete(speechId)) {
+        this.trace.mark('muted-utterance-drop', { speechId, turn: this.activeSpeechTurn, outcome: 'dropped' })
+        this.setSpeech(false)
+        this.poll()
+        return
+      }
       if (speechId && this.stoppedSpeechIds.delete(speechId)) {
         this.trace.mark('stopped-utterance-drop', { speechId, turn: this.activeSpeechTurn, outcome: 'dropped' })
         this.poll()
@@ -595,7 +715,9 @@ export class VoiceController {
         this.consumeStopIntent(speechId, 'partial')
         return
       }
-      this.onUtterance(record.text, forcedCommand ? 'command' : record.mode, record.keyword === true, speechId, this.activeSpeechTurn)
+      const speechMs = typeof record.speechMs === 'number' ? record.speechMs : undefined
+      const speechRms = typeof record.speechRms === 'number' ? record.speechRms : undefined
+      this.onUtterance(record.text, forcedCommand ? 'command' : record.mode, record.keyword === true, speechId, this.activeSpeechTurn, speechMs, speechRms)
       return
     }
     if (type === 'partial' && typeof record?.text === 'string') {
@@ -740,7 +862,7 @@ export class VoiceController {
   }
 
   private onWake(): void {
-    if (this.mode !== 'wake') return
+    if (!this.micEnabled() || this.mobileQuiet() || this.mode !== 'wake') return
     this.pinned = true
     this.options.send({ type: 'pin' })
     const reply = this.localReply(this.settings().wakeReply)
@@ -751,7 +873,7 @@ export class VoiceController {
     this.poll()
   }
 
-  private onUtterance(text: string, tagged: unknown, keyword = false, speechId?: string, speechTurn?: number): void {
+  private onUtterance(text: string, tagged: unknown, keyword = false, speechId?: string, speechTurn?: number, speechMs?: number, speechRms?: number): void {
     const mode: ListenMode = tagged === 'command' || tagged === 'interject' ? tagged : this.mode
     const startedWithBody = this.speechBodyBusy
     this.speechBodyBusy = false
@@ -761,9 +883,41 @@ export class VoiceController {
     debug(`utterance mode=${mode} finishable=${finishable} keyword=${keyword} mic=${this.micOpen} stopping=${this.stopping} text=${text.slice(0, 60)}`)
     if (!finishable) return this.poll()
     const settings = this.settings()
+    // 宿主侧最后一道噪声闸：即使子进程版本较旧或云端返回了幻觉文本，空白/纯标点、纯语气词、
+    // 过短或低能量片段也不会变成用户回合或插话。停止词/退下口令/关键词/唤醒词不受影响。
+    const noise = noiseReason(text, {
+      keyword,
+      wakeWords: settings.wakeWords,
+      interjectKeyword: settings.interjectKeyword,
+      dismissPhrases: settings.dismissPhrases,
+      speechMs,
+      speechRms,
+      minSpeechMs: settings.minSpeechMs,
+      minSpeechRms: settings.minSpeechRms,
+    })
+    if (noise !== undefined) {
+      this.trace.mark('utterance-noise', { speechId, turn: speechTurn, mode, outcome: noise })
+      debug(`utterance noise-dropped reason=${noise} mode=${mode} text=${text.slice(0, 60)}`)
+      return this.poll()
+    }
     if (mode === 'command') {
       const spoken = stripWakePrefix(text, settings.wakeWords)
       if (!spoken) return this.poll()
+      // 唤醒前缀剥掉后剩下的如果只是语气词/噪声（例如「阿岚，啊」），也不能变成指令。
+      const remainderNoise = noiseReason(spoken, {
+        fromWake: true,
+        wakeWords: settings.wakeWords,
+        interjectKeyword: settings.interjectKeyword,
+        dismissPhrases: settings.dismissPhrases,
+        speechMs,
+        speechRms,
+        minSpeechMs: settings.minSpeechMs,
+        minSpeechRms: settings.minSpeechRms,
+      })
+      if (remainderNoise !== undefined) {
+        this.trace.mark('utterance-noise', { speechId, turn: speechTurn, mode, outcome: remainderNoise })
+        return this.poll()
+      }
       if (isDismiss(spoken, settings.dismissPhrases)) return this.dismiss()
       this.options.send({ type: 'voice-prompt', text: spoken })
       this.activity()
@@ -777,7 +931,17 @@ export class VoiceController {
     // wake name first. During playback keep the acoustic/transcript keyword guard; the
     // separate VAD-accepted command path still handles ordinary speech over the speaker.
     // `keyword` also covers transcript mangling of the name itself.
-    if ((!startedWithBody && !bodyBusy(this.queue)) || keyword || isInterject(spoken, settings.interjectKeyword)) {
+    const direct = !startedWithBody && !bodyBusy(this.queue)
+    const named = keyword || isInterject(spoken, settings.interjectKeyword)
+    if (direct || named) {
+      // dsh.165 的无播报态直接插话不需要唤醒词；代价是一点环境声被转写成短句就会打断。
+      // 这里额外要求「实质指令」：非关键词文本去掉语气词/标点后要有足够信息量，
+      // 纯附和（嗯/好的）已由 isBackchannel 处理，纯语气词（啊/哦/那个/诶）单独成句直接丢。
+      if (!named && !isSubstantiveInstruction(spoken)) {
+        this.trace.mark('interject-noise', { speechId, turn: speechTurn, outcome: 'dropped' })
+        debug(`interject noise-dropped text=${spoken.slice(0, 60)}`)
+        return this.poll()
+      }
       return this.interject(spoken, speechId, speechTurn)
     }
     this.poll()
@@ -785,11 +949,12 @@ export class VoiceController {
 
   /** 开口之后出现了「硬性关掉」的情况，这句就不要了。只是执行结束、正文播完这种变化不算。 */
   private canFinish(mode: 'command' | 'interject'): boolean {
-    if (this.questionOpen || this.stopping || localBusy(this.queue) || !this.micOpen) return false
+    if (!this.micEnabled() || this.mobileQuiet() || this.questionOpen || this.stopping || localBusy(this.queue) || !this.micOpen) return false
     return mode === 'command' ? this.commandEnabled() : this.interjectEnabled()
   }
 
   private commandEnabled(): boolean {
+    if (!this.micEnabled() || this.mobileQuiet()) return false
     const settings = this.settings()
     return settings.commandEnabled && this.options.presence().asr
   }
@@ -881,6 +1046,8 @@ export class VoiceController {
     this.micKnown = false
     this.echoCancel = false
     this.device = false
+    this.discardedSpeechIds.clear()
+    this.silentPending = false
     this.mode = 'off'
     this.commandSeed = 300
     this.hold = false
@@ -1011,7 +1178,8 @@ export class VoiceController {
   private pushListen(force: boolean): void {
     const settings = this.settings()
     const presence = this.options.presence()
-    const mode = listenMode({
+    // 收音开关优先于一切内部状态：关麦时稳定 off，setPinned/turn end/idle 都恢复不了聆听。
+    const mode = this.micEnabled() && !this.mobileQuiet() ? listenMode({
       pinned: this.pinned,
       agentBusy: this.agentBusy,
       questionOpen: this.questionOpen,
@@ -1024,7 +1192,7 @@ export class VoiceController {
       interjectEnabled: this.interjectEnabled(),
       echoCancel: this.echoCancel,
       micOpen: this.micOpen,
-    })
+    }) : 'off'
     // The user is mid-sentence. Leaving transcription now would drop it, so wait until
     // the child reports the edge closed. A hard close (question, reply, stop, mic, setting)
     // still switches immediately because canFinish is false.

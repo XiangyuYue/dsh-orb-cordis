@@ -1,0 +1,168 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { collectEntryIds, parseCordisYaml } from './yaml-helper.mjs'
+
+const bundle = join(import.meta.dirname, '..')
+const patchText = readFileSync(join(bundle, 'cordis.patch.yml'), 'utf8')
+const patch = await parseCordisYaml(patchText)
+const inserted = patch.flatMap(entry => entry.insert ?? [])
+const presets = inserted.filter(entry => entry.name === '@deepseek-ai/dsh-agent-preset')
+const orb = presets.find(entry => entry.id === 'preset-computer-use')
+const plugins = orb.config.plugins
+const persona = plugins.find(plugin => plugin.id === 'persona').config.prefix
+
+describe('bundle patch structure', () => {
+  it('is valid YAML with unique ids in every mount scope', () => {
+    assert.equal(Array.isArray(patch), true)
+    const top = inserted.map(entry => entry.id)
+    assert.equal(new Set(top).size, top.length, 'top-level ids must be unique')
+    for (const preset of presets) {
+      const ids = collectEntryIds(preset.config.plugins)
+      assert.equal(new Set(ids).size, ids.length, `${preset.id} plugin ids must be unique`)
+    }
+  })
+
+  it('keeps the real preset names and never registers an illegal chat preset', () => {
+    assert.deepEqual(presets.map(entry => entry.config.id), ['computer-use', 'co-watch'])
+    assert.equal(presets.some(entry => entry.config.id === 'chat'), false)
+    assert.match(orb.config.name, /Computer Use/)
+  })
+
+  it('remounts code_agent inside computer-use and leaves the app-level registry outside', () => {
+    const ids = plugins.map(plugin => plugin.id)
+    const web = ids.indexOf('tool-web')
+    const codeAgent = ids.indexOf('tool-code-agent')
+    assert.ok(web >= 0 && codeAgent === web + 1, 'tool-code-agent must follow tool-web')
+    assert.equal(plugins[codeAgent].name, 'dsh-orb/computer-use/code-agent')
+    assert.equal(plugins.some(plugin => plugin.id === 'tool-read-feed'), false)
+    assert.equal(patchText.includes('dsh-orb/computer-use/read-feed'), false)
+    const registry = inserted.findIndex(entry => entry.id === 'orb-code-agent-registry')
+    const firstPreset = inserted.findIndex(entry => entry.id === 'preset-computer-use')
+    const host = inserted.findIndex(entry => entry.id === 'orb-host')
+    assert.ok(registry > firstPreset && registry < host, 'registry stays app-level, not inside the preset')
+    assert.equal(inserted[registry].name, 'dsh-orb/computer-use/code-agent-registry')
+  })
+})
+
+describe('foreground-secretary persona', () => {
+  it('states one foreground secretary and one responsive foreground', () => {
+    for (const text of [
+      '【你是谁】',
+      '你的角色是前台秘书：前台只有你一个',
+      '后台可以同时有多个 worker 帮你干活',
+      '绝不把即时的桌面操作派给后台 worker 去抢鼠标',
+      '闲聊时还是他的朋友阿岚',
+      '不用客服腔',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+  })
+
+  it('offers quick work here and proactively hands heavy work to code_agent', () => {
+    for (const text of [
+      '几秒内能答的闲聊、看法、记忆问答',
+      '调研和深入查资料：要多页检索、读多篇网页或资料并综合判断',
+      '写一个项目、写代码，或跨多个文件修改',
+      '跑构建、测试、安装软件、长命令',
+      '整理生成报告、文档、表格等交付物',
+      '预计超过 3~4 次工具调用，或会让他等半分钟以上',
+      '别把装软件、构建测试、跨文件开发推回给用户叫他去主窗口',
+      '不用等他明说',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+  })
+
+  it('teaches the real tool parameter names and real working directories', () => {
+    for (const text of [
+      '`task`（必填，字符串）',
+      '`cwd`（新建时必须显式传的绝对目录）',
+      '`session_id`（只在续作同一成果时传）',
+      '别写成 prompt 或别的字段',
+      '目标；验收标准（怎样算做完）；产出放哪（文件路径或明确结论）；约束和不要做什么',
+      '`D:\\dsh-home\\dsh_orb`',
+      '具体项目写项目真实目录',
+      '绝不写盘根',
+      'EPERM',
+      '不要再改 `cwd`',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+  })
+
+  it('forbids reciting session ids and requires non-blocking parallel delegation', () => {
+    for (const text of [
+      '拿到 `code_agent` 回执后',
+      '立刻用一句口语告诉他这件事已交给后台在跑',
+      '绝对不要念或贴 session id / 会话号',
+      '马上结束本轮，把话筒还给他',
+      '不循环轮询 `code_agent_status` 刷屏',
+      '另起一个新的 `code_agent` 并行跑',
+      '不要停掉或挤占还在跑的其他后台任务',
+      '另起新会话，不复用旧 `session_id`',
+      '`code_agent_status`（不用传参数）',
+      '`code_agent_stop` 并传它的 `session_id`',
+      '不要问他 id',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+  })
+
+  it('requires evidence and a short conclusion when a completion notice arrives', () => {
+    for (const text of [
+      '后台完成会以插件通知回来找你',
+      '先快速核实关键产出真实存在、结论有依据',
+      '读产物文件头或关键行',
+      '别盲信转述',
+      '简短结论 + 文件/位置',
+      '语音播报最多两句',
+      '不贴长报告，不念 session id',
+      '简短说一句结论就好',
+      '照实说没派成或停了',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+  })
+
+  it('removes the old stay-in-this-chat limitation and keeps approved GUI rules', () => {
+    for (const forbidden of [
+      '默认自己干',
+      '不把桌面操作派给别的 agent',
+      '请用户到主窗口处理',
+      '查资料和回答问题都在当前会话完成',
+      '要用户到主窗口处理',
+      '再说会话 id',
+    ]) assert.equal(persona.includes(forbidden), false, `old rule returned: ${forbidden}`)
+
+    for (const kept of [
+      '先读文字，不靠看图',
+      '先用 `ui_tree`',
+      '再用 `ui_act` 按编号操作',
+      '放在同一轮里一次发完',
+      '桌面操作不要手写 `cua_run_code`',
+      'frontmost 截图',
+      '回复最多两句、约六十个字',
+      '记忆可能是错的',
+      '没有出处的回答一律不许说',
+      '看文件和写记忆文件用 read / write / edit',
+    ]) assert.ok(persona.includes(kept), `approved rule lost: ${kept}`)
+  })
+})
+
+const standalonePath = join(bundle, '..', 'computer-use', 'presets', 'computer-use', 'agent.cordis.yml')
+const standaloneText = readFileSync(standalonePath, 'utf8')
+const standalone = await parseCordisYaml(standaloneText)
+
+describe('standalone computer-use preset mirror', () => {
+
+  it('declares no duplicate installed preset and mirrors the bundle compaction and pruner', () => {
+    assert.equal(standaloneText.includes('name: \'@deepseek-ai/dsh-agent-preset\''), false)
+    const group = standalone.find(entry => entry.id === 'compaction')
+    const bundleGroup = plugins.find(plugin => plugin.id === 'compaction')
+    for (const id of ['compaction-basic', 'tool-result-pruner']) {
+      const here = group.config.find(entry => entry.id === id)
+      const shipped = bundleGroup.config.find(entry => entry.id === id)
+      assert.deepEqual(here.config, shipped.config, `${id} drifted from the installed bundle preset`)
+    }
+  })
+
+  it('carries the same secretary delegation goal for standalone use', () => {
+    const standalonePersona = standalone.find(entry => entry.id === 'persona').config.prefix
+    for (const text of ['前台秘书', '后台可以同时有多个 worker', 'code_agent', 'task', 'cwd', 'session_id', '桌面操作不要手写 `cua_run_code`', 'ui_tree']) {
+      assert.ok(standalonePersona.includes(text), `standalone persona missing: ${text}`)
+    }
+    assert.equal(standalone.some(entry => entry.id === 'tool-code-agent'), true)
+  })
+})

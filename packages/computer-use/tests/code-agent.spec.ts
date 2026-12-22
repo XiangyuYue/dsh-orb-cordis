@@ -24,6 +24,7 @@ const CALLER = SessionId('cu-orb')
 const CALLER_B = SessionId('cu-orb-b')
 const STANDARD = SessionId('session-standard-1')
 const STANDARD_B = SessionId('session-standard-2')
+const STANDARD_C = SessionId('session-standard-3')
 
 function autoCwd(task: string, parent = '/workspace'): string {
   return uniqueDirectory(parent, slugFromTask(task))
@@ -289,6 +290,8 @@ afterEach(async () => {
 async function setup(options: {
   readonly headers?: Record<string, HeaderFacts>
   readonly createId?: SessionId
+  /** Session ids handed out by successive create calls; the last one repeats. */
+  readonly createIds?: readonly SessionId[]
   readonly owned?: boolean
   readonly workspaceId?: string
   readonly workspace?: 'miss' | 'throw' | 'invalid'
@@ -317,15 +320,18 @@ async function setup(options: {
     model: 'deepseek-reasoner',
     reasoningEffort: 'high',
   }
-  let nextId = options.createId ?? STANDARD
+  const createIds = options.createIds ?? [STANDARD, STANDARD_B]
+  let createIndex = 0
   const headers = new Map<string, HeaderFacts>(Object.entries(options.headers ?? {}))
   const live = options.live
   let agentsGetCalls = 0
   ctx.provide('sessionController', {
     async create(request: CreateRequest) {
       created.push(request)
-      const id = nextId
-      if (nextId === STANDARD) nextId = STANDARD_B
+      const id = options.createId !== undefined && createIndex === 0
+        ? options.createId
+        : createIds[Math.min(createIndex, createIds.length - 1)]!
+      createIndex += 1
       headers.set(id, {
         id,
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
@@ -424,19 +430,26 @@ async function setup(options: {
   return { ctx, created, prompted, selected, restored, operations, get agentsGetCalls() { return agentsGetCalls } }
 }
 
-function execute(
+async function execute(
   ctx: Context,
   args: Record<string, unknown>,
   agent: object | null = callerAgent(),
   toolName: string = TOOL_NAME,
 ) {
-  return ctx.tools.execute({
+  // DSH 0.3 runs a whole model step's calls as one batch; a single probe is a one-call batch.
+  const outcome = await ctx.tools.execute({
     signal: SIGNAL,
-    callId: ToolCallId('code-agent-1'),
-    name: toolName,
-    arguments: args,
+    calls: [{
+      type: 'tool-call',
+      id: ToolCallId('code-agent-1'),
+      name: toolName,
+      arguments: JSON.stringify(args),
+    }],
     ...(agent === null ? {} : { agent: agent as never }),
   })
+  const settled = outcome.results[0]
+  if (settled === undefined) throw new Error('tool batch returned no result')
+  return settled.result
 }
 
 describe('code_agent plugin', () => {
@@ -469,7 +482,8 @@ describe('code_agent plugin', () => {
     })
     expect(result.value).toEqual({ accepted: true, created: true, session_id: STANDARD })
     expect(text(result)).toContain(STANDARD)
-    expect(text(result)).toContain('Tell the user the background Code agent is running')
+    expect(text(result)).toContain('Tell the user in one short sentence that the background worker is running')
+    expect(text(result)).toContain('never read out a session id')
   })
 
   it('selects the stored background model before queueing a newly created session', async () => {
@@ -565,6 +579,158 @@ describe('code_agent plugin', () => {
     expect(prompted.map(request => request.sessionId)).toEqual([STANDARD, STANDARD_B])
   })
 
+  it('runs several background sessions for one caller in parallel and delivers each notice exactly once', async () => {
+    const caller = createFakeAgent(CALLER, { status: 'idle' })
+    const research = createFakeAgent(STANDARD, { status: 'running', assistant: 'Research notes ready.' })
+    const project = createFakeAgent(STANDARD_B, { status: 'running', assistant: 'Project scaffold written.' })
+    const tests = createFakeAgent(STANDARD_C, { status: 'running', assistant: 'All tests passed.' })
+    const live = new Map<SessionId, FakeAgent>([
+      [CALLER, caller],
+      [STANDARD, research],
+      [STANDARD_B, project],
+      [STANDARD_C, tests],
+    ])
+    const { ctx, created, prompted } = await setup({
+      live,
+      createIds: [STANDARD, STANDARD_B, STANDARD_C],
+    })
+
+    // The secretary hands three independent stretches over in the same step.
+    const results = await Promise.all([
+      execute(ctx, { task: 'Research topic A', cwd: '/workspace/research' }),
+      execute(ctx, { task: 'Write project B', cwd: '/workspace/project' }),
+      execute(ctx, { task: 'Run tests C', cwd: '/workspace/tests' }),
+    ])
+    expect(results.every(result => result.isError === false)).toBe(true)
+    expect(results.map(result => result.value)).toEqual(expect.arrayContaining([
+      { accepted: true, created: true, session_id: STANDARD },
+      { accepted: true, created: true, session_id: STANDARD_B },
+      { accepted: true, created: true, session_id: STANDARD_C },
+    ]))
+    expect(created).toHaveLength(3)
+    expect(created.every(request => request.agentPreset === 'standard')).toBe(true)
+    expect(created.map(request => request.cwd).sort()).toEqual(['/workspace/project', '/workspace/research', '/workspace/tests'])
+    expect(prompted.map(request => request.sessionId).sort()).toEqual([STANDARD, STANDARD_B, STANDARD_C].sort())
+
+    // Every accepted prompt is watched independently; none replaced another caller slot.
+    research.claimPrompt()
+    project.claimPrompt()
+    tests.claimPrompt()
+    research.emitStatus()
+    project.emitStatus()
+    tests.emitStatus()
+    await expect.poll(() => research.whenIdleCalls + project.whenIdleCalls + tests.whenIdleCalls).toBe(3)
+    const listed = await execute(ctx, {}, callerAgent(), STATUS_TOOL_NAME)
+    expect(listed.value).toMatchObject({ count: 3 })
+    expect((listed.value as { tasks: { session_id: string; status: string }[] }).tasks.map(task => [task.session_id, task.status]).sort())
+      .toEqual([[STANDARD, 'running'], [STANDARD_B, 'running'], [STANDARD_C, 'running']].sort())
+
+    // Out-of-order completion: C, then A, then B. Each completion yields its own notice once.
+    tests.resolveIdle()
+    await expect.poll(() => caller.followups.length).toBe(1)
+    research.resolveIdle()
+    await expect.poll(() => caller.followups.length).toBe(2)
+    project.resolveIdle()
+    await expect.poll(() => caller.followups.length).toBe(3)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(caller.followups).toHaveLength(3)
+    const notices = caller.followups.map(message => text({ content: message.content }))
+    const noticeFor = (sessionId: SessionId, task: string, outcome: string) => notices.filter(notice => (
+      notice.includes(sessionId) && notice.includes(task) && notice.includes(outcome)
+    ))
+    expect(noticeFor(STANDARD, 'Research topic A', 'Research notes ready.')).toHaveLength(1)
+    expect(noticeFor(STANDARD_B, 'Write project B', 'Project scaffold written.')).toHaveLength(1)
+    expect(noticeFor(STANDARD_C, 'Run tests C', 'All tests passed.')).toHaveLength(1)
+    // Each notice names exactly its own session, task, and outcome.
+    expect(notices.filter(notice => notice.includes(STANDARD))).toHaveLength(1)
+    expect(notices.filter(notice => notice.includes(STANDARD_B))).toHaveLength(1)
+    expect(notices.filter(notice => notice.includes(STANDARD_C))).toHaveLength(1)
+    const noticeA = noticeFor(STANDARD, 'Research topic A', 'Research notes ready.')[0]!
+    expect(noticeA).not.toContain('Project scaffold written.')
+    expect(noticeA).not.toContain('All tests passed.')
+    for (const message of caller.followups) {
+      expect(message.source).toMatchObject({ kind: 'computer-use', form: 'notice' })
+    }
+  })
+
+  it('continuing one background session aborts only its own previous watch', async () => {
+    const caller = createFakeAgent(CALLER, { status: 'idle' })
+    const draftMessages: FakeMessage[] = [{ role: 'assistant', content: [{ type: 'text', text: 'Draft A done.' }] }]
+    const draft = createFakeAgent(STANDARD, { status: 'running', messages: draftMessages })
+    const research = createFakeAgent(STANDARD_B, { status: 'running', assistant: 'Research B done.' })
+    const live = new Map<SessionId, FakeAgent>([[CALLER, caller], [STANDARD, draft], [STANDARD_B, research]])
+    const { ctx, prompted } = await setup({ live })
+    await execute(ctx, { task: 'Draft A' })
+    await execute(ctx, { task: 'Research B' })
+    draft.claimPrompt()
+    research.claimPrompt()
+    draft.emitStatus()
+    research.emitStatus()
+    await expect.poll(() => draft.whenIdleCalls + research.whenIdleCalls).toBe(2)
+
+    // Continue A while both stretches are still running: only A's first watch is superseded.
+    const continued = await execute(ctx, { task: 'Revise A', session_id: STANDARD })
+    expect(continued.isError).toBe(false)
+    expect(prompted.filter(request => request.sessionId === STANDARD)).toHaveLength(2)
+    draft.claimPrompt()
+    draft.emitStatus()
+    await expect.poll(() => draft.whenIdleCalls).toBe(2)
+
+    // B finishes first; A's continuation must not have touched B's watch.
+    research.resolveIdle()
+    await expect.poll(() => caller.followups.length).toBe(1)
+    const noticeB = text({ content: caller.followups[0]!.content })
+    expect(noticeB).toContain(STANDARD_B)
+    expect(noticeB).toContain('Research B')
+    expect(noticeB).toContain('Research B done.')
+
+    // A's first stretch finishing yields no stale notice; only the continued stretch reports.
+    draftMessages[0] = { role: 'assistant', content: [{ type: 'text', text: 'Revised A done.' }] }
+    draft.resolveIdle()
+    await expect.poll(() => caller.followups.length).toBe(2)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(caller.followups).toHaveLength(2)
+    const notices = caller.followups.map(message => text({ content: message.content }))
+    const noticeA = notices.filter(notice => notice.includes(STANDARD))
+    expect(noticeA).toHaveLength(1)
+    expect(noticeA[0]).toContain('Revise A')
+    expect(noticeA[0]).toContain('Revised A done.')
+    expect(noticeA[0]).not.toContain('Draft A done.')
+  })
+
+  it('stopping one background session leaves parallel workers and their notices running', async () => {
+    const caller = createFakeAgent(CALLER, { status: 'idle' })
+    const draft = createFakeAgent(STANDARD, { status: 'running', assistant: 'Partial A.' })
+    const research = createFakeAgent(STANDARD_B, { status: 'running', assistant: 'Research B done.' })
+    const live = new Map<SessionId, FakeAgent>([[CALLER, caller], [STANDARD, draft], [STANDARD_B, research]])
+    const { ctx } = await setup({ live })
+    await execute(ctx, { task: 'Draft A' })
+    await execute(ctx, { task: 'Research B' })
+    draft.claimPrompt()
+    research.claimPrompt()
+    draft.emitStatus()
+    research.emitStatus()
+    await expect.poll(() => draft.whenIdleCalls + research.whenIdleCalls).toBe(2)
+
+    const stopped = await execute(ctx, { session_id: STANDARD }, callerAgent(), STOP_TOOL_NAME)
+    expect(stopped.isError).toBe(false)
+    expect(draft.cancelCalls).toEqual([{ cause: { kind: 'user' } }])
+    expect(research.cancelCalls).toEqual([])
+    draft.resolveIdle()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(caller.followups).toEqual([])
+
+    research.resolveIdle()
+    await expect.poll(() => caller.followups.length).toBe(1)
+    const notice = text({ content: caller.followups[0]!.content })
+    expect(notice).toContain(STANDARD_B)
+    expect(notice).toContain('Research B done.')
+    expect(notice).not.toContain(STANDARD)
+    // The stopped session stays continuable and both sessions remain listed.
+    const listed = await execute(ctx, {}, callerAgent(), STATUS_TOOL_NAME)
+    expect(listed.value).toMatchObject({ count: 2 })
+  })
+
   it('refuses this Computer Use session, unregistered sessions, and cwd conflicts', async () => {
     const { ctx } = await setup()
     const self = await execute(ctx, { task: 'no', session_id: CALLER })
@@ -649,24 +815,42 @@ describe('code_agent plugin', () => {
     expect(omitted.created).toEqual([{ agentPreset: 'standard' }])
   })
 
-  it('keeps code_agent out of the default policy while preserving its standalone tool contract', async () => {
+  it('teaches the secretary delegation model in policy and the tool description', async () => {
     const { ctx } = await setup()
-    expect(POLICY).toContain('visible GUI uses UIA first')
-    expect(POLICY).toContain('research uses web_search/web_fetch')
-    expect(POLICY).toContain('Do not delegate ordinary clicks or searches')
-    expect(POLICY).toContain('multi-file development belong in the main window')
-    expect(POLICY).not.toContain('code_agent_status')
-    expect(POLICY).not.toContain('code_agent_stop')
+    // Foreground secretary: GUI/small/real-time work here; heavy work goes to background workers.
+    expect(POLICY).toContain("You are the user's secretary in the foreground")
+    expect(POLICY).toContain('Visible GUI uses UIA first')
+    expect(POLICY).toContain('Do not hand-write cua_run_code')
+    expect(POLICY).toContain('Delegate heavy work to background workers with code_agent proactively')
+    expect(POLICY).toContain('the user does not need to say "delegate" or "use code_agent"')
+    expect(POLICY).toContain('Never say you have no shell for these and never tell the user to do them in the main window')
+    expect(POLICY).toContain('One foreground, many background workers')
+    expect(POLICY).toContain('for each independent task call code_agent without session_id')
+    expect(POLICY).toContain('starting as many parallel sessions as there are independent tasks')
+    expect(POLICY).toContain('ALWAYS pass cwd as an existing absolute directory')
+    expect(POLICY).toContain('ask the user with ask_user_question')
+    expect(POLICY).toContain('returns as soon as the background session accepts the task; it does not wait for the work to finish')
+    expect(POLICY).toContain('Do not call wait, long_wait, or bash sleep to poll a background worker')
+    expect(POLICY).toContain('Never read session ids aloud to the user')
+    expect(POLICY).toContain('Call code_agent_status when the user asks about background progress and code_agent_stop to cancel one background task')
+    // The old anti-delegation and main-window guidance must not come back.
+    expect(POLICY).not.toContain('belong in the main window')
+    expect(POLICY).not.toContain('Do not delegate ordinary clicks or searches')
+    expect(POLICY).not.toContain('explain that limitation plainly')
     expect(POLICY).toContain('one short sentence of normal reply text')
     expect(POLICY).toContain('not reasoning')
     expect(POLICY).toContain('Never start that work with tools alone')
     const schema = ctx.tools.getAll().find(entry => entry.name === TOOL_NAME)
-    expect(schema?.description).toContain('Omit session_id')
+    expect(schema?.description).toContain("You are the user's secretary")
+    expect(schema?.description).toContain('Call it proactively, without waiting for the user to ask for delegation')
+    expect(schema?.description).toContain('One foreground, many background workers')
+    expect(schema?.description).toContain('omit session_id to start a new blank standard session')
     expect(schema?.description).toContain('Pass session_id')
-    expect(schema?.description).toContain('Do not pass a previous id')
+    expect(schema?.description).toContain('Never reuse an unrelated session')
+    expect(schema?.description).toContain('never read it aloud or show it to the user')
     expect(schema?.description).toContain('Do not call wait, long_wait, or bash sleep')
     expect(schema?.description).toContain('plugin notice')
-    expect(schema?.description).toContain('still digging')
+    expect(schema?.description).toContain('ALWAYS pass cwd as an existing absolute directory')
     expect(schema?.description).toContain('Do not recite a long report')
     expect(ctx.tools.get(TOOL_NAME)?.presentCall?.({ task: 'Write a Word document' })).toMatchObject({
       card: 'generic',
@@ -683,12 +867,11 @@ describe('code_agent plugin', () => {
         session_id: STANDARD,
       },
     })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL,
-      callId: ToolCallId('code-agent-1'),
-      name: TOOL_NAME,
-      arguments: { task: 'Write a Word document' },
-    })).toEqual({ kind: 'parallel' })
+    // DSH 0.3 dropped ctx.tools.executionMode; the registered definition's isConcurrencySafe is
+    // what lets parallel code_agent calls share one model step.
+    expect(ctx.tools.get(TOOL_NAME)?.isConcurrencySafe?.({ task: 'Write a Word document' })).toBe(true)
+    expect(ctx.tools.get(STATUS_TOOL_NAME)?.isConcurrencySafe?.({})).toBe(true)
+    expect(ctx.tools.get(STOP_TOOL_NAME)?.isConcurrencySafe?.({ session_id: STANDARD })).toBe(true)
   })
 
   it('returns before the Code session is idle', async () => {
@@ -708,6 +891,16 @@ describe('code_agent plugin', () => {
     expect(text({ content: caller.followups[0]!.content })).toContain('Wrote the Word document.')
     expect(text({ content: caller.followups[0]!.content })).toContain('Write a Word document')
     expect(text({ content: caller.followups[0]!.content })).not.toContain(BACKGROUND_ROLE)
+  })
+
+  it('hard-codes background worker safety boundaries into every queued task', () => {
+    expect(BACKGROUND_ROLE).toContain('never read, copy, or reveal credentials or secrets')
+    expect(BACKGROUND_ROLE).toContain('.env files, API keys, tokens, private keys, SSH or GPG key material, browser cookies, or password vaults')
+    expect(BACKGROUND_ROLE).toContain('Do not perform destructive bulk deletions, format disks, modify system partitions or the system registry, or shut down or reboot the machine.')
+    expect(BACKGROUND_ROLE).toContain("Do not upload the user's local private files to external services or public links.")
+    expect(BACKGROUND_ROLE).toContain('Do not install system-level drivers, services, or startup/autostart entries unless the current task explicitly asks to install that software.')
+    expect(BACKGROUND_ROLE).toContain('irreversible destructive action the user did not clearly authorize, skip it and explain why in your final summary')
+    expect(queuedTaskText('Do the work')).toContain(BACKGROUND_ROLE)
   })
 
   it('parks the notice until the Computer Use caller is idle', async () => {

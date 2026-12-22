@@ -354,6 +354,27 @@ describe('apply overlay guard wiring', () => {
   const contexts: Context[] = []
   const homes: string[] = []
 
+  type ToolOutcome = Awaited<ReturnType<Context['tools']['execute']>>
+  /** DSH 0.3 runs a whole model step as a batch; this probe is a one-call click batch. */
+  async function clickOnce(host: Context, id: string): Promise<ToolOutcome['results'][number]['result']> {
+    const outcome = await host.tools.execute({
+      signal: SIGNAL,
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId(id),
+        name: 'click',
+        arguments: JSON.stringify({ screen_index: 0, position: [0, 0] }),
+      }],
+      agent: {
+        options: {},
+        session: { requestHeader: () => ({ config: { provider: 'visual', model: 'vision-model' } }) },
+      } as never,
+    })
+    const settled = outcome.results[0]
+    if (settled === undefined) throw new Error('tool batch returned no result')
+    return settled.result
+  }
+
   afterEach(async () => {
     for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
     await Promise.all(homes.splice(0).map(home => rm(home, { recursive: true, force: true })))
@@ -375,16 +396,7 @@ describe('apply overlay guard wiring', () => {
       { provider: 'visual', id: 'vision-model', name: 'Vision', inputModalities: ['text', 'image'] },
     ]))
     apply(host, { postActionWaitMs: 0 })
-    const result = await host.tools.execute({
-      signal: SIGNAL,
-      callId: ToolCallId('unguarded-click'),
-      name: 'click',
-      arguments: { screen_index: 0, position: [0, 0] },
-      agent: {
-        options: {},
-        session: { requestHeader: () => ({ config: { provider: 'visual', model: 'vision-model' } }) },
-      } as never,
-    })
+    const result = await clickOnce(host, 'unguarded-click')
     expect(result.isError).toBe(false)
     expect(platformBackend.click).toHaveBeenCalled()
   })
@@ -409,16 +421,7 @@ describe('apply overlay guard wiring', () => {
       { provider: 'visual', id: 'vision-model', name: 'Vision', inputModalities: ['text', 'image'] },
     ]))
     apply(host, { postActionWaitMs: 0 })
-    const result = await host.tools.execute({
-      signal: SIGNAL,
-      callId: ToolCallId('guard-click'),
-      name: 'click',
-      arguments: { screen_index: 0, position: [0, 0] },
-      agent: {
-        options: {},
-        session: { requestHeader: () => ({ config: { provider: 'visual', model: 'vision-model' } }) },
-      } as never,
-    })
+    const result = await clickOnce(host, 'guard-click')
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('cloaked-input')
   })
@@ -444,16 +447,7 @@ describe('apply overlay guard wiring', () => {
       withInput: () => Promise.reject(new Error('cloaked-input')),
     }))
     platformBackend.click.mockClear()
-    const result = await host.tools.execute({
-      signal: SIGNAL,
-      callId: ToolCallId('guard-late-click'),
-      name: 'click',
-      arguments: { screen_index: 0, position: [0, 0] },
-      agent: {
-        options: {},
-        session: { requestHeader: () => ({ config: { provider: 'visual', model: 'vision-model' } }) },
-      } as never,
-    })
+    const result = await clickOnce(host, 'guard-late-click')
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('cloaked-input')
     expect(platformBackend.click).not.toHaveBeenCalled()
@@ -479,16 +473,7 @@ describe('apply overlay guard wiring', () => {
       { provider: 'visual', id: 'vision-model', name: 'Vision', inputModalities: ['text', 'image'] },
     ]))
     apply(host.extend(), { postActionWaitMs: 0 })
-    const result = await host.tools.execute({
-      signal: SIGNAL,
-      callId: ToolCallId('guard-child-click'),
-      name: 'click',
-      arguments: { screen_index: 0, position: [0, 0] },
-      agent: {
-        options: {},
-        session: { requestHeader: () => ({ config: { provider: 'visual', model: 'vision-model' } }) },
-      } as never,
-    })
+    const result = await clickOnce(host, 'guard-child-click')
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('cloaked-input')
   })

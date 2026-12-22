@@ -92,7 +92,7 @@ async function harness(adapter: LlmAdapter) {
   contexts.push(ctx)
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(LocalAttachmentStore, { dshHome: home })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   const backend = createFakeDesktopBackend()
   applyComputerUse(ctx, backend, resolveComputerUseConfig({ postActionWaitMs: 0 }))
   ctx.llm.registerAdapter(['mock'], adapter)

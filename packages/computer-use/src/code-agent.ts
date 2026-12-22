@@ -52,36 +52,41 @@ export const STATUS_TOOL_NAME = 'code_agent_status'
 /** Model-visible tool that stops one of this Computer Use caller's Code sessions. */
 export const STOP_TOOL_NAME = 'code_agent_stop'
 
-const DESCRIPTION = 'Delegate one stretch of file search or file production to a standard-mode Code agent that appears in the desktop sidebar like a user-created session. '
-  + 'Do the stretch in this chat when it is visible GUI or when one search or one command will answer or feed the next click. A second search that you expect will hit the point stays here. '
-  + 'Do not call this tool for visible GUI work such as opening WeChat or clicking a button in Pages — use the GUI tools instead. '
-  + 'Do not call this tool for a short lookup such as today\'s weather or current headlines — use web_search or web_fetch in this chat. '
-  + 'Call this tool when you are still digging through files, searches, or commands, or when the user asked for a file, document, spreadsheet, or site. The last step being a click does not keep the investigation here. '
-  + 'Omit session_id to create a new blank standard session: write a Word document, make a gobang game, write an HTML research report, or any task that is not a follow-up to a previous code_agent result. '
-  + 'Pass session_id with the id returned by an earlier code_agent result when continuing the same artifact, for example making that Word document\'s font green, or another stretch of the same investigation. '
-  + 'Do not pass a previous id when the new work is unrelated. '
-  + 'session_id must be a session this Computer Use agent started. '
-  + 'task is the stretch to enqueue. The call returns after the standard session accepts the message; it does not wait for that session to finish. '
-  + 'Tell the user the background Code agent is running. Continue with a GUI action in this turn only when it does not need this result; otherwise end the turn. Do not call wait, long_wait, or bash sleep to poll that session. '
-  + 'A plugin notice arrives later when that session is idle and this session is idle; then decide again: do remaining GUI, or call code_agent with that session_id for another stretch, and tell the user the short conclusion. Do not recite a long report. '
-  + 'Pass cwd when the user named a path or said this folder and <frontmost_folder> is present. '
+const DESCRIPTION = 'Delegate a stretch of professional work to a background Code agent — a standard-mode session that appears in the desktop sidebar like a user-created session — and keep serving the user in the foreground. '
+  + 'You are the user\'s secretary: visible GUI work, computer use, small tasks, and real-time interactive requests stay in this chat and use the GUI tools. '
+  + 'Do not call this tool for visible GUI work such as opening WeChat or clicking a button in Pages. '
+  + 'Call it proactively, without waiting for the user to ask for delegation, for research and deep lookups, writing a project, document, spreadsheet, or site, complex multi-step or cross-file development, builds, tests, software installation, or any long-running task that does not need the screen. '
+  + 'A quick lookup that one web_search or web_fetch answers directly stays in this chat. '
+  + 'One foreground, many background workers: omit session_id to start a new blank standard session for each independent task, and call this tool again for every unrelated task so they run in parallel. '
+  + 'Pass session_id with the id returned by an earlier code_agent result only when continuing that same artifact or investigation, for example making that Word document\'s font green. Never reuse an unrelated session\'s id. '
+  + 'session_id must be a session this Computer Use agent started. session_id is an internal handle for tool arguments only: never read it aloud or show it to the user. '
+  + 'task is the work to enqueue. The call returns as soon as the background session accepts the message; it never waits for that session to finish, so you stay free to take the user\'s next request, answer questions, or start more workers. '
+  + 'Do not call wait, long_wait, or bash sleep to poll that session. '
+  + 'Tell the user in one short sentence that the background worker is running. '
+  + 'A plugin notice arrives later when that background session finishes and this session is idle, carrying the worker\'s result. Then tell the user the short conclusion, do the remaining GUI the result makes possible, or call code_agent with that session_id for another stretch. Do not recite a long report. '
+  + 'ALWAYS pass cwd as an existing absolute directory: a path the user named, <frontmost_folder> when the user says here or this folder and it is present, or the known workspace directory. '
   // 2026-11-19：原来的文案是「Omit cwd to create a new subdirectory under this session\'s workspace」，
   // 而她的会话工作区根是 `D:\\`——省略 cwd 就会去 mkdir 盘根，`EPERM` 直接失败（11-16 装 LibreCAD 废过一次）。
   // 提示词里写「必须显式传 cwd」她也照省不误，因为工具描述本身在教她省。改这里比改提示词管用。
-  + 'ALWAYS pass cwd: an existing absolute directory. Omitting it asks the harness to create a directory '
-  + 'under this session\'s workspace, which fails with EPERM when that workspace is a drive root. '
+  + 'Omitting cwd asks the harness to create a directory under this session\'s workspace, which fails with EPERM when that workspace is a drive root. '
   + 'session_id cannot target this Computer Use session, a subagent child, or a non-standard session.'
+  + ' The background worker follows hard safety boundaries: never read or share credentials or secrets, never make destructive system changes, never upload local private files to external services, and never install system-level software unless the task explicitly asks for it; skip any unauthorized irreversible action and report why.'
 
 /**
  * Role text appended to every queued `code_agent` task.
  * The completion notice keeps the model task only.
  */
-export const BACKGROUND_ROLE = 'You are the background worker for a Computer Use session. You do not see the screen and you do not talk to the user. '
-  + 'If this task asks for a file, document, spreadsheet, or site, produce it, reply with its path, and stop. '
-  + 'Otherwise search or run commands only until you can answer, including a second search when the first missed the point. '
-  + 'Reply in a few sentences with the paths or results that matter, then stop. Do not write a report or create extra files.'
+export const BACKGROUND_ROLE = 'You are the background worker for a foreground Computer Use secretary session. You do not see the screen, you do not talk to the user, and you must not touch the mouse, keyboard, clipboard, or any GUI: the foreground secretary owns the desktop. '
+  + 'Work only with your shell, file, and web tools, and do the task yourself: do not call code_agent, do not delegate to other agents or subagents, and do not wait for the user. '
+  + 'If this task asks for a file, document, spreadsheet, site, or project, produce it at a real path and verify it; if it asks for research or an answer, investigate until you can answer. '
+  + 'Finish with a concise result for the secretary: what you did, the key findings or delivered paths, any commands or tests you ran, and anything unfinished or risky. Do not write a long report or create files nobody asked for.'
+  + ' Hard safety boundaries: never read, copy, or reveal credentials or secrets such as .env files, API keys, tokens, private keys, SSH or GPG key material, browser cookies, or password vaults. '
+  + 'Do not perform destructive bulk deletions, format disks, modify system partitions or the system registry, or shut down or reboot the machine. '
+  + 'Do not upload the user\'s local private files to external services or public links. '
+  + 'Do not install system-level drivers, services, or startup/autostart entries unless the current task explicitly asks to install that software. '
+  + 'If a task asks for an irreversible destructive action the user did not clearly authorize, skip it and explain why in your final summary; never carry it out on your own.'
 
-const RUNNING_RESULT = 'Tell the user the background Code agent is running. Continue with a GUI action in this turn only when it does not need this result; otherwise end the turn.'
+const RUNNING_RESULT = 'Tell the user in one short sentence that the background worker is running; never read out a session id. Keep serving the user without waiting for that result: answer the next request, do visible GUI, or start more workers.'
 
 /**
  * User message queued on the standard session.
@@ -92,14 +97,16 @@ export function queuedTaskText(task: string): string {
   return `${task}\n\n${BACKGROUND_ROLE}`
 }
 
-const STATUS_DESCRIPTION = 'List background Code agent sessions this Computer Use agent started. '
+const STATUS_DESCRIPTION = 'List background Code agent sessions this Computer Use agent started, including several parallel workers from the same chat. '
   + 'Returns the count plus each task name, working directory, and running or idle status. '
+  + 'Use it when the user asks about background progress, what is running, or where a task runs. '
   + 'Does not include sessions from other Computer Use chats or the main window. '
-  + 'Stopped and finished sessions stay listed as idle so they can be continued.'
+  + 'Stopped and finished sessions stay listed as idle so they can be continued. '
+  + 'The session ids are internal handles for code_agent and code_agent_stop; never read them aloud to the user.'
 
-const STOP_DESCRIPTION = 'Stop a background Code agent this Computer Use agent started. '
-  + 'Cancels the current turn and drops queued follow-ups. The session stays idle so a later code_agent call with the same session_id can continue. '
-  + 'Does not delete files. session_id is required and must be a session this Computer Use agent started.'
+const STOP_DESCRIPTION = 'Stop one background Code agent this Computer Use agent started, leaving its other parallel workers running. '
+  + 'Cancels that session\'s current turn and drops its queued follow-ups. The session stays idle so a later code_agent call with the same session_id can continue. '
+  + 'Does not delete files. session_id is required and must be a session this Computer Use agent started; never read it aloud to the user.'
 
 interface HeaderFacts {
   readonly id: SessionId
@@ -322,19 +329,20 @@ export function apply(ctx: Context): void {
       task: {
         type: 'string',
         required: true,
-        description: 'User message to enqueue on a standard session. Required.',
+        description: 'The work to hand to the background worker: a self-contained brief with the goal, constraints, and expected deliverable. Required.',
       },
       session_id: {
         type: 'string',
         description:
-          'Existing standard session this Computer Use agent started. Omit to create a blank session. '
-          + 'Required when following up on the same artifact; forbidden when starting unrelated work.',
+          'Existing standard session this Computer Use agent started. Omit to create a new blank session for an independent task. '
+          + 'Pass only to continue the same artifact or investigation; never reuse an unrelated session\'s id. '
+          + 'Internal handle: never read it aloud to the user.',
       },
       cwd: {
         type: 'string',
         description:
-          'Workspace directory for a newly created session. Pass a named path or <frontmost_folder>. '
-          + 'Omit to create a new subdirectory under this Computer Use session\'s cwd.',
+          'Existing absolute workspace directory for a newly created session: a path the user named, <frontmost_folder>, or the known workspace directory. '
+          + 'Always pass it. The fallback subdirectory under this Computer Use session\'s cwd is only a safety net and fails on a drive root.',
       },
     },
     output: {

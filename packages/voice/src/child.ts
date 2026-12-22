@@ -22,6 +22,7 @@ import { synthesizeCustom } from './custom-tts.ts'
 import { DEFAULT_QWEN_SPEED, DEFAULT_QWEN_VOICE } from './qwen.ts'
 import { isRecoverableSpeakerError } from './speaker.ts'
 import { DEFAULT_TTS_VOLUME, scaledSample } from './volume.ts'
+import { DEFAULT_MIN_SPEECH_MS, DEFAULT_MIN_SPEECH_RMS, noiseReason } from './noise.ts'
 import { captureBinary, CpalCapture, NativeCapture, type CaptureSource } from './capture.ts'
 import { type VoiceSettings } from './settings.ts'
 import { VoiceTrace } from './trace.ts'
@@ -34,6 +35,9 @@ interface Job {
   from: number
   to: number
   keyword: boolean
+  /** 原始 VAD 语音段（不含 pre-roll/补头）的时长毫秒与 RMS，用于噪声门槛。 */
+  speechMs: number
+  speechRms: number
   local?: boolean
 }
 
@@ -153,9 +157,9 @@ class VadEar {
     return this.detected
   }
   private readonly onSpeech: (open: boolean) => void
-  private readonly onSegment: (samples: Float32Array) => void
+  private readonly onSegment: (samples: Float32Array, speech: { durationMs: number, rms: number }) => void
 
-  constructor(vad: VadEar['detector'], padSeconds: number, minSilence: number, onSpeech: (open: boolean) => void, onSegment: (samples: Float32Array) => void) {
+  constructor(vad: VadEar['detector'], padSeconds: number, minSilence: number, onSpeech: (open: boolean) => void, onSegment: (samples: Float32Array, speech: { durationMs: number, rms: number }) => void) {
     this.detector = vad
     this.padSamples = Math.round(padSeconds * TARGET_RATE)
     this.minSilenceSamples = Math.round(minSilence * TARGET_RATE)
@@ -238,9 +242,19 @@ class VadEar {
         if (head.length) speech = concat(head, segment.samples)
       }
       this.lastEnd = end
+      // 噪声门槛只统计 VAD 自己产出的原始语音段：不含 pre-roll/补头，也不含尾部静音。
+      // 直接复用已有 PCM，不另做重采样或第二次扫描。
+      const raw = segment.samples
+      let sum = 0
+      for (let i = 0; i < raw.length; i += 1) {
+        const sample = raw[i] ?? 0
+        sum += sample * sample
+      }
+      const speechMs = raw.length / TARGET_RATE * 1000
+      const speechRms = raw.length > 0 ? Math.sqrt(sum / raw.length) : 0
       // Front() is only valid until Pop/Reset. enqueue() copies the samples
       // synchronously, so finish that copy before invalidating the native view.
-      this.onSegment(speech)
+      this.onSegment(speech, { durationMs: speechMs, rms: speechRms })
       this.detector.pop()
       // sherpa VAD otherwise stops opening after four drained segments even
       // though PCM keeps arriving. enqueue() has copied the samples, so the
@@ -323,7 +337,13 @@ class Engine {
   private jobs: Job[] = []
   private decoding = false
   private jobId = 0
-  private readonly pending = new Map<number, { mode: ListenMode, speechId: string, from: number, to: number, keyword: boolean }>()
+  /** 当前真正在跑的识别任务；取消/关麦后旧结果回来时不会误清解码标志或复活任务。 */
+  private activeJobId: number | undefined
+  /** 关麦时中止在途的云端识别。 */
+  private cloudAbort: AbortController | undefined
+  /** 收音开关：true 时 PCM 在进入 KWS/VAD/ASR 之前就被丢弃，缓冲全部复位。 */
+  private micMuted = false
+  private readonly pending = new Map<number, { mode: ListenMode, speechId: string, from: number, to: number, keyword: boolean, speechMs: number, speechRms: number }>()
   /** The mode at the moment this utterance opened. command and interject share one segment. */
   private segmentMode: ListenMode = 'off'
   /** Correlates this VAD phrase with ASR, host intent and the resulting Agent turn. */
@@ -382,6 +402,9 @@ class Engine {
   configure(message: ConfigureMessage): void {
     this.settings = message.settings
     this.paths = message.paths
+    // 收音开关随 configure 同步：关闭时立刻复位 VAD/KWS/ASR 缓冲，开麦时清掉关麦期间的一切残留。
+    if (this.settings?.micEnabled === false) this.applyMicMute(true)
+    else if (this.settings?.micEnabled === true) this.applyMicMute(false)
     // 上次已经证明这台机器的 node-cpal 只会给零值流，就别再拿一条哑流去等唤醒词。
     this.readCaptureState()
     debug(`configure backend=${this.settings?.ttsBackend ?? 'local'} key=${this.settings?.qwenApiKey?.trim() ? 'yes' : 'no'} voice=${this.settings?.qwenVoice ?? ''} speed=${this.settings?.qwenSpeed ?? ''} volume=${this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME} tts=${this.settings?.ttsEnabled === true}`)
@@ -395,6 +418,11 @@ class Engine {
   }
 
   listen(mode: ListenMode, seedMs: number, device = true): void {
+    // 关麦期间无论宿主发来什么聆听模式，子进程都只认 off，且不占设备。
+    if (this.micMuted) {
+      mode = 'off'
+      device = false
+    }
     const previous = this.mode
     this.mode = mode
     const wasTranscribing = transcribing(previous)
@@ -403,7 +431,9 @@ class Engine {
     if (wasTranscribing && !nowTranscribing) {
       // Playback just ended under a collapsed ball, or listen turned off mid-sentence.
       // Keep the phrase the user already spoke instead of dropping it with the mode.
-      this.vad?.flush()
+      // 关麦是唯一例外：正在说的那一段直接作废，不得稍后补发。
+      if (this.micMuted) this.vad?.reset()
+      else this.vad?.flush()
       emit({ type: 'level', value: 0 })
     }
     if (mode === 'wake' && previous !== 'wake' && this.kws && this.kwsStream) this.kws.reset(this.kwsStream)
@@ -683,18 +713,60 @@ class Engine {
     }
     if (this.bargeInTimer !== undefined) return
     const player = this.player
-    if (player === undefined || this.settings?.bargeIn === false) return
+    if (player === undefined || this.settings?.bargeIn === false || this.micMuted) return
+    // 普通说话打断要持续到 minSpeechMs 才成立，避免一点环境声就把播报掐掉；
+    // 关键词打断走 feedKeywords 的即时路径，不受这个等待影响。
+    const wait = Math.max(250, this.settings?.minSpeechMs ?? DEFAULT_MIN_SPEECH_MS)
     this.bargeInTimer = setTimeout(() => {
       this.bargeInTimer = undefined
-      if (this.player !== player || this.vad?.speaking !== true) return
+      if (this.player !== player || this.vad?.speaking !== true || this.micMuted) return
       debug('barge-in: host arbitrates user speech before playback stops')
       const speechId = this.segmentSpeechId
       this.trace.mark('barge-in', { speechId, mode: 'vad' })
       // VAD alone is not enough to distinguish a backchannel from a new command.
       // The host briefly arbitrates partial/final text before stopping playback.
       emit({ type: 'barge-in', reason: 'vad', ...(speechId ? { speechId } : {}) })
-    }, 250)
+    }, wait)
     this.bargeInTimer.unref?.()
+  }
+
+  /** 宿主麦克风开关消息入口（也可由 configure 的 micEnabled 触发）。 */
+  setMicMuted(muted: boolean): void {
+    this.applyMicMute(muted)
+  }
+
+  /**
+   * 只开关“收音聆听”。TTS 播放、合成、镜像音频不经过这里，所以关麦时照常播报。
+   * 进入关麦：清掉 barge-in 定时器、复位 VAD/KWS、丢弃 ring 与待识别队列、中止在途云识别；
+   * 进入开麦：同样清一遍，确保关麦期间的底噪不会积在 pre-roll 里开麦瞬间爆出来。
+   */
+  private applyMicMute(muted: boolean): void {
+    const changed = this.micMuted !== muted
+    this.micMuted = muted
+    if (changed || muted) this.discardListening()
+    if (changed) debug(`mic-mute ${muted ? 'on' : 'off'}`)
+  }
+
+  /** 丢弃一切“正在收音/正在识别”的状态；不触碰播放器与 TTS 任务。 */
+  private discardListening(): void {
+    if (this.bargeInTimer !== undefined) {
+      clearTimeout(this.bargeInTimer)
+      this.bargeInTimer = undefined
+    }
+    this.vad?.reset()
+    this.pendingFrames = []
+    this.voiceRun = 0
+    this.armedKeyword = false
+    this.ring.clear()
+    this.meter.reset()
+    if (this.kws && this.kwsStream) this.kws.reset(this.kwsStream)
+    this.jobs = []
+    this.pending.clear()
+    this.activeJobId = undefined
+    this.decoding = false
+    this.cloudAbort?.abort()
+    this.cloudAbort = undefined
+    emit({ type: 'level', value: 0 })
   }
 
   stopSpeak(): void {
@@ -721,6 +793,7 @@ class Engine {
   /** Keep the input device only while the host asked for it and a listening column can run. */
   private micWanted(): boolean {
     if (!this.hostDevice) return false
+    if (this.micMuted || this.settings?.micEnabled === false) return false
     const settings = this.settings
     const paths = this.paths
     if (!settings || !paths) return false
@@ -1025,6 +1098,9 @@ class Engine {
       if (magnitude > this.startupPeak) this.startupPeak = magnitude
       if (magnitude > framePeak) framePeak = magnitude
     }
+    // 彻底截断：关麦期间 PCM 在进入 ring / KWS / VAD / ASR 之前就丢掉，连 pre-roll 都不积。
+    // 底层采集若因切换时序晚到几帧，也只会走到这里被丢弃。
+    if (this.micMuted || this.settings?.micEnabled === false) return
     this.ring.push(samples)
     // 连续过门限的帧数：键盘敲击只有 1–2 帧，说话能持续几十帧。
     this.voiceRun = framePeak >= NOISE_GATE_PEAK ? this.voiceRun + 1 : 0
@@ -1244,11 +1320,16 @@ class Engine {
       try {
         // How much silence closes an utterance. The old 0.5 s cut people off mid-thought.
         const silence = Math.min(3, Math.max(0.3, (this.settings?.asrSilenceMs ?? 1000) / 1000))
+        // VAD 门槛可配置：原实现硬编码 0.5；出厂 0.6 减少环境声/微声响触发。
+        const threshold = Math.min(0.95, Math.max(0.3, this.settings?.vadThreshold ?? 0.6))
         const detector = new this.native.sherpa.Vad({
           sileroVad: {
             model: vadModel,
-            threshold: 0.5,
+            threshold,
             minSilenceDuration: silence,
+            // 这里保持 0.25s 的原生下限：关键词/停止词靠流式 KWS 与 VAD 开口配合，不能
+            // 因为用户把 minSpeechMs 调高而永远打不开 VAD。面向用户的 minSpeechMs 在
+            // finishDecode 里按整段时长执行，并对关键词/停止词/退下口令/插话词豁免。
             minSpeechDuration: 0.25,
             maxSpeechDuration: 30,
             windowSize: 512,
@@ -1271,7 +1352,7 @@ class Engine {
           debug(`vad open=${open} mode=${this.mode} segment=${this.segmentMode}`)
           this.watchBargeIn(open)
           emit({ type: 'speech', open })
-        }, (samples) => this.enqueue(samples))
+        }, (samples, speech) => this.enqueue(samples, speech))
       } catch (error) {
         fail(error)
       }
@@ -1349,7 +1430,10 @@ class Engine {
     this.vad = undefined
     this.jobs = []
     this.decoding = false
+    this.activeJobId = undefined
     this.pending.clear()
+    this.cloudAbort?.abort()
+    this.cloudAbort = undefined
     if (worker) void worker.terminate()
     const online = this.onlineWorker
     this.onlineWorker = undefined
@@ -1393,7 +1477,9 @@ class Engine {
     }
   }
 
-  private enqueue(samples: Float32Array): void {
+  private enqueue(samples: Float32Array, speech: { durationMs: number, rms: number }): void {
+    // 关麦后任何排队的语音段都不再进入识别队列。
+    if (this.micMuted) return
     const copy = new Float32Array(samples)
     this.recordSegment(copy)
     const mode = transcribing(this.segmentMode) ? this.segmentMode : this.mode
@@ -1409,6 +1495,8 @@ class Engine {
       from: Date.now() - samples.length / 16 - 500,
       to: Date.now(),
       keyword,
+      speechMs: speech.durationMs,
+      speechRms: speech.rms,
     })
     this.pump()
   }
@@ -1486,10 +1574,24 @@ class Engine {
     return out
   }
 
-  /** 识别结果的统一出口：本机 worker 和云端 ASR 都从这里出去。 */  private finishDecode(message: { id?: number, text?: string, error?: string }): void {
-    this.decoding = false
-    const meta = typeof message.id === 'number' ? this.pending.get(message.id) : undefined
-    if (typeof message.id === 'number') this.pending.delete(message.id)
+  /** 识别结果的统一出口：本机 worker 和云端 ASR 都从这里出去。 */
+  private finishDecode(message: { id?: number, text?: string, error?: string }): void {
+    const id = typeof message.id === 'number' ? message.id : undefined
+    const meta = id === undefined ? undefined : this.pending.get(id)
+    if (id !== undefined) {
+      // 关麦/取消后旧任务的结果才回来：静默丢弃，不能复活成 utterance，也不能清掉新任务的 decoding。
+      if (meta === undefined) {
+        debug(`asr stale id=${id} dropped`)
+        return
+      }
+      this.pending.delete(id)
+      if (this.activeJobId === id) {
+        this.activeJobId = undefined
+        this.decoding = false
+      }
+    } else {
+      this.decoding = false
+    }
     if (message.error) {
       this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: false, outcome: 'error' })
       fail(message.error)
@@ -1506,23 +1608,35 @@ class Engine {
         debug(`asr echo-dropped mode=${meta?.mode} text=${message.text.slice(0, 60)}`)
         process.stderr.write('echo dropped\n')
       } else {
-        const clean = message.text.trim()
-      // 噪声经常被识别成一两个字，这种结果不该进对话。
-      if (clean.length < 2 && meta?.keyword !== true) {
-        this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: false, outcome: 'short' })
-        emit({ type: 'speech', open: false })
-        this.pump()
-        return
-      }
-      const text = this.correctNames(message.text)
+        // 统一噪声收口：空白/纯标点、纯语气词、过短语音、低能量片段都不得成为用户回合/插话。
+        // 关键词命中、明确停止词、退下口令、插话词/唤醒词在 noiseReason 内部豁免。
+        const reason = noiseReason(message.text, {
+          keyword: meta?.keyword === true,
+          wakeWords: this.settings?.wakeWords ?? [],
+          interjectKeyword: this.settings?.interjectKeyword ?? '',
+          dismissPhrases: this.settings?.dismissPhrases ?? [],
+          speechMs: meta?.speechMs,
+          speechRms: meta?.speechRms,
+          minSpeechMs: this.settings?.minSpeechMs ?? DEFAULT_MIN_SPEECH_MS,
+          minSpeechRms: this.settings?.minSpeechRms ?? DEFAULT_MIN_SPEECH_RMS,
+        })
+        if (reason !== undefined) {
+          this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: false, outcome: reason })
+          debug(`asr noise-dropped reason=${reason} mode=${meta?.mode} ms=${meta?.speechMs?.toFixed(0)} rms=${meta?.speechRms?.toFixed(4)} text=${message.text.slice(0, 60)}`)
+          emit({ type: 'speech', open: false })
+          this.pump()
+          return
+        }
+        const text = this.correctNames(message.text)
         this.trace.mark('asr-final', { speechId: meta?.speechId, mode: meta?.mode, accepted: true, outcome: 'ok' })
-        debug(`asr text mode=${meta?.mode} keyword=${meta?.keyword === true} text=${text.slice(0, 80)}`)
+        debug(`asr text mode=${meta?.mode} keyword=${meta?.keyword === true} ms=${meta?.speechMs?.toFixed(0)} rms=${meta?.speechRms?.toFixed(4)} text=${text.slice(0, 80)}`)
         emit({
           type: 'utterance',
           text,
           ...(meta?.speechId ? { speechId: meta.speechId } : {}),
           ...(meta ? { mode: meta.mode } : {}),
           ...(meta?.keyword === true ? { keyword: true } : {}),
+          ...(meta !== undefined ? { speechMs: Math.round(meta.speechMs), speechRms: Math.round(meta.speechRms * 10000) / 10000 } : {}),
         })
       }
     }
@@ -1531,20 +1645,23 @@ class Engine {
   }
 
   private pump(): void {
-    if (this.decoding || this.jobs.length === 0) return
+    if (this.decoding || this.jobs.length === 0 || this.micMuted) return
     const job = this.jobs.shift()
     if (!job) return
+    const meta = { mode: job.mode, speechId: job.speechId, from: job.from, to: job.to, keyword: job.keyword, speechMs: job.speechMs, speechRms: job.speechRms }
     if (!job.local && this.useCloudAsr()) {
       this.decoding = true
       const cloudId = ++this.jobId
-      this.pending.set(cloudId, { mode: job.mode, speechId: job.speechId, from: job.from, to: job.to, keyword: job.keyword })
+      this.activeJobId = cloudId
+      this.pending.set(cloudId, meta)
       void this.transcribeCloud(job, cloudId)
       return
     }
     if (!this.workerReady || !this.worker) return
     this.decoding = true
     const id = ++this.jobId
-    this.pending.set(id, { mode: job.mode, speechId: job.speechId, from: job.from, to: job.to, keyword: job.keyword })
+    this.activeJobId = id
+    this.pending.set(id, meta)
     const bytes = new ArrayBuffer(job.samples.byteLength)
     new Uint8Array(bytes).set(new Uint8Array(job.samples.buffer, job.samples.byteOffset, job.samples.byteLength))
     this.worker.postMessage({ id, samples: bytes }, [bytes])
@@ -1558,6 +1675,7 @@ class Engine {
   private async transcribeCloud(job: Job, id: number): Promise<void> {
     const key = this.settings?.qwenApiKey?.trim() ?? ''
     const controller = new AbortController()
+    this.cloudAbort = controller
     const timer = setTimeout(() => controller.abort(), CLOUD_ASR_TIMEOUT_MS)
     try {
       const audio = `data:audio/wav;base64,${this.wavBytes(job.samples).toString('base64')}`
@@ -1577,13 +1695,23 @@ class Engine {
       }
       const text = (body.output?.choices?.[0]?.message?.content ?? []).map((part) => part.text ?? '').join('').trim()
       clearTimeout(timer)
+      if (this.cloudAbort === controller) this.cloudAbort = undefined
       debug(`asr cloud id=${id} chars=${text.length}`)
       this.finishDecode({ id, text })
     } catch (error) {
       clearTimeout(timer)
+      if (this.cloudAbort === controller) this.cloudAbort = undefined
+      // 关麦/取消已经把这个任务从 pending 里拿掉了：结果是作废的，不能退回本机重解。
+      if (!this.pending.has(id)) {
+        debug(`asr cloud id=${id} cancelled`)
+        return
+      }
       debug(`asr cloud failed: ${(error as Error).message}; using the local model for this one`)
       this.pending.delete(id)
-      this.decoding = false
+      if (this.activeJobId === id) {
+        this.activeJobId = undefined
+        this.decoding = false
+      }
       this.jobs.unshift({ ...job, local: true })
       this.pump()
     }
@@ -1818,7 +1946,7 @@ function main(): void {
 
   const lines = createInterface({ input: process.stdin })
   lines.on('line', (line) => {
-    let message: { type?: string, mode?: ListenMode, seedMs?: number, device?: boolean, id?: string, settings?: VoiceSettings, paths?: ConfigureMessage['paths'] }
+    let message: { type?: string, mode?: ListenMode, seedMs?: number, device?: boolean, muted?: boolean, id?: string, settings?: VoiceSettings, paths?: ConfigureMessage['paths'] }
     try {
       message = JSON.parse(line) as typeof message
     } catch {
@@ -1831,6 +1959,10 @@ function main(): void {
       }
       if (message.type === 'listen' && (message.mode === 'off' || message.mode === 'wake' || message.mode === 'command' || message.mode === 'interject')) {
         engine?.listen(message.mode, message.seedMs ?? 0, message.device !== false)
+        return
+      }
+      if (message.type === 'mic-mute') {
+        engine?.setMicMuted(message.muted === true)
         return
       }
       if (message.type === 'speak' && typeof message.id === 'string') {

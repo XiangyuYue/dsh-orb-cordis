@@ -258,13 +258,51 @@ export class ProfileStore {
     return true
   }
 
+  /**
+   * Explicit user pick for the ball Agent. This is the only way a track becomes
+   * persisted: catalog/product-default sync calls applyModelFallback(), which is
+   * memory-only. Invalid values are ignored rather than frozen into the file.
+   */
   setOverlay(selection: AgentModelSelection): void {
-    this.modelValue = { ...this.modelValue, overlay: selection }
+    this.pinSelection('overlay', selection)
+  }
+
+  /** Explicit user pick for background agents; same contract as {@link setOverlay}. */
+  setBackground(selection: AgentModelSelection): void {
+    this.pinSelection('background', selection)
+  }
+
+  /** Drop the explicit overlay pick so that track follows the shared fallback again. */
+  clearOverlay(): void {
+    this.unpinSelection('overlay')
+  }
+
+  /** Drop the explicit background pick so that track follows the shared fallback again. */
+  clearBackground(): void {
+    this.unpinSelection('background')
+  }
+
+  /** Drop both picks and remove the pin file: both tracks resume following the product default. */
+  clearModels(): void {
+    if (this.modelValue.overlay === undefined && this.modelValue.background === undefined) return
+    this.modelValue = {}
     this.writeModels()
   }
 
-  setBackground(selection: AgentModelSelection): void {
-    this.modelValue = { ...this.modelValue, background: selection }
+  private pinSelection(track: 'overlay' | 'background', selection: AgentModelSelection): void {
+    const next = parseSelection(selection)
+    if (next === undefined) return
+    const current = this.modelValue[track]
+    if (current !== undefined && sameSelection(current, next)) return
+    this.modelValue = { ...this.modelValue, [track]: next }
+    this.writeModels()
+  }
+
+  private unpinSelection(track: 'overlay' | 'background'): void {
+    if (this.modelValue[track] === undefined) return
+    const next: { overlay?: AgentModelSelection; background?: AgentModelSelection } = { ...this.modelValue }
+    delete next[track]
+    this.modelValue = next
     this.writeModels()
   }
 
@@ -474,10 +512,16 @@ export class ProfileStore {
    */
   private writeModels(): void {
     const { overlay, background } = this.modelValue
-    writeJson(join(this.dir, MODELS_FILE), {
+    const payload = {
       ...overlay === undefined ? {} : { overlay: serializeSelection(overlay) },
       ...background === undefined ? {} : { background: serializeSelection(background) },
-    })
+    }
+    // No explicit picks means no pin file: absence is what "follow the product default" looks like.
+    if (overlay === undefined && background === undefined) {
+      removeIfPresent(join(this.dir, MODELS_FILE))
+      return
+    }
+    writeJson(join(this.dir, MODELS_FILE), payload)
   }
 }
 

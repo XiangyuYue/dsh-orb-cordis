@@ -363,6 +363,30 @@ describe('settings routes', () => {
       qwenSpeed: 1.8,
     }), { 'x-dsh-user': 'ok' }), blank)
     assert.equal(JSON.parse(blank.body.toString('utf8')).voice.qwenApiKey, '')
+
+    // micEnabled 回归：关麦后保存其他字段（或不带这个键的旧表单）不能把它重置成默认 true。
+    const muted = response()
+    await handler(request('POST', '/.dsh-orb/voice', JSON.stringify({ micEnabled: false }), { 'x-dsh-user': 'ok' }), muted)
+    assert.equal(muted.status, 200)
+    assert.equal(JSON.parse(muted.body.toString('utf8')).voice.micEnabled, false)
+    assert.equal(JSON.parse(muted.body.toString('utf8')).voice.wakeReply, '在', 'partial saves merge instead of dropping stored fields')
+    const partialSave = response()
+    await handler(request('POST', '/.dsh-orb/voice', JSON.stringify({ wakeReply: '在吗', ttsBackend: 'local' }), { 'x-dsh-user': 'ok' }), partialSave)
+    const partialBody = JSON.parse(partialSave.body.toString('utf8')).voice as { micEnabled: boolean; wakeReply: string; interjectKeyword: string; qwenVoice: string }
+    assert.equal(partialBody.micEnabled, false, 'a partial voice save keeps the stored radio switch')
+    assert.equal(partialBody.wakeReply, '在吗')
+    assert.equal(partialBody.interjectKeyword, '小肥鱼', 'untouched stored fields survive a partial save')
+    assert.equal(partialBody.qwenVoice, 'Eldric Sage')
+    const invalidMic = response()
+    await handler(request('POST', '/.dsh-orb/voice', JSON.stringify({ micEnabled: 'yes', wakeReply: '在呀' }), { 'x-dsh-user': 'ok' }), invalidMic)
+    assert.equal(JSON.parse(invalidMic.body.toString('utf8')).voice.micEnabled, false, 'a non-boolean micEnabled does not overwrite the stored value')
+    const reopened = new ProfileStore(profile)
+    assert.equal(reopened.voice().micEnabled, false)
+    assert.equal(reopened.voice().wakeReply, '在呀')
+    const unmuted = response()
+    await handler(request('POST', '/.dsh-orb/voice', JSON.stringify({ micEnabled: true }), { 'x-dsh-user': 'ok' }), unmuted)
+    assert.equal(JSON.parse(unmuted.body.toString('utf8')).voice.micEnabled, true)
+    assert.equal(new ProfileStore(profile).voice().micEnabled, true)
     dispose()
   })
 

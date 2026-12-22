@@ -46,7 +46,7 @@ import { moveToOsTrash, osTrashAvailable } from './os-trash.ts'
 import { refreshModelFallback } from './model-defaults.ts'
 import { openMainWindow } from './open-main.ts'
 import { isDesktopHost, isTccRight, TccMonitor, type TccRight, type TccStatus } from './tcc.ts'
-import { openVoiceChild, VoiceController, type VoiceBargeContext, type VoiceIntentContext } from './voice.ts'
+import { openVoiceChild, VoiceController, type VoiceBargeContext, type VoiceIntentContext, type VoiceLink } from './voice.ts'
 import { VoiceTrace } from '@dsh-orb/voice/trace'
 import { officialAsrFrom, VoiceDownloads } from './voice-download.ts'
 import { voicePresence } from './voice-models.ts'
@@ -93,6 +93,30 @@ export type PromptPart =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'image'; readonly mediaType: string; readonly data: string; readonly name?: string }
   | { readonly type: 'file'; readonly attachment: { readonly attachmentId: unknown; readonly name: string; readonly bytes: number } }
+
+/** Who started one turn: sent from the floating ball / desktop, or from the phone app. */
+export type TurnSource = 'ball' | 'mobile'
+
+/**
+ * How one prompt/interject attempt ended. The phone gateway acks only when the host really
+ * took the message; a failed preempt or a refused session prompt must surface as an error
+ * carrying the same clientId instead of a late `accepted`.
+ */
+type PromptOutcome = { ok: true } | { ok: false; message: string }
+
+/** A waiting command replaced by a newer input or a stop before the old turn ended. */
+const SUPERSEDED_PROMPT = '这条消息被更新的消息取代了，没有发出。'
+
+/**
+ * One image or file the helper page sends inline with a prompt. This is the cross-socket
+ * contract: plain JSON base64 text, never the JSON shape of a Node Buffer.
+ */
+export interface HelperPromptAttachment {
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mediaType?: string
+  readonly dataBase64: string
+}
 
 /** Host services the plugin injects. Shapes match the official 0.1.7-rc.2 controllers. */
 export interface OrbContext {
@@ -261,6 +285,19 @@ const DIGEST_BUDGET = 4000
 /** 头部保留比例：留一点「开头在聊什么」，剩下的给最近的对话。 */
 const DIGEST_HEAD_SHARE = 0.3
 
+/** Helper prompt limits: same numbers the phone upload route enforces. */
+const HELPER_MAX_PROMPT_CHARS = 8000
+const HELPER_MAX_ATTACHMENTS = 9
+const HELPER_MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
+/** Total decoded bytes per helper prompt; keep in sync with attachments.js and helper main.ts. */
+const HELPER_MAX_ATTACHMENT_TOTAL_BYTES = 32 * 1024 * 1024
+/**
+ * Incoming NDJSON is one JSON line per message. Base64 inflates bytes by 4/3, so the largest
+ * legal prompt (32 MiB of files) is ~45 MB of text plus the JSON envelope; 64 MiB leaves room
+ * for the envelope without rejecting legal prompts. Oversize lines are discarded, never fatal.
+ */
+export const HELPER_MAX_FRAME_CHARS = 64 * 1024 * 1024
+
 /**
  * 从一场对话的逐行节选里挑出预算内的部分。
  * 装得下就全留；装不下就头部保留 30%、其余留给最新，中间那截舍掉。
@@ -387,7 +424,7 @@ export class OrbRuntime {
   private server: Server | undefined
   private port = 0
   private readonly sockets = new Set<Socket>()
-  private readonly buffers = new Map<Socket, string>()
+  private readonly framers = new Map<Socket, HelperLineFramer>()
   private readonly blocks = new Map<string, BlockMessage>()
   private readonly blockOrder: string[] = []
   /** Attachments per user block, so the phone can draw the photo instead of reading a label. */
@@ -403,8 +440,11 @@ export class OrbRuntime {
   private lastEventAt = 0
   private stallRetried = false
   private lastPromptText = ''
-  /** 这一轮是他从悬浮球/桌面发起的，还是从手机 APP 发起的。 */
-  private turnSource: 'ball' | 'mobile' = 'ball'
+  /**
+   * 这一轮（正在跑的回合）是从悬浮球/桌面发起的，还是从手机 APP 发起的。
+   * 只在回合真正开始时改写：排队中的新指令不能改写旧回合的来源，否则旧回合尾巴会串路由/串静音。
+   */
+  private turnSource: TurnSource = 'ball'
   /** 这一轮他说的原话；回合结束时补进 `diary.md`。被插话顶掉就换成最新的那句。 */
   private diaryPending = ''
   /** 上一条已经写进日记的话，防止同一轮重试时写两遍。 */
@@ -435,7 +475,7 @@ export class OrbRuntime {
   /** One cancellation per epoch. An early keyword and its final ASR reuse this promise. */
   private turnCancel: { epoch: number, promise: Promise<void> } | undefined
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
-  private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[]; speechId?: string } | undefined
+  private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[]; speechId?: string; source: TurnSource } | undefined
   /** Steps whose first tool-call delta already told voice that the preceding text was mid-turn. */
   private readonly toolVoiceSteps = new Set<string>()
   private child: ChildProcess | undefined
@@ -556,7 +596,14 @@ export class OrbRuntime {
   constructor(
     private readonly ctx: OrbContext,
     private readonly store: ProfileStore,
-    options: { startMonitor?: SelectionStarter; tcc?: { status(): TccStatus; open(right: TccRight): Promise<void> } } = {},
+    options: {
+      startMonitor?: SelectionStarter
+      tcc?: { status(): TccStatus; open(right: TccRight): Promise<void> }
+      /** Test seam: hand the voice controller a fake child instead of spawning the real one. */
+      voiceLink?: () => VoiceLink
+      /** Test seam: pretend the voice model files are present. */
+      voicePresence?: () => { wake: boolean; asr: boolean; tts: boolean }
+    } = {},
   ) {
     this.tcc = options.tcc ?? new TccMonitor()
     const access = productionAccessibility()
@@ -573,7 +620,11 @@ export class OrbRuntime {
       hide: () => { this.broadcast({ type: 'selection-hide' }) },
       pointer: (x, y) => { this.broadcast({ type: 'selection-pointer', x, y }) },
       attach: (text) => { this.broadcast({ type: 'selection-attach', text }) },
-      prompt: (text) => { void this.onPrompt(text) },
+      prompt: (text) => {
+        void this.onPrompt(text).catch((error: unknown) => {
+          console.error(`dsh-orb: selection prompt failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+      },
       openExternal: (url) => { openSystemUrl(url) },
       requestAccessibility: () => access.requestAccessibility(),
       accessibilityTrusted: () => access.accessibilityTrusted(),
@@ -598,7 +649,7 @@ export class OrbRuntime {
     ctx.provide('computerUseOverlayGuard', this.overlay)
     this.voice = new VoiceController({
       settings: () => this.store.voice(),
-      presence: () => voicePresence({
+      presence: () => options.voicePresence?.() ?? voicePresence({
         kws: dshHomePath('dsh-orb', 'voice', 'kws'),
         asr: dshHomePath('speech-to-text', 'sensevoice'),
         tts: dshHomePath('dsh-orb', 'voice', 'tts'),
@@ -616,8 +667,17 @@ export class OrbRuntime {
         onlineTokens: dshHomePath('speech-to-text', 'streaming-zipformer-zh-14M', 'tokens.txt'),
       }),
       send: (message) => this.broadcast(message),
-      open: () => openVoiceChild(),
-      interject: (text, context) => { void this.onInterject(text, context) },
+      persistMicEnabled: (enabled) => {
+        const current = this.store.voice()
+        if (current.micEnabled === enabled) return
+        this.store.setVoice({ ...current, micEnabled: enabled })
+      },
+      open: () => options.voiceLink?.() ?? openVoiceChild(),
+      interject: (text, context) => {
+        void this.onInterject(text, context).catch((error: unknown) => {
+          console.error(`dsh-orb: voice interject failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+      },
       bargeIn: (context) => { void this.onBargeIn(context) },
       stopTurn: (context) => {
         const epoch = this.turnEpoch
@@ -782,10 +842,28 @@ export class OrbRuntime {
    */
   async setVoiceEnabled(enabled: boolean): Promise<void> {
     const current = this.store.voice()
-    if (current.voiceEnabled === enabled) return
-    this.store.setVoice({ ...current, voiceEnabled: enabled })
-    this.applyVoiceSettings()
-    await this.publishChrome()
+    if (current.voiceEnabled !== enabled) {
+      this.store.setVoice({ ...current, voiceEnabled: enabled })
+      this.applyVoiceSettings()
+      await this.publishChrome()
+    }
+    // Even a no-op toggle gets a fresh mic-state / voice-mode so the helper button can never
+    // drift out of sync with the host.
+    this.broadcastVoiceState()
+  }
+
+  /** Push the microphone switch + listen mode to every connected helper page. */
+  private broadcastVoiceState(): void {
+    const payloads = [
+      { type: 'mic-state', enabled: this.voiceMicEnabled() },
+      { type: 'voice-mode', mode: this.voice.listenMode() },
+    ]
+    for (const socket of this.sockets) for (const payload of payloads) this.send(socket, payload)
+  }
+
+  /** The voice controller owns the microphone switch; the helper only mirrors its state. */
+  private voiceMicEnabled(): boolean {
+    return this.voice.micEnabled()
   }
 
   /** What the settings page shows under each download button. */
@@ -934,7 +1012,7 @@ export class OrbRuntime {
     this.server = undefined
     for (const socket of this.sockets) socket.destroy()
     this.sockets.clear()
-    this.buffers.clear()
+    this.framers.clear()
     this.chromeWindows.clear()
     this.helperPid = undefined
     this.overlayWaiters.clear()
@@ -985,42 +1063,39 @@ export class OrbRuntime {
       if (!authed) socket.destroy()
     }, 3000)
     timer.unref()
-    socket.on('data', (chunk: string) => {
-      const next = `${this.buffers.get(socket) ?? ''}${chunk}`
-      if (next.length > 1_000_000) {
-        socket.destroy()
+    const framer = createHelperLineFramer(HELPER_MAX_FRAME_CHARS, (line) => {
+      if (socket.destroyed || !line.trim()) return
+      let message: unknown
+      try {
+        message = JSON.parse(line)
+      } catch {
+        // One malformed line is skipped; the connection and later frames stay alive.
         return
       }
-      const parts = next.split('\n')
-      this.buffers.set(socket, parts.pop() ?? '')
-      for (const part of parts) {
-        if (!part.trim()) continue
-        let message: unknown
-        try {
-          message = JSON.parse(part)
-        } catch {
+      if (!authed) {
+        if (!this.helloOk(message)) {
           socket.destroy()
           return
         }
-        if (!authed) {
-          if (!this.helloOk(message)) {
-            socket.destroy()
-            return
-          }
-          authed = true
-          clearTimeout(timer)
-          this.accept(socket, message)
-          continue
-        }
-        if (isPrompt(message)) void this.onPrompt(message.text)
-        else if (isQuestionAnswer(message)) this.onQuestionAnswer(message.id, message.answers)
-        else if (isQuestionCancel(message)) this.onQuestionCancel(message.id)
-        else this.onControl(message, socket)
+        authed = true
+        clearTimeout(timer)
+        this.accept(socket, message)
+        return
       }
+      if (isPrompt(message)) this.handleHelperPrompt(message, socket)
+      else if (isQuestionAnswer(message)) this.onQuestionAnswer(message.id, message.answers)
+      else if (isQuestionCancel(message)) this.onQuestionCancel(message.id)
+      else this.onControl(message, socket)
+    }, () => {
+      if (socket.destroyed) return
+      // Oversize lines never close the socket: the helper stays alive and its next prompt works.
+      this.send(socket, { type: 'status', text: '附件或消息过大，未发送（附件总量上限 32MB）' })
     })
+    this.framers.set(socket, framer)
+    socket.on('data', (chunk: string) => { framer.push(chunk) })
     socket.on('close', () => {
       this.sockets.delete(socket)
-      this.buffers.delete(socket)
+      this.framers.delete(socket)
       this.chromeWindows.delete(socket)
       if (this.sockets.size === 0) {
         // The ball is gone with the page, so its pin is gone too. Otherwise the fresh
@@ -1058,7 +1133,7 @@ export class OrbRuntime {
     } else {
       for (const key of this.blockOrder) {
         const block = this.blocks.get(key)
-        if (block) this.send(socket, block)
+        if (block) this.send(socket, this.forHelper(block))
       }
     }
     this.send(socket, { type: 'turn', running: this.turnRunning })
@@ -1067,6 +1142,7 @@ export class OrbRuntime {
     this.send(socket, { type: 'voice-hold', hold: this.voice.holdState() })
     // A reloaded page starts with the meter hidden. Tell it what the microphone is doing.
     this.send(socket, { type: 'voice-mode', mode: this.voice.listenMode() })
+    this.send(socket, { type: 'mic-state', enabled: this.voiceMicEnabled() })
     this.send(socket, { type: 'voice-level', value: 0 })
     this.send(socket, { type: 'voice-speech', open: this.voice.speaking() })
     if (Object.keys(this.appearance).length > 0) this.send(socket, { type: 'appearance', ...this.appearance })
@@ -1080,13 +1156,13 @@ export class OrbRuntime {
   private async onPrompt(
     text: string,
     attachments: readonly MobileAttachment[] = [],
-    source: 'ball' | 'mobile' = 'ball',
-  ): Promise<void> {
+    source: TurnSource = 'ball',
+  ): Promise<PromptOutcome> {
     const trimmed = text.trim()
-    if (!trimmed && attachments.length === 0) return
+    if (!trimmed && attachments.length === 0) return { ok: false, message: '消息是空的。' }
     this.coWatch.yieldForUser()
-    // 从哪来的决定这一轮往哪说话：手机回合不推面板、不响电脑喇叭，见 broadcast()。
-    this.turnSource = source
+    // 来源跟着这条指令走：旧回合还在跑时这里只排队（见 preempt），turnSource 要等新回合
+    // 真正开始才改，否则旧回合剩下的帧会被当成新来源去路由，电脑喇叭的静音也会串。
     // Store the attachments first: the durable ids are what let the phone redraw the message as a
     // photo instead of the `[图片] 文件名` line, and they survive a reconnect.
     const prepared = await this.prepareAttachments(attachments)
@@ -1099,7 +1175,60 @@ export class OrbRuntime {
     // The bubble is what the phone reads back after a reconnect, so an image or a document
     // must leave a trace even when the sender typed nothing.
     this.block(key, 'user', attachmentBubble(trimmed, attachments), false, 'set')
-    await this.preempt(trimmed, key, prepared.parts)
+    return await this.preempt(trimmed, key, prepared.parts, undefined, undefined, source)
+  }
+
+  /**
+   * One prompt frame from the helper page: validate text + inline attachments, then send.
+   * With a clientId every result returns exactly one prompt-ack (success or one refusal),
+   * and refusals do not also spam the status line; legacy prompts keep their status-only path.
+   */
+  private handleHelperPrompt(message: { type: 'prompt'; text: string; attachments?: unknown; clientId?: string }, socket: Socket): void {
+    const clientId = message.clientId
+    const ack = (ok: boolean, refusal?: string): void => {
+      if (clientId === undefined) return
+      this.send(socket, { type: 'prompt-ack', clientId, ok, ...(ok ? {} : { message: refusal ?? '消息未发送。' }) })
+    }
+    const reject = (notice: string, ackMessage = notice): boolean => {
+      if (clientId !== undefined) ack(false, ackMessage)
+      else this.status(notice)
+      return false
+    }
+    if (message.text.length > HELPER_MAX_PROMPT_CHARS) {
+      reject(`消息未发送：一句话最多 ${HELPER_MAX_PROMPT_CHARS} 字。`)
+      return
+    }
+    const parsed = parseHelperAttachments(message.attachments)
+    if (!parsed.ok) {
+      reject(`附件未发送：${parsed.error}`)
+      return
+    }
+    const trimmed = message.text.trim()
+    if (trimmed === '' && parsed.attachments.length === 0) {
+      if (clientId !== undefined) ack(false, '消息是空的。')
+      return
+    }
+    void this.onPrompt(message.text, parsed.attachments, 'ball').then((outcome) => {
+      if (outcome.ok) {
+        ack(true)
+        return
+      }
+      console.error(`dsh-orb: helper prompt failed: ${outcome.message}`)
+      const reason = parsed.attachments.length > 0 ? `附件未发送：${outcome.message}` : outcome.message
+      if (clientId !== undefined) {
+        ack(false, reason)
+        return
+      }
+      // Legacy (no clientId) prompts keep the old status-only reporting.
+      if (parsed.attachments.length > 0) this.status(reason)
+      else if (outcome.message === SUPERSEDED_PROMPT) this.status(outcome.message)
+    }).catch((error: unknown) => {
+      const failure = error instanceof Error ? error.message : String(error)
+      console.error(`dsh-orb: helper prompt failed: ${failure}`)
+      const reason = parsed.attachments.length > 0 ? `附件未发送：${failure}` : failure
+      if (clientId !== undefined) ack(false, reason)
+      else this.status(reason)
+    })
   }
 
   /**
@@ -1189,10 +1318,10 @@ export class OrbRuntime {
           // 否则 short.md 里会混进上一份记忆，越滚越大（曾被撑到 55 处标记）。
           const withoutPrefix = raw.includes('[用户刚刚说]') ? (this.afterSnapshot(raw) || raw) : raw
           const text = withoutPrefix.replace(/\s+/g, ' ').trim()
-          if (text !== '') lines.push(`我：${text.slice(0, 100)}`)
+          if (text !== '') lines.push(`他：${text.slice(0, 100)}`)
         } else if (event.type === 'assistant/message') {
           const text = textOf(asRecord(record?.message)?.content).replace(/\s+/g, ' ').trim()
-          if (text !== '') lines.push(`你：${text.slice(0, 100)}`)
+          if (text !== '') lines.push(`阿岚：${text.slice(0, 100)}`)
         }
       }
     } catch {
@@ -1300,7 +1429,7 @@ export class OrbRuntime {
   }
 
   /** Start one new turn on the current session. The caller owns the user bubble. */
-  private async submitPrompt(rawTrimmed: string, parts: readonly PromptPart[] = [], speechId?: string): Promise<void> {
+  private async submitPrompt(rawTrimmed: string, parts: readonly PromptPart[] = [], speechId?: string, source: TurnSource = 'ball', key?: string): Promise<PromptOutcome> {
     // 幂等：同一句话被重复提交时，不要把记忆前缀再叠一层。
     const trimmed = this.stripMemoryPrefix(rawTrimmed)
     this.lastPromptText = trimmed
@@ -1320,9 +1449,7 @@ export class OrbRuntime {
     // 聊得太久就先归档再换会话：这一步必须在 beginTurn 之前，否则新会话拿到的是上一轮的状态。
     await this.maybeRotateSession()
     // 不再换会话：前台留在原地，重活交给 code_agent 派出去的 Worker（文章第 2 节）。
-    this.beginTurn(speechId)
-    // 手机发起的回合只让手机出声：电脑这边静音，音频照旧镜像进手机出箱。
-    this.voice.setSilent(this.turnSource === 'mobile')
+    this.beginTurn(speechId, source)
     // 记忆必须先落进 AGENTS.md 再发这条消息：模型的指令是在回合开始时读的。
     await this.refreshMemory()
     this.pendingMemoryPrefix = this.memoryPrefix()
@@ -1334,7 +1461,10 @@ export class OrbRuntime {
       // is what opens the microphone again; clearing the flag alone leaves it shut.
       this.finishTurn()
       this.status(this.sessionError)
-      return
+      // A phone prompt that never reached the session must not linger as a durable user
+      // bubble: drop it so the phone gets the same block-drop recovery as a failed preempt.
+      if (source === 'mobile' && key !== undefined) this.dropBlock(key)
+      return { ok: false, message: this.sessionError }
     }
     try {
       // Hand the foreground back before the agent's first capture. The user submitted from
@@ -1357,12 +1487,15 @@ export class OrbRuntime {
       }, new AbortController().signal)
       this.voiceTrace.mark('prompt-return', { speechId, turn: this.turnEpoch, outcome: 'ok' })
       this.drain()
+      return { ok: true }
     } catch (error) {
       this.voiceTrace.mark('prompt-return', { speechId, turn: this.turnEpoch, outcome: 'error' })
       this.finishTurn()
       const message = error instanceof Error ? error.message : String(error)
       console.error(`dsh-orb: prompt failed: ${message}`)
       this.status(message)
+      if (source === 'mobile' && key !== undefined) this.dropBlock(key)
+      return { ok: false, message }
     }
   }
 
@@ -1370,21 +1503,20 @@ export class OrbRuntime {
    * 一句最新的用户命令：停掉旧轮和旧语音，等旧轮真正结束后，把这句话当成新消息另起一轮。
    * 打字、语音命令和插话都走这里；旧轮还在跑时不能立刻开始下一轮（官方要求同一会话只有一轮）。
    */
-  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = [], speechId?: string, speechTurn?: number): Promise<void> {
+  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = [], speechId?: string, speechTurn?: number, source: TurnSource = 'ball'): Promise<PromptOutcome> {
     if (speechTurn !== undefined && speechTurn !== this.turnEpoch) {
       this.voiceTrace.mark('stale-interject', { speechId, turn: speechTurn, outcome: 'dropped' })
-      return
+      return { ok: false, message: '这条语音指令已经过期。' }
     }
     // The latest command wins while the old turn is being stopped.
     this.settlePendingPrompt()
     this.voice.activity()
 
     if (!this.turnRunning || this.sessionId === undefined) {
-      await this.submitPrompt(trimmed, parts, speechId)
-      return
+      return await this.submitPrompt(trimmed, parts, speechId, source, key)
     }
 
-    const pending = { text: trimmed, key, sessionId: this.sessionId, parts, speechId }
+    const pending = { text: trimmed, key, sessionId: this.sessionId, parts, speechId, source }
     this.pendingPrompt = pending
     // Stop the old speaker immediately, before cancel() and the eventual turn/end. The
     // remaining old-turn text stays muted until beginTurn rebuilds the queue.
@@ -1393,27 +1525,55 @@ export class OrbRuntime {
       await this.cancelTurnForSpeech(speechId)
     } catch (error) {
       // A newer command, a stop, or a turn/end may have replaced this one already.
-      if (this.pendingPrompt !== pending) return
+      if (this.pendingPrompt !== pending) return { ok: false, message: SUPERSEDED_PROMPT }
       this.pendingPrompt = undefined
       this.dropBlock(key)
       this.voice.resumeAfterInterjectFailure()
       const message = error instanceof Error ? error.message : String(error)
       console.error(`dsh-orb: prompt cancel failed: ${message}`)
       this.status(message)
+      return { ok: false, message }
     }
+    // The waiting bubble was dropped by a newer command/stop while cancel() was in flight:
+    // this request was never accepted, so the phone must not receive an ack for it.
+    if (this.pendingPrompt !== pending) return { ok: false, message: SUPERSEDED_PROMPT }
+    return { ok: true }
   }
 
   private async onInterject(text: string, context: VoiceIntentContext = {}): Promise<void> {
+    await this.interjectCommand(text, [], 'ball', context)
+  }
+
+  /**
+   * The phone's `interject`: the same hard-stop + takeover as a spoken interjection, with the
+   * phone as the source (mirrored to the desktop panel, PC speaker muted for the new turn) and
+   * the same attachment handling as a phone prompt.
+   */
+  async interjectFromMobile(text: string, attachments: readonly MobileAttachment[] = []): Promise<void> {
+    const outcome = await this.interjectCommand(text, attachments, 'mobile', {})
+    // The gateway only acks a resolved callback; rejecting here is what turns the failed
+    // takeover into an `error` (with the same clientId) instead of a late `accepted`.
+    if (!outcome.ok) throw new Error(outcome.message)
+  }
+
+  private async interjectCommand(
+    text: string,
+    attachments: readonly MobileAttachment[],
+    source: TurnSource,
+    context: VoiceIntentContext,
+  ): Promise<PromptOutcome> {
     const trimmed = text.trim()
-    if (!trimmed) return
+    if (!trimmed && attachments.length === 0) return { ok: false, message: '消息是空的。' }
     if (context.turn !== undefined && context.turn !== this.turnEpoch) {
       this.voiceTrace.mark('stale-interject', { speechId: context.speechId, turn: context.turn, outcome: 'dropped' })
-      return
+      return { ok: false, message: '这条语音指令已经过期。' }
     }
     this.coWatch.yieldForUser()
+    const prepared = await this.prepareAttachments(attachments)
     const key = `user:${randomUUID()}`
-    this.block(key, 'user', trimmed, false, 'set')
-    await this.preempt(trimmed, key, [], context.speechId, context.turn)
+    if (prepared.view.length > 0) this.blockAttachments.set(key, prepared.view)
+    this.block(key, 'user', attachmentBubble(trimmed, attachments), false, 'set')
+    return await this.preempt(trimmed, key, prepared.parts, context.speechId, context.turn, source)
   }
 
   /** Only an acoustic keyword cancels before the final utterance; ordinary speech just ducks TTS. */
@@ -1468,7 +1628,7 @@ export class OrbRuntime {
       this.dropBlock(pending.key)
       return
     }
-    void this.submitPrompt(pending.text, pending.parts, pending.speechId)
+    void this.submitPrompt(pending.text, pending.parts, pending.speechId, pending.source, pending.key)
   }
 
   /** Drop a waiting command because a newer input or a stop replaced it. */
@@ -1789,7 +1949,11 @@ export class OrbRuntime {
           return name === '' ? '阿岚' : name
         },
         snapshot: () => this.mobileSnapshot(),
-        prompt: (text, attachments) => this.onPrompt(text, attachments, 'mobile'),
+        prompt: async (text, attachments) => {
+          const outcome = await this.onPrompt(text, attachments, 'mobile')
+          if (!outcome.ok) throw new Error(outcome.message)
+        },
+        interject: (text, attachments) => this.interjectFromMobile(text, attachments),
         readAttachment: (attachmentId) => this.readAttachment(attachmentId),
         stop: async () => {
           if (this.sessionId && this.turnRunning) await this.stopTurn(this.turnEpoch)
@@ -2206,6 +2370,12 @@ export class OrbRuntime {
   }
 
   private consume(type: string, data: unknown, seq: number): void {
+    if (type === 'compaction/end') {
+      // 压缩把开头的用户消息和其中的记忆块换成了摘要：后面的上下文里已经没有完整记忆了。
+      // 清掉指纹，下一条用户消息必须重新带整块记忆，而不是「前面已经给过」的指针。
+      this.lastMemoryInjected = ''
+      return
+    }
     if (type === 'user/message') {
       const record = asRecord(data)
       const sourceKind = asRecord(record?.source)?.kind
@@ -2522,6 +2692,9 @@ export class OrbRuntime {
       this.status('她好像卡在同一个地方了，我让她换个做法')
       void this.submitPrompt(
         `${this.spinBasePrompt}\n\n${SPIN_MARK}你刚才${spin}。换个做法再试；如果确实过不去，就停下来把卡点告诉用户，不要继续重复。）`,
+        [],
+        undefined,
+        this.turnSource,
       )
       return
     }
@@ -2536,17 +2709,23 @@ export class OrbRuntime {
     }
     if (retry) {
       this.status('模型没响应，我重发一次')
-      void this.submitPrompt(this.lastPromptText)
+      void this.submitPrompt(this.lastPromptText, [], undefined, this.turnSource)
       return
     }
     this.stopStall()
     this.status(`这条请求挂了 ${Math.round(quiet / 1000)} 秒，没有回音`)
   }
 
-  private beginTurn(speechId?: string): void {
+  private beginTurn(speechId?: string, source: TurnSource = 'ball'): void {
     this.turnEpoch += 1
     this.turnCancel = undefined
     this.turnSpeechId = speechId
+    // Capture the source for this whole turn. Only the command that actually owns the new turn
+    // sets it, and it stays fixed until the next turn begins; a queued command never rewrites
+    // the source of the turn it is about to replace.
+    this.turnSource = source
+    // 手机发起的回合只让手机出声：电脑这边静音，音频照旧镜像进手机出箱。桌面发起的回合两边都出声。
+    this.voice.setSilent(source === 'mobile')
     this.voiceTrace.mark('turn-begin', { speechId, turn: this.turnEpoch })
     this.turnRunning = true
     this.armStall()
@@ -2819,16 +2998,25 @@ export class OrbRuntime {
 
   private broadcast(message: unknown): void {
     const record = asRecord(message)
-    // 手机发起的回合只回给手机：面板不推、悬浮球不弹，电脑这边保持安静。
-    // 桌面发起的回合照旧两边一起走——手机始终是"另一个屏幕"，不是另一个会话。
+    // 手机发起的回合也要把内容实时镜像到悬浮窗：手机只是另一个屏幕，对话块、回合状态、
+    // 状态行都要让桌面面板看得到（用户明确要「同步内容但不强弹窗」）。
     //
-    // 只挡**看得见的那几种**帧。overlay/cloak 这类控制帧必须照常送到：它们是
-    // 遮罩守卫跟助手要回执用的，挡掉的下场是 `overlay ack timed out`——回合在
-    // step 0 就失败，手机上表现成「发送失败」（2026-11-30 实测栽过一次）。
+    // 仍然挡在 helper 外的只有会自己改窗口状态的那几类：voice-*（voice-hold 会
+    // `setExpanded(true)`，2026-11-30 诊断日志抓到）以及 question / agents（问题卡出现时
+    // helper 同样会展开工作面板）。其余块、turn、block-drop、status、session 只是往面板/对话
+    // 里写内容，展开与否由 helper 自己决定——用户明确要「同步内容但不强弹窗」。
+    // 路由只看「正在跑的回合」的来源：排队中的新指令不改 turnSource（见 beginTurn/preempt），
+    // 所以旧回合的尾巴不会被新来源带偏，PC 喇叭的静音状态也不会串。
+    //
+    // overlay/cloak ack 这类控制帧必须照常送到（不在挡的名单里），否则 `overlay ack timed out`
+    // 会让回合在 step 0 失败（手机表现为「发送失败」，2026-11-30 实测栽过一次）。
     const quiet = this.turnSource === 'mobile'
       && typeof record?.type === 'string'
       && (QUIET_TO_HELPER.has(record.type) || isVoiceFrame(record.type))
-    if (!quiet) for (const socket of this.sockets) this.send(socket, message)
+    if (!quiet) {
+      const payload = this.forHelper(message)
+      for (const socket of this.sockets) this.send(socket, payload)
+    }
     if (!this.mobile) return
     // 后台 agent 的完成回执是给电脑看的（他派活的地方），手机只留跟她的对话。
     if (record?.type === 'block' && record.kind === 'notice') return
@@ -2841,6 +3029,19 @@ export class OrbRuntime {
       return
     }
     this.mobile.publish(message)
+  }
+
+  /**
+   * Helper-facing copy of one frame. A block that owns attachments also carries its view
+   * metadata (ids and sizes, never bytes), both live and in the accept() replay.
+   */
+  private forHelper(message: unknown): unknown {
+    const record = asRecord(message)
+    if (record?.type === 'block' && typeof record.key === 'string') {
+      const attachments = this.blockAttachments.get(record.key)
+      if (attachments !== undefined) return { ...record, attachments }
+    }
+    return message
   }
 
   /**
@@ -3331,6 +3532,14 @@ export class OrbRuntime {
     }
     if (record.type === 'set-voice' && typeof record.enabled === 'boolean') {
       this.run('voice', () => this.setVoiceEnabled(record.enabled === true))
+      return
+    }
+    if (record.type === 'set-mic' && typeof record.enabled === 'boolean') {
+      const enabled = record.enabled === true
+      this.run('mic', async () => {
+        this.voice.setMicEnabled(enabled)
+        this.broadcastVoiceState()
+      })
       return
     }
     if (record.type === 'disable') {
@@ -3883,10 +4092,153 @@ function helperDataDirectory(profileDir: string): string {
   return dshHomePath('dsh-orb', 'helper-data', id)
 }
 
-function isPrompt(message: unknown): message is { type: 'prompt'; text: string } {
+export interface HelperLineFramer {
+  /** Feed one decoded socket chunk; only a complete newline-terminated line is assembled. */
+  push(chunk: string): void
+}
+
+/**
+ * Incremental NDJSON framing in O(total characters). The partial line is kept as chunks
+ * (parts + length); only a complete line is joined once, never `previous + chunk` + split.
+ * A line longer than maxChars enters discarding mode and is dropped through its newline;
+ * onOversize fires exactly once for it, then framing continues with the next line.
+ */
+export function createHelperLineFramer(
+  maxChars: number,
+  onLine: (line: string) => void,
+  onOversize: () => void,
+): HelperLineFramer {
+  const limit = Number.isFinite(maxChars) ? Math.max(1, Math.floor(maxChars)) : 1
+  let parts: string[] = []
+  let length = 0
+  let discarding = false
+  const clear = (): void => { parts = []; length = 0 }
+  const finishSegment = (segment: string): void => {
+    if (discarding) {
+      discarding = false
+      clear()
+      onOversize()
+      return
+    }
+    if (length + segment.length > limit) {
+      clear()
+      onOversize()
+      return
+    }
+    if (length === 0) {
+      onLine(segment)
+      return
+    }
+    parts.push(segment)
+    const line = parts.join('')
+    clear()
+    onLine(line)
+  }
+  return {
+    push(chunk: string): void {
+      if (typeof chunk !== 'string' || chunk.length === 0) return
+      let start = 0
+      for (;;) {
+        const newline = chunk.indexOf('\n', start)
+        if (newline < 0) {
+          const rest = chunk.slice(start)
+          if (!discarding && rest.length > 0) {
+            if (length + rest.length > limit) {
+              discarding = true
+              clear()
+            } else {
+              parts.push(rest)
+              length += rest.length
+            }
+          }
+          return
+        }
+        finishSegment(chunk.slice(start, newline))
+        start = newline + 1
+      }
+    },
+  }
+}
+
+function isPrompt(message: unknown): message is { type: 'prompt'; text: string; attachments?: unknown; clientId?: string } {
   if (typeof message !== 'object' || message === null) return false
-  const record = message as { type?: unknown; text?: unknown }
-  return record.type === 'prompt' && typeof record.text === 'string' && record.text.length <= 8000
+  const record = message as { type?: unknown; text?: unknown; clientId?: unknown }
+  // Length and attachments are validated in handleHelperPrompt so a refusal reaches the page
+  // as a prompt-ack (or the legacy status line) instead of the frame being silently dropped.
+  const idOk = record.clientId === undefined
+    || (typeof record.clientId === 'string' && record.clientId.length > 0 && record.clientId.length <= 80)
+  return record.type === 'prompt' && typeof record.text === 'string' && idOk
+}
+
+type HelperAttachmentResult =
+  | { readonly ok: true; readonly attachments: MobileAttachment[] }
+  | { readonly ok: false; readonly error: string }
+
+/**
+ * Turn the helper page's inline base64 attachments into the same MobileAttachment shape the
+ * phone upload route produces, so both paths share prepareAttachments / the attachment store.
+ * Any invalid entry refuses the whole prompt with one human-readable reason.
+ */
+function parseHelperAttachments(value: unknown): HelperAttachmentResult {
+  if (value === undefined || value === null) return { ok: true, attachments: [] }
+  if (!Array.isArray(value)) return { ok: false, error: '附件格式不正确。' }
+  if (value.length > HELPER_MAX_ATTACHMENTS) {
+    return { ok: false, error: `一次最多带 ${HELPER_MAX_ATTACHMENTS} 个附件。` }
+  }
+  const attachments: MobileAttachment[] = []
+  let total = 0
+  for (const [index, entry] of value.entries()) {
+    const label = `第 ${index + 1} 个附件`
+    const record = asRecord(entry)
+    if (!record) return { ok: false, error: `${label}格式不正确。` }
+    if (record.kind !== 'image' && record.kind !== 'file') return { ok: false, error: `${label}的类型不受支持。` }
+    const kind: 'image' | 'file' = record.kind
+    const name = typeof record.name === 'string' ? record.name.trim() : ''
+    if (name === '') return { ok: false, error: `${label}缺少文件名。` }
+    if (name.length > 200) return { ok: false, error: `${label}的文件名太长（最多 200 字）。` }
+    if (typeof record.dataBase64 !== 'string' || record.dataBase64.trim() === '') {
+      return { ok: false, error: `${label}（${name}）是空的。` }
+    }
+    const base64 = record.dataBase64.replace(/\s+/g, '')
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+      return { ok: false, error: `${label}（${name}）不是有效的 base64 数据。` }
+    }
+    const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
+    const rough = Math.floor((base64.length * 3) / 4) - padding
+    if (rough > HELPER_MAX_ATTACHMENT_BYTES) {
+      return { ok: false, error: `${label}（${name}）超过 ${megabytesLabel(HELPER_MAX_ATTACHMENT_BYTES)}。` }
+    }
+    // The rough length is only a cheap early exit; the actually decoded bytes are authoritative.
+    const data = Buffer.from(base64, 'base64')
+    if (data.length === 0) return { ok: false, error: `${label}（${name}）是空的。` }
+    if (data.length > HELPER_MAX_ATTACHMENT_BYTES) {
+      return { ok: false, error: `${label}（${name}）超过 ${megabytesLabel(HELPER_MAX_ATTACHMENT_BYTES)}。` }
+    }
+    total += data.length
+    if (total > HELPER_MAX_ATTACHMENT_TOTAL_BYTES) {
+      return { ok: false, error: `附件加起来超过 ${megabytesLabel(HELPER_MAX_ATTACHMENT_TOTAL_BYTES)}。` }
+    }
+    const declared = typeof record.mediaType === 'string' ? record.mediaType.trim() : ''
+    const mediaType = declared !== '' ? declared.slice(0, 120) : helperMediaTypeOf(name, kind)
+    attachments.push({ id: `helper:${randomUUID()}`, name, kind, mediaType, data })
+  }
+  return { ok: true, attachments }
+}
+
+function helperMediaTypeOf(name: string, kind: 'image' | 'file'): string {
+  const extension = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
+  const known: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+    pdf: 'application/pdf', zip: 'application/zip', txt: 'text/plain', md: 'text/markdown',
+    csv: 'text/csv', json: 'application/json',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  }
+  return known[extension] ?? (kind === 'image' ? 'image/png' : 'application/octet-stream')
 }
 
 /**
@@ -4098,19 +4450,21 @@ function userText(data: unknown): string {
 }
 
 /**
- * 手机回合里不回给悬浮球的帧：都是「看得见」的那几种。
+ * 手机回合里**不能**发给悬浮球的帧：内容帧（对话块、turn、block-drop、status、session）
+ * 照常镜像，这里只列会改变 helper 窗口状态的几类。
  *
- * 这里列**要挡的**，不列要放的：控制帧（overlay / cloak / voice-*）种类多，而且每种
- * 都等着助手回执，漏一个就是整轮失败；视觉帧就这几种，漏了顶多多弹一次面板。
+ * - `question`：helper 的 showQuestion 会 `setExpanded(true)`，手机回合里弹问题卡等于
+ *   强行把桌面面板弹开。
+ * - `agents`：后台 agent 书签/工作面板是桌面侧的导航状态，手机回合不驱动它。
  */
-const QUIET_TO_HELPER = new Set(['block', 'block-drop', 'turn', 'status', 'agents', 'question'])
+const QUIET_TO_HELPER = new Set(['question', 'agents'])
 
 /**
- * `voice-*` 整族也不该在手机回合里发给悬浮球。
+ * `voice-*` 整族在手机回合里也不发给悬浮球。
  *
  * `voice-hold` 是实锤：渲染端 `applyVoiceHold(true)` 里直接 `setExpanded(true)`，
  * 于是「她在手机上回你」就变成了「电脑这边弹出聊天窗」（2026-11-30 用诊断日志抓到）。
- * 整族一起挡：level 是电平条、mode 是听法、speech 是播报态，桌面都不该跟着动。
+ * 整族一起挡：level 是电平条、mode 是听法、speech 是播报态，桌面都不该跟着手机回合的语音动。
  */
 function isVoiceFrame(type: string): boolean {
   return type.startsWith('voice-')

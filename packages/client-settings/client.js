@@ -641,6 +641,9 @@ window.__ModuleLoader__.load({
               onChange: (event) => {
                 const [provider, model] = String(event.target.value).split('\u001f')
                 if (!provider || !model) return
+                // Only an explicit user change may pin a model. Selecting the already-current
+                // value is a no-op, so a duplicate change event never writes the profile.
+                if (provider === current.provider && model === current.model) return
                 const next = findModel(props.catalog, { provider, model })
                 const effort = next && next.reasoning ? next.reasoning.defaultEffort : undefined
                 props.onSelect(effort ? { provider, model, reasoningEffort: effort } : { provider, model })
@@ -655,6 +658,8 @@ window.__ModuleLoader__.load({
               disabled: props.disabled,
               value: current.reasoningEffort || known.reasoning.defaultEffort || efforts[0].id,
               onChange: (event) => {
+                const shown = current.reasoningEffort || known.reasoning.defaultEffort || efforts[0].id
+                if (event.target.value === shown) return
                 props.onSelect({ provider: current.provider, model: current.model, reasoningEffort: event.target.value })
               },
             }, efforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id))))))

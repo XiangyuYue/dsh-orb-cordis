@@ -40,12 +40,12 @@ export interface LintOptions {
   readonly now?: Date
 }
 
-/** 与 `chat-mode.ts` 的 `MEMORY_TOPIC_BUDGET` 同值：超了尾部会被截在提示词外。 */
-const TOPIC_CHARS_MAX = 2600
-/** `MEMORY.md` 自己写在开头的行数上限。超了就该合并，而不是继续往后追加。 */
-const TOPIC_LINES_MAX = 50
-/** `state.md` 的上限。 */
-const STATE_CHARS_MAX = 900
+/** 与 `chat-mode.ts` 的 `MEMORY_TOPIC_BUDGET` 同值（3600）：超了尾部会被截在提示词外。 */
+const TOPIC_CHARS_MAX = 3600
+/** 与 `chat-mode.ts` 的 `TOPIC_MAX_LINES` 同值：约 80 行该合并，而不是继续往后追加。 */
+const TOPIC_LINES_MAX = 80
+/** 与 `chat-mode.ts` 的 `MEMORY_SECTION_MAX['state.md']` 同值（1400）。 */
+const STATE_CHARS_MAX = 1400
 
 const TOPIC = 'MEMORY.md'
 const STATE = 'state.md'
@@ -194,9 +194,15 @@ export function lintMemory(workspace: string, options: LintOptions = {}): LintRe
     }
   }
   for (const [file, text] of [[SHORT, short], [DIARY, diary]] as const) {
+    // short.md 的「上一个会话的节选」本来就该带说话人标签（旧：我/你，新：他/阿岚）；
+    // 只有节选之外的正文或日记里混进标签，才说明是会话节选泄漏。
+    let inDigest = false
     for (const { line, text: row } of numberedLines(text)) {
-      if (INJECTION_MARKS.test(row) || /^[我你]：/.test(row.trim())) {
-        add('WARN', 'digest-leak', file, `像是会话节选而不是流水：${row.trim().slice(0, 40)}`, line)
+      const trimmed = row.trim()
+      if (trimmed.startsWith('## ')) inDigest = file === SHORT && trimmed.includes('节选')
+      if (inDigest) continue
+      if (INJECTION_MARKS.test(row) || /^(?:[我你]|他|阿岚)：/.test(trimmed)) {
+        add('WARN', 'digest-leak', file, `像是会话节选而不是流水：${trimmed.slice(0, 40)}`, line)
       }
     }
   }

@@ -18,6 +18,7 @@ import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import { resolveComputerUseConfig } from '../src/config.ts'
 import {
   coordinateModeOf,
+  coordinateModeProjectionReady,
   coordinateOutcome,
   coordinatesRemain,
   firstFrameNotice,
@@ -128,6 +129,8 @@ describe('computer-use coordinate-mode stamp', () => {
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
+    // DSH 0.3: read through the awaited registration handle; the deprecated registry stateOf is gone.
+    const projection = await coordinateModeProjectionReady(ctx) as { stateOf(session: Session): unknown }
     const session = newTestSession('cu-coord-created')
     ctx.emit('agent/created', { agent: agentFor(session), source: 'startup' })
     expect(loggedCoordinateMode(session)).toBe('pixel')
@@ -381,23 +384,25 @@ describe('computer-use coordinate-mode projection', () => {
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
+    // DSH 0.3: read through the awaited registration handle; the deprecated registry stateOf is gone.
+    const projection = await coordinateModeProjectionReady(ctx) as { stateOf(session: Session): unknown }
     const session = newTestSession('cu-coord-proj')
-    expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
+    expect(projection.stateOf(session)).toEqual({
       mode: 'millifraction',
     })
     session.append('computer-use/coordinate-mode', { mode: 'pixel' })
-    expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
+    expect(projection.stateOf(session)).toEqual({
       mode: 'pixel',
     })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'later' }],
       source: { kind: 'user' },
     }), { surfaceOp: 'append' })
-    expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
+    expect(projection.stateOf(session)).toEqual({
       mode: 'pixel',
     })
     session.append('computer-use/coordinate-mode', { mode: 'pixel' })
-    expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
+    expect(projection.stateOf(session)).toEqual({
       mode: 'pixel',
     })
   })
@@ -414,9 +419,11 @@ describe('computer-use coordinate-mode projection', () => {
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
+    // DSH 0.3: read through the awaited registration handle; the deprecated registry stateOf is gone.
+    const projection = await coordinateModeProjectionReady(ctx) as { stateOf(session: Session): unknown }
     const session = newTestSession('cu-coord-late-proj')
     session.append('computer-use/coordinate-mode', { mode: 'pixel' })
-    expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
+    expect(projection.stateOf(session)).toEqual({
       mode: 'pixel',
     })
   })
@@ -433,9 +440,11 @@ describe('computer-use coordinate-mode projection', () => {
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalAttachmentStore, { dshHome: home })
     applyComputerUse(ctx, createFakeDesktopBackend(), resolveComputerUseConfig({ postActionWaitMs: 0 }))
+    // DSH 0.3: read through the awaited registration handle; the deprecated registry stateOf is gone.
+    const projection = await coordinateModeProjectionReady(ctx) as { stateOf(session: Session): unknown }
     const session = newTestSession('cu-coord-proj-alias')
     session.append('plugin:computer-use/coordinate-mode', { mode: 'pixel' })
-    expect(ctx.sessionProjections.stateOf(session, 'computerUseCoordinateMode')).toEqual({
+    expect(projection.stateOf(session)).toEqual({
       mode: 'pixel',
     })
   })

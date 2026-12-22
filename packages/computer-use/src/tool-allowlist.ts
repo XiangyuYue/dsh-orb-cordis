@@ -14,9 +14,15 @@ import { BALL_PRESET, presetOf } from './screen-owner.ts'
 
 /**
  * Tools the ball may inherit besides its own preset registrations. Preset-scoped tools (fs, web,
- * screen_watch, and everything in plugin.ts) are already part of the ball's
+ * code_agent, screen_watch, and everything in plugin.ts) are already part of the ball's
  * preset; the entries here also cover the few host-global ones the persona tells her to use:
  * `progress_update` (harness reminder), and `send_to_phone` (orb host).
+ *
+ * The ball is the user's foreground secretary: `code_agent` and its status/stop companions are
+ * how she hands heavy or long-running work to parallel background workers without losing the
+ * desktop or the next user message. They are listed here explicitly so the mask survives a change
+ * of where they are registered; the allowlist itself is still applied only to tools visible in
+ * `tools.getAll(agent)`.
  */
 export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   // Harness / orb host tools that live at the profile level.
@@ -43,6 +49,10 @@ export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'ui_act',
   'web_search',
   'web_fetch',
+  // Secretary delegation: one foreground ball, many parallel background workers.
+  'code_agent',
+  'code_agent_status',
+  'code_agent_stop',
   'screen_watch',
   'co_watch',
 ])

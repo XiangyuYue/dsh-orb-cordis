@@ -515,13 +515,51 @@ export function stampCoordinateMode(ctx: Context, session: Session): void {
  * and stamp blank Computer Use agents at `agent/created`.
  * @param ctx - Computer Use standing mount.
  */
+interface ProjectionRegistration {
+  readonly ready: Promise<unknown>
+  readonly settle: (value: unknown) => void
+}
+
+const projectionRegistrations = new WeakMap<object, ProjectionRegistration>()
+
+/**
+ * Resolves once the coordinate-mode projection registration completed. DSH 0.3's
+ * registry registers on `sessionData` asynchronously (possibly after a deferred
+ * `inject`), so readers that must see the unit immediately await this first.
+ * @param ctx - context the Computer Use plugin was applied to.
+ * @returns a promise settled with the registration handle, or undefined when absent.
+ */
+export function coordinateModeProjectionReady(ctx: object): Promise<unknown> {
+  return projectionRegistrations.get(ctx)?.ready ?? Promise.resolve()
+}
+
+interface ProjectionRegistryLike {
+  register(definition: typeof coordinateModeProjection): Promise<unknown>
+}
+
 export function installCoordinateMode(ctx: Context): void {
-  const projections = ctx.get('sessionProjections')
+  if (projectionRegistrations.has(ctx)) return
+  let settle!: (value: unknown) => void
+  const ready = new Promise<unknown>((resolve) => { settle = resolve })
+  projectionRegistrations.set(ctx, { ready, settle })
+  const register = (projections: ProjectionRegistryLike): void => {
+    // DSH 0.3: register() is asynchronous and resolves to a handle; the unit is attached
+    // synchronously but state reads are only valid after the handoff completes.
+    const pending = projections.register(coordinateModeProjection)
+    void pending.then(
+      (handle) => { settle(handle) },
+      (error: unknown) => {
+        console.error(`dsh-orb: coordinate-mode projection registration failed: ${error instanceof Error ? error.message : String(error)}`)
+        settle(undefined)
+      },
+    )
+  }
+  const projections = ctx.get('sessionProjections') as unknown as ProjectionRegistryLike | undefined
   if (projections !== undefined) {
-    projections.register(coordinateModeProjection)
+    register(projections)
   } else {
     ctx.inject(['sessionProjections'], (scoped) => {
-      scoped.sessionProjections.register(coordinateModeProjection)
+      register(scoped.sessionProjections as unknown as ProjectionRegistryLike)
     })
   }
   ctx.on('agent/created', ({ agent }: { agent: Agent }) => {

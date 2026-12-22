@@ -486,7 +486,15 @@ async function handle(deps: RouteDeps, req: IncomingMessage, res: ServerResponse
     return
   }
   if (method === 'POST' && path === `${PREFIX}/voice`) {
-    const saved = deps.store.setVoice(await readJson(req))
+    // Merge with the stored voice settings instead of replacing them wholesale: a partial
+    // save (or an older settings page that does not know a newer field) must not silently
+    // reset micEnabled to its default true or drop other saved choices. Only a real boolean
+    // in the request changes micEnabled; a missing/invalid value keeps what is on disk.
+    const patch = asRecord(await readJson(req)) ?? {}
+    const current = deps.store.voice()
+    const merged: Record<string, unknown> = { ...current, ...patch }
+    if (typeof patch.micEnabled !== 'boolean') merged.micEnabled = current.micEnabled
+    const saved = deps.store.setVoice(merged)
     await deps.control.applyVoiceSettings?.()
     sendJson(res, 200, await snapshot(deps, saved))
     return

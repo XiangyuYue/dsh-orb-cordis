@@ -34,8 +34,11 @@ export class VoicePlayer {
   }
 
   configure(endpoint: string, token: string): void {
+    if (this.endpoint === endpoint && this.token === token) return
     this.endpoint = endpoint
     this.token = token
+    // Only a genuinely different gateway invalidates queued audio; a routine hello on the same
+    // connection must not interrupt the sentence that is currently playing.
     this.stop()
   }
 

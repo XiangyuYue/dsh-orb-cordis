@@ -182,3 +182,37 @@ test('来源里的线索要能在流水里找到', () => {
     rmSync(sure, { recursive: true, force: true })
   }
 })
+test('accepts the widened topic budget: ~2700 chars and <80 lines are no longer WARN', () => {
+  const lines = Array.from(
+    { length: 67 },
+    (_, index) => `- 2026-11-20 往事第 ${index} 条，写得啰嗦，用来把字数顶过旧上限，再多写六个字。`,
+  ).join('\n')
+  const dir = workspace({ 'MEMORY.md': `# 长期记忆\n\n${lines}\n` })
+  try {
+    const result = lintMemory(dir, { now: NOW })
+    assert.equal(result.findings.some((item) => item.code === 'topic-budget'), false)
+    assert.equal(result.findings.some((item) => item.code === 'topic-lines'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('legitimate speaker labels inside short.md digest are not a leak, but new labels in diary are flagged', () => {
+  const dir = workspace({
+    'short.md': [
+      '# 短期记忆', '',
+      '## 还没做完 / 没答的', '（空）', '',
+      '## 上一个会话的节选', '',
+      '他：这句是新的用户标签', '阿岚：这句是新的助手标签', '',
+    ].join('\n'),
+    'diary.md': '# 日记\n\n他：这行是会话节选漏进流水\n',
+  })
+  try {
+    const result = lintMemory(dir, { now: NOW })
+    const shortLeaks = result.findings.filter((item) => item.code === 'digest-leak' && item.file === 'short.md')
+    assert.equal(shortLeaks.length, 0)
+    assert.ok(result.findings.some((item) => item.code === 'digest-leak' && item.file === 'diary.md'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

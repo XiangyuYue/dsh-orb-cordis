@@ -31,14 +31,16 @@ async function nextJson(socket: WebSocket): Promise<Record<string, unknown>> {
 
 const PHOTO_ID = `sha256:${'a'.repeat(64)}`
 
-async function boot() {
+async function boot(options: { interject?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'orb-mobile-'))
   roots.push(root)
   const settings = { enabled: true, host: '127.0.0.1', port: 0, token: 'phone-test-token' }
   writeMobileSettings(root, settings)
   const prompts: string[] = []
   const attachments: MobileAttachment[][] = []
+  const interjects: { text: string; attachments: MobileAttachment[] }[] = []
   let stops = 0
+  let snapshotCalls = 0
   let snapshot: MobileSnapshot = {
     sessionId: 'session-one',
     running: false,
@@ -47,19 +49,29 @@ async function boot() {
   const audio = new MobileAudioOutbox(join(root, 'outbox'))
   audio.start()
   outboxes.push(audio)
-  const gateway = new MobileGateway({
+  const callbacks = {
     name: () => '阿岚',
-    snapshot: () => snapshot,
-    prompt: async (text, sent) => {
+    snapshot: () => {
+      snapshotCalls += 1
+      return snapshot
+    },
+    prompt: async (text: string, sent: readonly MobileAttachment[]) => {
       prompts.push(text)
       attachments.push([...sent])
       snapshot = { ...snapshot, messages: [...snapshot.messages, { key: `user:${text}`, kind: 'user', text, running: false }] }
     },
     stop: async () => { stops++ },
-    readAttachment: (attachmentId) => attachmentId === PHOTO_ID
+    readAttachment: (attachmentId: string) => attachmentId === PHOTO_ID
       ? { mediaType: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff]) }
       : undefined,
-  }, audio)
+    ...(options.interject === false ? {} : {
+      interject: async (text: string, sent: readonly MobileAttachment[]) => {
+        interjects.push({ text, attachments: [...sent] })
+        snapshot = { ...snapshot, messages: [...snapshot.messages, { key: `user:${text}`, kind: 'user', text, running: false }] }
+      },
+    }),
+  }
+  const gateway = new MobileGateway(callbacks, audio)
   gateways.push(gateway)
   const endpoint = await gateway.start(readMobileSettings(root))
   assert(endpoint)
@@ -68,7 +80,15 @@ async function boot() {
     root, gateway, audio, endpoint, prompts, url,
     getStops: () => stops,
     getAttachments: () => attachments,
+    getInterjects: () => interjects,
+    getSnapshotCalls: () => snapshotCalls,
+    setSnapshot: (next: MobileSnapshot) => { snapshot = next },
   }
+}
+
+/** Let any coalesced frames arrive (or prove that none did). */
+function settle(ms = 60): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 describe('mobile gateway', () => {
@@ -236,6 +256,116 @@ describe('mobile gateway', () => {
     const bytes = Buffer.from(await response.arrayBuffer())
     assert.equal(bytes.toString('ascii', 0, 4), 'RIFF')
     assert.equal(bytes.length, clip.bytes)
+    socket.close()
+  })
+
+  it('interjects with attachments as a distinct command and retires its uploads', async () => {
+    const { endpoint, url, prompts, getAttachments, getInterjects } = await boot()
+    const socket = new WebSocket(url, { headers: { authorization: 'Bearer phone-test-token' } })
+    await nextJson(socket)
+    const uploadUrl = `http://127.0.0.1:${endpoint.port}/upload?name=note.txt`
+    const stored = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer phone-test-token', 'content-type': 'text/plain' },
+      body: '打断用附件',
+    })
+    const receipt = await stored.json() as { id: string }
+    const accepted = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'interject', text: '先看这个', attachments: [receipt.id], clientId: 'interject-1' }))
+    assert.deepEqual(await accepted, { type: 'accepted', clientId: 'interject-1' })
+    assert.equal(getInterjects().length, 1)
+    assert.equal(getInterjects()[0].text, '先看这个')
+    assert.equal(getInterjects()[0].attachments[0].name, 'note.txt')
+    assert.equal(getInterjects()[0].attachments[0].data.toString('utf8'), '打断用附件')
+    assert.equal(prompts.length, 0, 'interject never falls back to the normal prompt callback')
+    assert.equal(getAttachments().length, 0)
+
+    // The id was spent: resending it is refused, not silently sent without bytes.
+    const replay = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'interject', text: '再来一次', attachments: [receipt.id] }))
+    assert.equal((await replay).type, 'error')
+    socket.close()
+  })
+
+  it('accepts attachment-only and length-limited interjects, and reports a host without interject', async () => {
+    const { endpoint, url, getInterjects } = await boot()
+    const socket = new WebSocket(url, { headers: { authorization: 'Bearer phone-test-token' } })
+    await nextJson(socket)
+    const stored = await fetch(`http://127.0.0.1:${endpoint.port}/upload?name=a.png`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer phone-test-token', 'content-type': 'image/png' },
+      body: Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 1]),
+    })
+    const receipt = await stored.json() as { id: string }
+    const accepted = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'interject', text: '', attachments: [receipt.id] }))
+    assert.deepEqual(await accepted, { type: 'accepted' })
+    assert.equal(getInterjects()[0].attachments[0].kind, 'image')
+
+    const tooLong = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'interject', text: 'x'.repeat(8001) }))
+    const longError = await tooLong
+    assert.equal(longError.type, 'error')
+    assert.match(String(longError.message), /8000/)
+    const empty = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'interject', text: '   ' }))
+    assert.equal((await empty).type, 'error')
+    socket.close()
+
+    const legacy = await boot({ interject: false })
+    const legacySocket = new WebSocket(legacy.url, { headers: { authorization: 'Bearer phone-test-token' } })
+    await nextJson(legacySocket)
+    const refused = nextJson(legacySocket)
+    legacySocket.send(JSON.stringify({ type: 'interject', text: '打断' }))
+    const error = await refused
+    assert.equal(error.type, 'error')
+    assert.match(String(error.message), /不支持打断插入/)
+    assert.equal(legacy.getInterjects().length, 0)
+    legacySocket.close()
+  })
+
+  it('answers ping immediately and coalesces the immediate sync into the hello snapshot', async () => {
+    const { gateway, url, getSnapshotCalls, setSnapshot } = await boot()
+    const socket = new WebSocket(url, { headers: { authorization: 'Bearer phone-test-token' } })
+    const hello = await nextJson(socket)
+    assert.equal(hello.type, 'hello')
+    assert.equal(getSnapshotCalls(), 1)
+
+    // The app sends sync on open. Right after the connect hello that is the same state.
+    socket.send(JSON.stringify({ type: 'sync' }))
+    socket.send(JSON.stringify({ type: 'sync' }))
+    await settle(80)
+    assert.equal(getSnapshotCalls(), 1, 'the duplicate syncs must not rebuild the snapshot')
+
+    const pongPromise = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'ping' }))
+    const pong = await pongPromise
+    assert.equal(pong.type, 'pong')
+    assert.equal(typeof pong.at, 'number')
+    assert.equal(getSnapshotCalls(), 1, 'ping never builds a snapshot')
+
+    // Once state moves on, sync must answer with the fresh snapshot even inside the window.
+    setSnapshot({ sessionId: 'session-two', running: false, messages: [] })
+    const eventPromise = nextJson(socket)
+    gateway.publish({ type: 'session', sessionId: 'session-two' })
+    assert.equal((await eventPromise).type, 'session')
+
+    const freshPromise = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'sync' }))
+    const fresh = await freshPromise
+    assert.equal(fresh.type, 'hello')
+    assert.equal(fresh.sessionId, 'session-two')
+    assert.equal(fresh.protocol, 3)
+    assert.equal(getSnapshotCalls(), 2)
+
+    // Once the cache window expires an unchanged snapshot is rebuilt (still correct).
+    setSnapshot({ sessionId: 'session-three', running: false, messages: [] })
+    await settle(1050)
+    const laterPromise = nextJson(socket)
+    socket.send(JSON.stringify({ type: 'sync' }))
+    const later = await laterPromise
+    assert.equal(later.sessionId, 'session-three')
+    assert.equal(getSnapshotCalls(), 3)
     socket.close()
   })
 })

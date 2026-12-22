@@ -61,24 +61,30 @@ describe('desktop ownership mechanism', () => {
     // Scoped registration, like the preset's own GUI tools.
     scope.ctx.tools.register(trivial('click'))
 
-    // An inherited global tool IS restrictable; a tool the scope owns is not.
+    // An inherited global tool IS restrictable; a tool the scope owns is exempt from restrictions.
+    // DSH 0.3: deny accepts any name (no unknown-global throw); the scope's own layer still wins.
     const inherited = scope.ctx.tools.restrict({ deny: ['bash'] })
-    expect(() => scope.ctx.tools.restrict({ deny: ['click'] })).toThrow(/unknown global tool "click"/)
-    expect(ctx.tools.schemas(agent).map(schema => schema.name)).toEqual(['click'])
+    const ownRestriction = scope.ctx.tools.restrict({ deny: ['click'] })
+    expect(ctx.tools.getAll(agent as never).map(schema => schema.name)).toEqual(['click'])
     inherited()
+    ownRestriction()
 
     // A guard registered through the agent's scope carries that agent's identity. Scope layers are
     // keyed by the identity handed to `createScope`, so the execution must carry that same handle.
     scope.ctx.tools.guard(execution => (
       execution.agent === agent ? 'denied for the background session' : undefined
     ))
-    const call = (handle: Agent) => ctx.tools.execute({
-      signal: new AbortController().signal,
-      callId: 'ownership-probe' as never,
-      name: 'click',
-      arguments: {},
-      agent: handle,
-    })
+    // DSH 0.3 executes a whole model step as one batch; this probe is a one-call batch.
+    const call = async (handle: Agent) => {
+      const outcome = await ctx.tools.execute({
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: 'ownership-probe' as never, name: 'click', arguments: '{}' }],
+        agent: handle,
+      })
+      const settled = outcome.results[0]
+      if (settled === undefined) throw new Error('tool batch returned no result')
+      return settled.result
+    }
     // A denial materializes as an isError result, which is what reaches the model as the tool result.
     const denied = await call(agent)
     expect(text(denied)).toBe('Error: denied for the background session')

@@ -32,6 +32,9 @@ export class ThumbCache {
   }
 
   configure(endpoint: string, token: string): void {
+    if (this.endpoint === endpoint && this.token === token) return
+    // Never clear `ready`/`files`: downloaded bytes stay valid across a gateway switch and are
+    // what lets an offline launch redraw old photos straight from the sandbox.
     this.endpoint = endpoint
     this.token = token
   }

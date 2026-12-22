@@ -11,6 +11,7 @@
     "./listen": "./src/listen.ts",
     "./queue": "./src/queue.ts",
     "./dismiss": "./src/dismiss.ts",
+    "./noise": "./src/noise.ts",
     "./idle": "./src/idle.ts",
     "./level": "./src/level.ts",
     "./trace": "./src/trace.ts",

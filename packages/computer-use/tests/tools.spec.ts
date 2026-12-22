@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { ToolCallId, LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { KNOWN_SESSION_EVENT_TYPES, Session, SessionId } from '@deepseek-ai/dsh-session'
 import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -28,6 +28,7 @@ import { UNSUPPORTED_DESKTOP_MESSAGE } from '../src/unsupported.ts'
 import * as waitModule from '../src/wait.ts'
 import * as screenshotModule from '../src/screenshot.ts'
 import type {} from '../src/coordinate-mode.ts'
+import { coordinateModeProjectionReady, toolsForCoordinateMode } from '../src/coordinate-mode.ts'
 
 const SIGNAL = new AbortController().signal
 
@@ -61,14 +62,25 @@ function agentOn(model: string | undefined, provider = 'visual', session?: Sessi
 }
 
 let call = 0
-function execute(ctx: Context, tool: string, args: unknown, model = 'vision-model', session?: Session) {
-  return ctx.tools.execute({
+type ToolOutcome = Awaited<ReturnType<Context['tools']['execute']>>
+/** DSH 0.3 executes a whole model step as one batch; these probes are one-call batches. */
+function onlyResult(outcome: ToolOutcome) {
+  const settled = outcome.results[0]
+  if (settled === undefined) throw new Error('tool batch returned no result')
+  return settled.result
+}
+async function execute(ctx: Context, tool: string, args: unknown, model = 'vision-model', session?: Session) {
+  const outcome = await ctx.tools.execute({
     signal: SIGNAL,
-    callId: ToolCallId(`cu-${++call}`),
-    name: tool,
-    arguments: args,
+    calls: [{
+      type: 'tool-call',
+      id: ToolCallId(`cu-${++call}`),
+      name: tool,
+      arguments: JSON.stringify(args),
+    }],
     agent: agentOn(model, 'visual', session) as never,
   })
+  return onlyResult(outcome)
 }
 
 function promptAgent(session: Session): Agent {
@@ -141,6 +153,8 @@ async function setup(options: {
     postActionWaitMs: options.postActionWaitMs ?? 0,
     legacyTools: options.legacyTools ?? true,
   }))
+  // DSH 0.3's sessionProjections.register() is asynchronous; wait for the projection handoff.
+  await coordinateModeProjectionReady(ctx)
   return { ctx, backend }
 }
 
@@ -189,53 +203,26 @@ describe('computer-use tools', () => {
     expect(body).not.toContain('downscaled')
     expect(body).not.toContain('multiply')
     expect(result.content.some(block => block.type === 'image')).toBe(true)
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode'), name: 'click', arguments: { screen_index: 0, position: [0, 0] },
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-input'), name: 'input_text',
-      arguments: { screen_index: 0, position: [0, 0], text: 'x' },
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-scroll'), name: 'scroll',
-      arguments: { screen_index: 0, position: [0, 0], direction: 'down', scroll_level: 1 },
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-hotkey'), name: 'hotkey',
-      arguments: { keys: ['c'] },
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-wait'), name: 'wait', arguments: {},
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-long-wait'), name: 'long_wait', arguments: { wait_seconds: 10 },
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-screenshot'), name: 'screenshot', arguments: {},
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-long-press'), name: 'long_press',
-      arguments: { screen_index: 0, position: [0, 0] },
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-drag'), name: 'drag',
-      arguments: {
-        start_screen_index: 0, start_position: [0, 0],
-        end_screen_index: 0, end_position: [1, 1],
-      },
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-browser'), name: 'open_in_browser', arguments: {},
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-finder'), name: 'open_in_finder', arguments: {},
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-list-apps'), name: 'list_apps', arguments: {},
-    })).toEqual({ kind: 'exclusive' })
-    expect(ctx.tools.executionMode({
-      signal: SIGNAL, callId: ToolCallId('mode-open-app'), name: 'open_app', arguments: { name: 'Pages' },
-    })).toEqual({ kind: 'exclusive' })
+    // DSH 0.3 schedules a step from each definition's isConcurrencySafe(args): every GUI tool
+    // (and the legacy shortcuts) must say false so the batch runs it as an exclusive barrier.
+    const exclusive = (name: string, args: unknown) => {
+      const tool = ctx.tools.get(name)
+      expect(tool, name).toBeDefined()
+      expect(tool?.isConcurrencySafe?.(args as never), name).toBe(false)
+    }
+    exclusive('click', { screen_index: 0, position: [0, 0] })
+    exclusive('input_text', { screen_index: 0, position: [0, 0], text: 'x' })
+    exclusive('scroll', { screen_index: 0, position: [0, 0], direction: 'down', scroll_level: 1 })
+    exclusive('hotkey', { keys: ['c'] })
+    exclusive('wait', {})
+    exclusive('long_wait', { wait_seconds: 10 })
+    exclusive('screenshot', {})
+    exclusive('long_press', { screen_index: 0, position: [0, 0] })
+    exclusive('drag', { start_screen_index: 0, start_position: [0, 0], end_screen_index: 0, end_position: [1, 1] })
+    exclusive('open_in_browser', {})
+    exclusive('open_in_finder', {})
+    exclusive('list_apps', {})
+    exclusive('open_app', { name: 'Pages' })
     expect(ctx.tools.get('click')?.presentCall?.({
       screen_index: 0, position: [0, 0],
     })).toMatchObject({ card: 'generic', kind: 'execute', title: 'Click' })
@@ -778,12 +765,15 @@ describe('computer-use tools', () => {
     const noLlm = await execute(missingLlm.ctx, 'click', { screen_index: 0, position: [0, 0] })
     expect(noLlm.isError).toBe(true)
     expect(text(noLlm)).toContain('could not be resolved')
-    const unresolved = await ctx.tools.execute({
+    const unresolved = onlyResult(await ctx.tools.execute({
       signal: SIGNAL,
-      callId: ToolCallId('cu-unresolved'),
-      name: 'click',
-      arguments: { screen_index: 0, position: [0, 0] },
-    })
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('cu-unresolved'),
+        name: 'click',
+        arguments: JSON.stringify({ screen_index: 0, position: [0, 0] }),
+      }],
+    }))
     expect(unresolved.isError).toBe(true)
     expect(text(unresolved)).toContain('could not be resolved')
   })
@@ -810,17 +800,27 @@ describe('computer-use tools', () => {
     expect(POLICY).toContain('Each result includes its own post-action screenshot')
     expect(POLICY).toContain('Do not batch a click, type, or hotkey')
     expect(POLICY).not.toContain('exactly one GUI action')
-    expect(POLICY).toContain('This session has no shell')
+    expect(POLICY).toContain("You are the user's secretary in the foreground")
+    expect(POLICY).toContain('Visible GUI uses UIA first')
+    expect(POLICY).toContain('Do not hand-write cua_run_code')
+    expect(POLICY).toContain('Delegate heavy work to background workers with code_agent proactively')
     expect(POLICY).toContain('Drag sliders, window edges, and files with drag')
     expect(POLICY).toContain('Press and hold with long_press')
     expect(POLICY).toContain('Multi-select with click plus shift or cmd on each later click')
     expect(POLICY).toContain('do not hold a modifier across calls')
     expect(POLICY).toContain('call wait')
-    expect(POLICY).toContain('wait for the user\'s next instruction or the next turn')
+    expect(POLICY).toContain('keep serving the user and check back on the next turn')
     expect(POLICY).toContain('After bash, search, or web_fetch, screenshot may refresh the frontmost window')
     expect(POLICY).toContain('After click, type, wait, or open, do not call screenshot again')
     expect(POLICY).toContain('Call screenshot when the user asked for a screenshot file')
-    expect(POLICY).toContain('Shell commands, software installation, builds, tests, and multi-file development belong in the main window')
+    expect(POLICY).toContain('Hand over research and deep lookups, writing a project, document, spreadsheet, or site, complex multi-step or cross-file development, builds, tests, software installation, and any long-running task that does not need the screen')
+    expect(POLICY).toContain('One foreground, many background workers')
+    expect(POLICY).toContain('for each independent task call code_agent without session_id')
+    expect(POLICY).toContain('ALWAYS pass cwd as an existing absolute directory')
+    expect(POLICY).toContain('Never read session ids aloud to the user')
+    expect(POLICY).toContain('Call code_agent_status when the user asks about background progress and code_agent_stop to cancel one background task')
+    expect(POLICY).not.toContain('belong in the main window')
+    expect(POLICY).not.toContain('Do not delegate ordinary clicks or searches')
     expect(POLICY).toContain(
       'When a user message starts with "Desktop selection. Answer in this chat only. Do not call GUI tools or code_agent."',
     )
@@ -892,13 +892,16 @@ describe('computer-use tools', () => {
     ])
     expect(host.tools.getAll().map(schema => schema.name)).not.toContain('code_agent')
     if (process.platform === 'darwin' || process.platform === 'win32') return
-    const result = await host.tools.execute({
+    const result = onlyResult(await host.tools.execute({
       signal: SIGNAL,
-      callId: ToolCallId('host-click'),
-      name: 'click',
-      arguments: { screen_index: 0, position: [0, 0] },
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('host-click'),
+        name: 'click',
+        arguments: JSON.stringify({ screen_index: 0, position: [0, 0] }),
+      }],
       agent: agentOn('vision-model') as never,
-    })
+    }))
     expect(result.isError).toBe(true)
     expect(text(result)).toContain(UNSUPPORTED_DESKTOP_MESSAGE)
   })
@@ -1007,6 +1010,8 @@ describe('computer-use session coordinate modes', () => {
     const { ctx } = await setup()
     const milli = newTestSession('cu-milli-assemble')
     const pixel = newTestSession('cu-pixel-assemble')
+    // DSH 0.3 records only declared session event types.
+    ;(KNOWN_SESSION_EVENT_TYPES as Set<string>).add('computer-use/coordinate-mode')
     pixel.append('computer-use/coordinate-mode', { mode: 'pixel' })
     const milliAssembly = await ctx.systemPrompt.assemble(assembleContextFor(promptAgent(milli)))
     const pixelAssembly = await ctx.systemPrompt.assemble(assembleContextFor(promptAgent(pixel)))
@@ -1017,19 +1022,24 @@ describe('computer-use session coordinate modes', () => {
     expect(policyFor('pixel')).toContain('Do not send 0–1000 fractions')
     expect(policyFor('pixel')).not.toContain('center x is 500')
     const milliClick = milliAssembly.tools.find(tool => tool.name === 'click')
-    const pixelClick = pixelAssembly.tools.find(tool => tool.name === 'click')
-    const pixelDrag = pixelAssembly.tools.find(tool => tool.name === 'drag')
+    // DSH 0.3 owns tool declarations in per-session providers; the standing pixel harness rewrites
+    // at registration, and this helper is the documented pure rewrite for a pixel-mode session.
+    const pixelTools = toolsForCoordinateMode(pixelAssembly.tools, 'pixel')
+    expect(pixelTools.some(tool => tool.name === 'click')).toBe(true)
+    const pixelClick = pixelTools.find(tool => tool.name === 'click')
+    const pixelDrag = pixelTools.find(tool => tool.name === 'drag')
     expect(JSON.stringify(milliClick)).toContain('0–1000 fraction of that screenshot, not pixels')
     expect(milliClick?.description).not.toContain('Exclusive')
     expect(milliClick?.description).not.toContain('do not combine')
     expect(milliClick?.description).toContain('Optional modifiers (shift, cmd, option, control) are held only for this click.')
-    expect(JSON.stringify(pixelClick)).toContain('pixel columns and rows of the attached screenshot')
+    expect(JSON.stringify(pixelClick)).toContain('as pixel columns and rows of the attached screenshot named on that observation, not a 0–1000 fraction.')
     expect(JSON.stringify(pixelClick)).not.toContain('0–1000 fraction of that screenshot, not pixels')
     expect(pixelClick?.description).not.toContain('Exclusive')
     expect(pixelClick?.description).not.toContain('do not combine')
     expect(pixelClick?.description).toContain('Optional modifiers (shift, cmd, option, control) are held only for this click.')
     expect(JSON.stringify(pixelDrag)).toContain('start as pixel columns')
     expect(JSON.stringify(pixelDrag)).toContain('end as pixel columns')
+    ;(KNOWN_SESSION_EVENT_TYPES as Set<string>).delete('computer-use/coordinate-mode')
   })
 
   it('maps pixel clicks through attached raster size and keeps drag ends in the same encoding', async () => {
@@ -1079,14 +1089,18 @@ describe('cross-session screen lock', () => {
     }
   }
 
-  function executeAs(ctx: Context, agent: object, tool: string, args: unknown) {
-    return ctx.tools.execute({
+  async function executeAs(ctx: Context, agent: object, tool: string, args: unknown) {
+    const outcome = await ctx.tools.execute({
       signal: SIGNAL,
-      callId: ToolCallId(`cu-lock-${++call}`),
-      name: tool,
-      arguments: args,
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId(`cu-lock-${++call}`),
+        name: tool,
+        arguments: JSON.stringify(args),
+      }],
       agent: agent as never,
     })
+    return onlyResult(outcome)
   }
 
   it('fails a second session HID action fast while the first session holds the screen', async () => {

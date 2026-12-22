@@ -105,13 +105,13 @@ export function renderChatModeBlock(mode: ChatMode): string {
         '',
         '## 记忆',
         '',
-        '每次会话开始，先读 `memory/` 下这几份（不存在就当作空的）：',
+        '记忆快照会由插件在每条用户消息前注入（第一条给全文，之后内容没变只给指针）；原文在 `memory/` 下，需要细节时随时读：',
         '',
         '| 文件 | 内容 |',
         '| --- | --- |',
-        '| `memory/MEMORY.md` | **长期记忆**：按主题分节（关于他 / 工作与设备 / 约定与偏好 / 🚨 踩过的坑），一条一行、带日期 |',
-        '| `memory/state.md` | 当前的处境与交接：开头一句处境，下面可以列没做完的事、待我拍板的决定、下一步 |',
-        '| `memory/people.md` | 人物印象（每人一段，≤120 字） |',
+        `| \`memory/MEMORY.md\` | **长期记忆**：按主题分节（关于他 / 工作与设备 / 约定与偏好 / 🚨 踩过的坑），一条一行、带日期；整份约 ${TOPIC_MAX_LINES} 行 / ${MEMORY_TOPIC_BUDGET} 字以内 |`,
+        `| \`memory/state.md\` | 当前的处境与交接：开头一句处境，下面用 \`##\` 小节列没做完的事、待我拍板的决定、下一步（整份 ≤ ${MEMORY_SECTION_MAX['state.md']} 字） |`,
+        `| \`memory/people.md\` | 人物印象（每人一段，≤120 字；整份 ≤ ${MEMORY_SECTION_MAX['people.md']} 字） |`,
         '| `memory/diary.md` | 原始流水（按日期一条 ≤40 字，不进提示词，用来翻旧事） |',
         '| `memory/interests.md` | 我的兴趣清单：想问他却还没问出口的、正在琢磨的 |',
         '| `memory/sources.md` | 我订阅的源：一行一个 `名称 / URL / 为什么看`，`read_feed` 照着读 |',
@@ -121,7 +121,7 @@ export function renderChatModeBlock(mode: ChatMode): string {
         '和当前对话冲突时以当前对话为准，顺手改文件。',
         '',
         '怎么写：值得长期记住的事实、决定、教训 → 写进 `MEMORY.md` 对应的主题节（一条一行、带日期；',
-        `满 ${TOPIC_MAX_LINES} 行就合并改写最旧的那条，别只追加）；对某人的了解变多 → 改写`,
+        `满 ${TOPIC_MAX_LINES} 行或约 ${MEMORY_TOPIC_BUDGET} 字就合并改写最旧的那条，别只追加）；对某人的了解变多 → 改写`,
         '`people.md` 那一段；处境变了 → 覆盖 `state.md`（它是工作台，不是一句心情：没做完的活、等我拍板的事、下一步，都写这里）；',
         '流水账丢 `diary.md`。我说「记一下」时必须写。没信息量就别动文件。',
         '',
@@ -186,7 +186,7 @@ async function ensureMemory(workspace: string): Promise<void> {
       '# 长期记忆',
       '',
       '> 按主题分节，一条一行、带日期。写蒸过的结论，不抄流水（流水在 `diary.md`）。',
-      `> 满 ${TOPIC_MAX_LINES} 行就合并改写最旧的那条，不要无限追加。`,
+      `> 硬上限 ${TOPIC_MAX_LINES} 行 / 约 ${MEMORY_TOPIC_BUDGET} 字；满了就合并改写最旧的条目，不要无限追加。`,
       '',
       '## 关于他',
       '',
@@ -205,8 +205,8 @@ async function ensureMemory(workspace: string): Promise<void> {
       '（出过的事故、真因、下次怎么绕开。这类复用价值最高。）',
       '',
     ].join('\n'),
-    'state.md': '# 此刻的处境\n\n> 一句，≤60 字。处境变了就整段覆盖。超过一天没更新就当过期。\n\n（还没开始）\n',
-    'people.md': '# 人物印象\n\n> 每人一段，≤120 字。写：怎么称呼、认识的场景、聊过什么、偏好和雷点。\n> 只写真正了解到的，不要脑补。没有就保持空。\n',
+    'state.md': `# 此刻的处境\n\n> 整份 ≤ ${MEMORY_SECTION_MAX['state.md']} 字；开头一句处境，下面按 \`##\` 小节写没做完的活、等他拍板的事、下一步。处境变了就覆盖，超过一天没更新就当过期。\n\n（还没开始）\n`,
+    'people.md': `# 人物印象\n\n> 整份 ≤ ${MEMORY_SECTION_MAX['people.md']} 字；每人一段、≤120 字。写：怎么称呼、认识的场景、聊过什么、偏好和雷点。\n> 只写真正了解到的，不要脑补。没有就保持空。\n`,
     'diary.md': '# 日记（原始流水）\n\n> 一条一行，开头写日期（YYYY-MM-DD），每条 ≤40 字。\n> 这份不进提示词，是留给日后翻的底账；要让她记住的，蒸进 `MEMORY.md` 的主题节。\n',
     [INTERESTS_FILE]: '# 兴趣清单\n\n> 一条一行：想问他却还没问出口的、最近在琢磨的。没人在的时候，自处时间会把这份读给我。\n> 问过了、想明白了就删掉，别攒成收件箱。\n',
     [SOURCES_FILE]: [
@@ -251,6 +251,8 @@ export async function syncChatMode(mode: ChatMode): Promise<ChatModeSync> {
   } else {
     text = (text.trim() ? `${text.replace(/\s+$/, '')}\n\n` : '') + block + '\n'
   }
+  // 旧版会把记忆快照也塞进 AGENTS.md；DSH 会把它当项目指令装入，和 user prefix 重复。
+  text = stripLegacyMemoryBlock(text).text
   await writeFile(target, text, 'utf8')
   if (mode.memory) await ensureMemory(workspace)
   return { ok: true, file: target }
@@ -259,17 +261,22 @@ export async function syncChatMode(mode: ChatMode): Promise<ChatModeSync> {
 /** 记忆快照块：每轮对话前由宿主刷新，正文来自 `workspace/memory/*.md`。 */
 const MEMORY_MARK_BEGIN = '<!-- dsh-orb-memory:begin -->'
 const MEMORY_MARK_END = '<!-- dsh-orb-memory:end -->'
-/** 注入上限：记忆是「随时能想起来」的线索，不是把整本日记塞进提示词。 */
-const MEMORY_INJECT_MAX = 4400
+/**
+ * 注入上限：记忆是「随时能想起来」的线索，不是把整本日记塞进提示词。
+ *
+ * 2026-12-22：上下文已放到 1M（球会话安全输入约 79 万 tokens），旧版 4400 字会把
+ * 正在用的记忆挤掉，连最近会话节选都进不来。现在整块首轮/每 8 轮才投一次，
+ * 9000 字只是约 4~5k tokens，换来的是处境、长期主题、最近对话三样都完整。
+ */
+export const MEMORY_INJECT_MAX = 9000
 /**
  * 长期记忆（`MEMORY.md` 主题节）的预算。
  *
- * 给得比别的层多，是因为这一层全是蒸过的结论、每字价值最高，而且它只在
- * **一段对话的第一句**投一次（`Orb.memoryPrefix` 之后只发指针），多留几百字几乎不花钱。
- * 2026-11-15 夜间整理把文件写到 2547 字，按旧预算 1800 会挤掉 7 条，所以放宽到这。
+ * 给得比别的层多，是因为这一层全是蒸过的结论、每字价值最高。真实文件约 2800 字，
+ * 3600 的预算让整理后的正常记忆完整进来，同时仍能防住无限膨胀。
  */
-const MEMORY_TOPIC_BUDGET = 2600
-/** 短期记忆单份上限：它是线索，不是日志。 */
+export const MEMORY_TOPIC_BUDGET = 3600
+/** 短期记忆归档到 short.md 的原始节选上限：它是给下一轮蒸的原料，不是注入上限。 */
 const SHORT_MEMORY_MAX = 4500
 
 /**
@@ -286,8 +293,8 @@ const MEMORY_FILES = [
 
 /** 主题式长期记忆：按主题分节，每条一行带日期，由她自己蒸、自己淘汰。 */
 const TOPIC_FILE = 'MEMORY.md'
-/** 主题文件的行数上限。超过就说明该合并了——它要能整份进提示词。 */
-const TOPIC_MAX_LINES = 150
+/** 主题文件的行数上限（与 memory-lint 一致，约 80 行 / 3600 字）。超过就说明该合并了。 */
+const TOPIC_MAX_LINES = 80
 /** 每一节至少给这么多字，避免「关于他」把整份预算吃干、别的节一条都进不来。 */
 const TOPIC_SECTION_FLOOR = 140
 
@@ -311,22 +318,31 @@ const MEMORY_HALF_LIFE_DAYS: Record<string, number> = {
 }
 
 /** 单层硬上限：防止某一层把共用预算吃干。它是天花板，不是配额。 */
-const MEMORY_SECTION_MAX: Record<string, number> = {
-  'state.md': 1000,
-  'short.md': 560,
-  'people.md': 420,
+export const MEMORY_SECTION_MAX: Record<string, number> = {
+  'state.md': 1400,
+  'short.md': 1800,
+  'people.md': 900,
   [TOPIC_FILE]: MEMORY_TOPIC_BUDGET,
 }
 
 /**
- * 每层保底字数。只按分数贪心时，处境和短期记忆会吃满预算，
- * 权重最低的那层会一个字都进不来——长期记忆等于没接上。
+ * short.md 的两个子段分开限额：旧 TODO 再多，也不能把「上一个会话的节选」挤没。
+ * pending 最多 900 字，recent 最多 1100 字，两者合计仍受 short.md 的 1800 字总上限约束。
  */
-const MEMORY_FLOOR: Record<string, number> = {
-  'state.md': 600,
-  'short.md': 380,
-  'people.md': 300,
-  [TOPIC_FILE]: 520,
+const SHORT_GROUP_MAX: Record<'pending' | 'recent', number> = {
+  pending: 900,
+  recent: 1100,
+}
+
+/**
+ * 每层保底字数。只按分数贪心时，权重低的层会被一个字都挤不进来。
+ * 三层合计 2650 字，加 topic 保底 1600 共 4250 字，远低于 9000 的总上限。
+ */
+export const MEMORY_FLOOR: Record<string, number> = {
+  'state.md': 1000,
+  'short.md': 1200,
+  'people.md': 450,
+  [TOPIC_FILE]: 1600,
 }
 
 /** 明显关于「人」的行加权：记忆的用处首先是认出坐在旁边的人。 */
@@ -405,74 +421,156 @@ function memoryBody(raw: string): string {
     .trim()
 }
 
-interface MemoryLine { file: string, index: number, text: string, score: number }
+/**
+ * 明显写给开发者的实现备注，不是「关于他」的记忆。
+ *
+ * 只拦没有日期前缀、且带着提示词/快照实现术语的元说明；带日期或普通踩坑记录不动，
+ * 免得把「agent preset 写错会让宿主 fatal」这类真正复用价值高的教训误删。
+ */
+const DEVELOPER_NOTE = /记忆快照|快照拼在|记忆注入|注入块|摘要前先剥|找标记从快照|^(?:实现|代码|开发)(?:备注|说明|注)\s*[:：]|^(?:TODO|FIXME|HACK)\b/
+
+function isDeveloperNote(text: string): boolean {
+  const plain = text.replace(/^[-*+]\s+/, '').trim()
+  if (/^\d{4}-\d{2}-\d{2}/.test(plain)) return false
+  return DEVELOPER_NOTE.test(plain)
+}
+
+type ShortGroup = 'pending' | 'recent'
+
+/** short.md 的两段：她自己维护的未决清单，以及上一个会话的节选。 */
+function shortGroupOf(section: string | undefined): ShortGroup {
+  return section !== undefined && section.startsWith('还没做完') ? 'pending' : 'recent'
+}
+
+interface MemoryLine {
+  file: string
+  index: number
+  text: string
+  score: number
+  section?: string
+  sectionKey?: string
+  group?: ShortGroup
+}
+
+/** 逐行读一份短期记忆，保留它所在的小节，供渲染时带上语境。 */
+function memoryLinesFrom(raw: string, file: string, fileAge: number): MemoryLine[] {
+  const out: MemoryLine[] = []
+  let section: string | undefined
+  let sectionKey: string | undefined
+  let sectionSeq = 0
+  let index = 0
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim()
+    if (line === '') continue
+    const heading = line.match(/^##\s+(.+?)\s*$/)
+    if (heading) {
+      section = heading[1]
+      sectionKey = `${file}#${++sectionSeq}`
+      continue
+    }
+    if (line.startsWith('#') || line.startsWith('>')) continue
+    if (/^[（(].*[）)]$/.test(line)) continue
+    const mark = memoryMark(line)
+    // `✗` 是「已被推翻」：不注入，但仍然留在文件里，她有权记得自己判断错过。
+    if (mark === 0) continue
+    const plain = memoryText(line)
+    if (plain === '' || isDeveloperNote(plain)) continue
+    const group = file === 'short.md' ? shortGroupOf(section) : undefined
+    out.push({
+      file,
+      index: index++,
+      text: plain,
+      score: memoryLineScore(file, plain, memoryLineAge(plain, fileAge), mark),
+      ...section === undefined ? {} : { section },
+      ...sectionKey === undefined ? {} : { sectionKey },
+      ...group === undefined ? {} : { group },
+    })
+  }
+  return out
+}
+
+/** 把入选的行按原顺序拼回去；第一次进入某个小节时补上 `### 小节名`，不让条目丢了主语。 */
+function renderMemoryLines(lines: readonly MemoryLine[], chosen: ReadonlySet<number>): string {
+  const out: string[] = []
+  let lastSectionKey: string | undefined
+  let started = false
+  for (const line of lines) {
+    if (!chosen.has(line.index)) continue
+    if (!started || line.sectionKey !== lastSectionKey) {
+      if (line.section !== undefined) out.push(`### ${line.section}`)
+      lastSectionKey = line.sectionKey
+      started = true
+    }
+    out.push(line.text)
+  }
+  return out.join('\n')
+}
 
 /**
- * 工作区里的四份记忆。
+ * 工作区里的三层流水记忆（处境 / 短期 / 人物）。
  *
- * 不再按文件固定分档截断（那会把 state.md 拦腰砍掉 61%）：每行算一条记忆，
- * 按「层权 × 遗忘衰减 × 内容加权」打分，四层共用一个 2600 字预算，从高分往下填。
- * 同一份里选中的行仍按原顺序输出，读起来还是连贯的。
+ * 每行算一条记忆，按「层权 × 遗忘衰减 × 内容加权」打分，从高分往下填；每层仍有
+ * 自己的硬上限与保底，short.md 的未决清单和最近节选还各有子预算，谁也挤不掉谁。
+ * 同一份里选中的行按原顺序输出，并保留小节标题语境。
  */
 export function readMemory(workspace: string, limit = MEMORY_INJECT_MAX - MEMORY_TOPIC_BUDGET - 300): { file: string, title: string, body: string }[] {
   const byFile = new Map<string, MemoryLine[]>()
   const ageByFile = new Map<string, number>()
   for (const [, file] of MEMORY_FILES) {
     const target = join(workspace, 'memory', file)
-    let body = ''
+    let raw = ''
     let fileAge = 14
     try {
       if (existsSync(target)) {
-        body = memoryBody(readFileSync(target, 'utf8'))
+        raw = readFileSync(target, 'utf8')
         fileAge = (Date.now() - statSync(target).mtimeMs) / 86_400_000
       }
     } catch {
-      body = ''
+      raw = ''
     }
-    const lines = body.split('\n').map((line) => line.trim()).filter((line) => line !== '')
     ageByFile.set(file, fileAge)
-    byFile.set(file, lines.flatMap((text, index) => {
-      const mark = memoryMark(text)
-      // `✗` 是「已被推翻」：不注入，但仍然留在文件里，她有权记得自己判断错过。
-      if (mark === 0) return []
-      const plain = memoryText(text)
-      return [{
-        file,
-        index,
-        text: plain,
-        score: memoryLineScore(file, plain, memoryLineAge(plain, fileAge), mark),
-      }]
-    }))
+    byFile.set(file, memoryLinesFrom(raw, file, fileAge))
   }
 
   const ranked = [...byFile.values()].flat().sort((a, b) => b.score - a.score)
   const kept = new Map<string, Set<number>>()
   const spent = new Map<string, number>()
+  const groupSpent = new Map<string, number>()
+  const headingCharged = new Set<string>()
   let used = 0
   const budget = limit
-  const take = (line: MemoryLine, limit: number): boolean => {
-    const cost = line.text.length + 1
-    if (used + cost > limit) return false
-    if ((spent.get(line.file) ?? 0) + cost > (MEMORY_SECTION_MAX[line.file] ?? 900)) return false
+  const take = (line: MemoryLine, cap: number): boolean => {
     const set = kept.get(line.file) ?? new Set<number>()
     if (set.has(line.index)) return true
+    const headingCost = line.section !== undefined && line.sectionKey !== undefined && !headingCharged.has(line.sectionKey)
+      ? `### ${line.section}`.length + 1
+      : 0
+    const cost = line.text.length + 1 + headingCost
+    if (used + cost > cap) return false
+    if ((spent.get(line.file) ?? 0) + cost > (MEMORY_SECTION_MAX[line.file] ?? 900)) return false
+    if (line.group !== undefined) {
+      const groupKey = `${line.file}|${line.group}`
+      if ((groupSpent.get(groupKey) ?? 0) + cost > SHORT_GROUP_MAX[line.group]) return false
+      groupSpent.set(groupKey, (groupSpent.get(groupKey) ?? 0) + cost)
+    }
     used += cost
     spent.set(line.file, (spent.get(line.file) ?? 0) + cost)
+    if (headingCost > 0 && line.sectionKey !== undefined) headingCharged.add(line.sectionKey)
     set.add(line.index)
     kept.set(line.file, set)
     return true
   }
 
-  // 先按层保底：只按分数贪心，权重最低的 diary 会被 state/short 挤到一个字都不剩。
+  // 先按层保底：只按分数贪心，权重低的层会被 state/short 挤到一个字都不剩。
   for (const [, file] of MEMORY_FILES) {
     const floor = MEMORY_FLOOR[file] ?? 300
-    let got = 0
     for (const line of ranked) {
-      if (line.file !== file || got >= floor) continue
-      if (take(line, budget)) got += line.text.length + 1
+      if (line.file !== file) continue
+      if ((spent.get(file) ?? 0) >= floor) break
+      take(line, budget)
     }
   }
-  // 剩下的按分数填满。
+  // 剩下的按分数填满；每层的硬上限、short 的子预算仍在 take 里生效。
   for (const line of ranked) take(line, budget)
 
   return MEMORY_FILES.map(([title, file]) => {
@@ -481,7 +579,7 @@ export function readMemory(workspace: string, limit = MEMORY_INJECT_MAX - MEMORY
     const chosen = lines.filter((line) => set.has(line.index))
     if (chosen.length === 0) return { file, title, body: '' }
     const dropped = lines.length - chosen.length
-    const body = chosen.map((line) => line.text).join('\n')
+    const body = renderMemoryLines(lines, new Set(chosen.map((line) => line.index)))
     return {
       file,
       title: `${title}（${ageLabel(ageByFile.get(file) ?? 0)}）`,
@@ -530,6 +628,7 @@ export function readTopicMemory(workspace: string): TopicSection[] {
     const plain = memoryText(trimmed).replace(/^[-*+]\s*/, '').trim()
     if (plain === '') continue
     if (/^[（(].*[）)]$/.test(plain)) continue
+    if (isDeveloperNote(plain)) continue
     const age = memoryLineAge(plain, fileAge)
     const dated = plain.match(/\d{4}-\d{2}-\d{2}/)
     if (dated && dated[0] > current.last) current.last = dated[0]
@@ -584,6 +683,7 @@ export function renderTopicBlock(workspace: string, budget = MEMORY_TOPIC_BUDGET
 
   const picked = new Set<string>()
   const spent = new Map<number, number>()
+  const headingCharged = new Set<number>()
   let used = 0
   // 先平分份额，再**按文件顺序**取——不按分数抢。
   //
@@ -595,11 +695,13 @@ export function renderTopicBlock(workspace: string, budget = MEMORY_TOPIC_BUDGET
     sections.forEach((section, si) => {
       section.entries.forEach((entry, ei) => {
         if (skipPicked && picked.has(`${si}:${ei}`)) return
-        const cost = entry.text.length + 3
+        const headingCost = headingCharged.has(si) ? 0 : section.title.length + 6
+        const cost = entry.text.length + 3 + headingCost
         if (used + cost > budget) return
         if ((spent.get(si) ?? 0) + cost > ceiling) return
         used += cost
         spent.set(si, (spent.get(si) ?? 0) + cost)
+        if (headingCost > 0) headingCharged.add(si)
         picked.add(`${si}:${ei}`)
       })
     })
@@ -664,10 +766,34 @@ export function renderMemoryBlock(workspace: string): string {
 }
 
 /**
- * 把记忆刷进工作区的 AGENTS.md。
+ * 摘掉旧版 syncMemory 写进 AGENTS.md 的记忆快照块（可有多块，全部摘掉）。
  *
- * 只靠人设里一句「会话开始先读 memory/」是不行的：实测四十多个回合里一次都没读过。
- * 把内容直接摆进提示词才是确定性的；内容没变就不写盘，免得每轮都改文件。
+ * DSH 0.3 的 dsh-agent-instructions 会把工作区 AGENTS.md 当持久项目指令装进会话，
+ * 而 Orb.memoryPrefix 每轮又把实时快照拼进用户消息。同一份记忆放两处，既重复，
+ * AGENTS.md 那份还可能是几小时前的旧快照。现在记忆只走 user prefix，这里只清理旧块，
+ * 人设、开关和用户自己写的内容原样保留。
+ */
+function stripLegacyMemoryBlock(input: string): { text: string, removed: boolean } {
+  let text = input
+  let removed = false
+  for (;;) {
+    const begin = text.indexOf(MEMORY_MARK_BEGIN)
+    const end = text.indexOf(MEMORY_MARK_END)
+    if (begin < 0 || end <= begin) break
+    text = `${text.slice(0, begin)}${text.slice(end + MEMORY_MARK_END.length)}`
+    removed = true
+  }
+  if (!removed) return { text, removed }
+  text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '').replace(/\n+$/, '')
+  return { text: text === '' ? '' : `${text}\n`, removed }
+}
+
+/**
+ * 记忆同步：不再往 AGENTS.md 写记忆快照，只把旧版留下的记忆标记块摘掉。
+ *
+ * 记忆正文由 Orb.memoryPrefix() 在每条用户消息前注入（见 orb.ts submitPrompt，
+ * first/内容变化/每 8 轮给全文，其余给指针），所以这里写 AGENTS.md 只会造成重复注入
+ * 和陈旧快照。AGENTS.md 现在只保留人设/规则（dsh-orb-chat 标记块）和用户自己的内容。
  */
 export async function syncMemory(mode: ChatMode): Promise<ChatModeSync> {
   if (!mode.enabled) return { ok: true, skipped: 'disabled' }
@@ -675,22 +801,11 @@ export async function syncMemory(mode: ChatMode): Promise<ChatModeSync> {
   if (workspace === '') return { ok: false, error: '没有填写工作区路径' }
   if (!existsSync(workspace)) return { ok: false, error: `工作区不存在：${workspace}` }
   const target = join(workspace, 'AGENTS.md')
-  const block = mode.memory ? renderMemoryBlock(workspace) : ''
-  let text = existsSync(target) ? await readFile(target, 'utf8') : ''
-  const begin = text.indexOf(MEMORY_MARK_BEGIN)
-  const end = text.indexOf(MEMORY_MARK_END)
-  if (block === '') {
-    if (begin < 0 || end <= begin) return { ok: true, skipped: 'memory-off' }
-    text = `${text.slice(0, begin)}${text.slice(end + MEMORY_MARK_END.length)}`.replace(/\n{3,}/g, '\n\n')
-  } else if (begin >= 0 && end > begin) {
-    if (text.slice(begin, end + MEMORY_MARK_END.length) === block) {
-      return { ok: true, skipped: 'unchanged', file: target }
-    }
-    text = text.slice(0, begin) + block + text.slice(end + MEMORY_MARK_END.length)
-  } else {
-    text = (text.trim() ? `${text.replace(/\s+$/, '')}\n\n` : '') + block + '\n'
-  }
-  await writeFile(target, text, 'utf8')
+  if (!existsSync(target)) return { ok: true, skipped: 'unchanged', file: target }
+  const text = await readFile(target, 'utf8')
+  const stripped = stripLegacyMemoryBlock(text)
+  if (!stripped.removed) return { ok: true, skipped: 'unchanged', file: target }
+  await writeFile(target, stripped.text, 'utf8')
   return { ok: true, file: target }
 }
 
@@ -721,14 +836,15 @@ function extractPending(raw: string): string[] {
  * 每次归档覆盖：这是「上一个会话聊了什么」，不是长期日记。
  * 但「还没做完 / 没答的」那一段是她自己写的，覆盖前先捞出来再放回去。
  */
-export async function writeShortMemory(workspace: string, digest: string): Promise<void> {
+export async function writeShortMemory(workspace: string, digest: string, now: Date = new Date()): Promise<void> {
   const dir = join(workspace, 'memory')
   await mkdir(dir, { recursive: true })
   const target = join(dir, 'short.md')
   const pending = existsSync(target) ? extractPending(readFileSync(target, 'utf8')) : []
   // 覆盖之前先给上一段留档：短期记忆每轮换都会被重写，不归档就等于丢失。
   await archiveShortMemory(workspace)
-  const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ')
+  // 必须用本机时间：toISOString() 是 UTC，东八区早上 09:05 会被写成 01:05。
+  const stamp = localDateTime(now)
   const body = [
     '# 短期记忆',
     '',
@@ -778,7 +894,7 @@ async function archiveShortMemory(workspace: string): Promise<void> {
     // 归档失败不影响新记忆写入。
   }
 
-  // 只提「我说过什么」的一条线索，不把整段摘要塞进日记。
+  // 只提「他说过什么」的一条线索，不把整段摘要塞进日记。
   //
   // 以前直接取第一行：`short.md` 顶上常常是「## 还没做完」的清单，
   // 于是日记里出现了 `2026-11-14 上一段聊到：- **offer 这条最要紧**：11-10 他定了…` 这种
@@ -787,8 +903,10 @@ async function archiveShortMemory(workspace: string): Promise<void> {
     .split('\n')
     .map((line) => line.replace(/^[-*+]\s+/, '').replace(/\*\*/g, '').replace(/^#+\s*/, '').trim())
     .filter((line) => line !== '' && !line.startsWith('>') && !/^[（(].{0,20}[）)]$/.test(line))
-  const mine = candidates.find((line) => line.startsWith('我：')) ?? candidates[0]
-  const clue = (mine ?? '').replace(/^我：/, '').trim().slice(0, 36)
+  // 说话人标签只认行首：旧摘要是 `我：`（他）/`你：`（我），新摘要是 `他：`/`阿岚：`。
+  // 普通自然语言里句子中间出现「我说」不能被当成标签剥掉。
+  const mine = candidates.find((line) => /^(?:我|他)：/.test(line)) ?? candidates[0]
+  const clue = (mine ?? '').replace(/^(?:我|他)：/, '').trim().slice(0, 36)
   if (clue === '') return
   // 必须用本机日期：`toISOString()` 是 UTC，凌晨 4 点写进去会算成前一天。
   const day = localDate()
@@ -831,6 +949,12 @@ export const DIARY_MIN_TEXT = 6
 export function localDate(now: Date = new Date()): string {
   const pad = (value: number): string => String(value).padStart(2, '0')
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+/** 本机时间（YYYY-MM-DD HH:mm），给短期记忆头部用；不能用 toISOString() 的 UTC。 */
+export function localDateTime(now: Date = new Date()): string {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${localDate(now)} ${pad(now.getHours())}:${pad(now.getMinutes())}`
 }
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const

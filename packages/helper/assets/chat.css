@@ -45,6 +45,46 @@
   overflow-wrap: anywhere;
 }
 
+/* Attachment chips under a user bubble: mobile-synced blocks only carry metadata
+ * (name / kind / bytes), so the transcript shows readable cards, not remote images. */
+.user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  max-width: 82%;
+}
+
+.user-attachments[hidden] {
+  display: none;
+}
+
+.user-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.25));
+  border-radius: 10px;
+  color: var(--dsw-alias-label-secondary, inherit);
+  background: var(--dsw-alias-fill-secondary, rgba(127, 127, 127, 0.12));
+  font-size: 11px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-attachment[data-kind="image"]::before {
+  content: "🖼";
+}
+
+.user-attachment[data-kind="file"]::before {
+  content: "📎";
+}
+
 /* Plugin notices (the code_agent completion report) render as a .block with
  * data-variant="think": the reasoning card's fold mechanics apply as-is —
  * a one-line summary until the user expands it. */

@@ -87,13 +87,22 @@ describe('registry row mounting', () => {
     const ctx = await appContext()
     await ctx.plugin(Registry)
     ctx.tools.register(trivial('click'))
-    const call = (sessionId: string, agentPreset: string) => ctx.tools.execute({
-      signal: new AbortController().signal,
-      callId: `mount-${sessionId}-${agentPreset}` as never,
-      name: 'click',
-      arguments: {},
-      agent: { id: sessionId, session: { header: { agentPreset } } } as never,
-    })
+    // DSH 0.3 executes a whole model step as one batch; this probe is a one-call batch.
+    const call = async (sessionId: string, agentPreset: string) => {
+      const outcome = await ctx.tools.execute({
+        signal: new AbortController().signal,
+        calls: [{
+          type: 'tool-call',
+          id: `mount-${sessionId}-${agentPreset}` as never,
+          name: 'click',
+          arguments: '{}',
+        }],
+        agent: { id: sessionId, session: { header: { agentPreset } } } as never,
+      })
+      const settled = outcome.results[0]
+      if (settled === undefined) throw new Error('tool batch returned no result')
+      return settled.result
+    }
     // No owner: everything runs.
     expect(modelText(await call('session-b', BALL_PRESET))).not.toContain('Only the conversation')
     setScreenOwner('session-a')

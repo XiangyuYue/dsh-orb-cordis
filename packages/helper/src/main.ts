@@ -3,8 +3,10 @@
  */
 
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, screen, shell } from 'electron'
+import { readFile, stat } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { createConnection, type Socket } from 'node:net'
+import { basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MAX_AVATAR_RESPONSE_BYTES, readAvatarChoice, type AvatarChoice } from './avatar.ts'
 import { collectChromeWindowIds, type NativeHandleWindow } from './chrome-windows.ts'
@@ -31,6 +33,8 @@ interface ChromeState {
   millifractionEnabled: boolean
   /** Voice master switch, mirrored from the host so the menu tick survives a restart. */
   voiceEnabled: boolean
+  /** Microphone listening switch, mirrored from the host's mic-state broadcasts. */
+  micEnabled: boolean
   openMain: boolean
   catalog: MenuCatalog
   /** Newer published version the host found, or null when there is nothing to install. */
@@ -48,6 +52,7 @@ let chrome: ChromeState = {
   background: noSelection,
   millifractionEnabled: false,
   voiceEnabled: false,
+  micEnabled: true,
   openMain: false,
   catalog: { groups: [] },
   update: null,
@@ -84,6 +89,34 @@ let lastAgentItems: unknown[] = []
  * socket. Keep the last value and send it on connect so the host never keeps a stale pin.
  */
 let lastPinned: boolean | undefined
+/** Last mic-state from the host: replayed to a reloaded page like the pin. */
+let lastMicState: boolean | undefined
+
+const MAX_ATTACHMENT_COUNT = 9
+const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
+/** Total decoded bytes per prompt. Keep in sync with attachments.js and host orb.ts. */
+const MAX_ATTACHMENT_TOTAL_BYTES = 32 * 1024 * 1024
+/** Host NDJSON line cap; a legal 32 MiB prompt is ~45 MB of JSON text. */
+const HOST_MAX_FRAME_CHARS = 64 * 1024 * 1024
+const MAX_PROMPT_CLIENT_ID = 80
+const ATTACHMENT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.csv': 'text/csv',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
+}
+const IMAGE_ATTACHMENT_EXT = /\.(?:png|jpe?g|gif|webp|bmp)$/i
 
 app.on('before-quit', () => {
   quitting = true
@@ -120,6 +153,7 @@ void app.whenReady().then(async () => {
       // or the panel would sit over them until the next expand.
       applyStrip(lastAgentItems.length > 0)
       if (lastAgentItems.length > 0) win.webContents.send('orb:agents', lastAgentItems)
+      if (lastMicState !== undefined) win.webContents.send('orb:mic-state', lastMicState)
     }
   })
   // OS scheme flips ride through while the theme preference is `system`.
@@ -221,9 +255,234 @@ ipcMain.on('orb:diag', (event, text) => {
   diagLog(text.slice(0, 300))
 })
 
-ipcMain.on('orb:prompt', (event, text) => {
+ipcMain.on('orb:prompt', (event, message) => {
   if (!fromBall(event)) return
-  write({ type: 'prompt', text })
+  forwardPrompt(message)
+})
+
+ipcMain.on('orb:set-mic', (event, enabled) => {
+  if (!fromBall(event)) return
+  const next = enabled === true
+  chrome.micEnabled = next
+  write({ type: 'set-mic', enabled: next })
+})
+
+interface OutgoingPrompt {
+  type: 'prompt'
+  text: string
+  clientId?: string
+  attachments?: Array<Record<string, unknown>>
+}
+type OutgoingPromptCheck =
+  | { readonly ok: true; readonly prompt: OutgoingPrompt }
+  | { readonly ok: false; readonly error: string; readonly clientId?: string }
+
+function validPromptClientId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_PROMPT_CLIENT_ID ? value : undefined
+}
+
+/**
+ * One trust-boundary check for every prompt the page sends (typed/attachment prompts and the
+ * legacy string form). Rejections carry a valid clientId so the page can restore its draft.
+ */
+function checkOutgoingPrompt(message: unknown): OutgoingPromptCheck {
+  if (typeof message === 'string') return { ok: true, prompt: { type: 'prompt', text: message } }
+  if (message === null || typeof message !== 'object') return { ok: false, error: '消息格式不正确。' }
+  const record = message as { type?: unknown; text?: unknown; clientId?: unknown; attachments?: unknown }
+  const clientId = validPromptClientId(record.clientId)
+  const meta = clientId === undefined ? {} : { clientId }
+  if (record.type !== 'prompt' || typeof record.text !== 'string') return { ok: false, error: '消息格式不正确。', ...meta }
+  if (record.clientId !== undefined && clientId === undefined) return { ok: false, error: '消息标识不合法。' }
+  const refuse = (why: string, prefix = ''): OutgoingPromptCheck => ({ ok: false, error: `${prefix}${why}`, ...meta })
+  const rows: Array<Record<string, unknown>> = []
+  const raw = record.attachments
+  if (raw !== undefined && raw !== null) {
+    if (!Array.isArray(raw)) return refuse('附件格式不正确。', '附件未发送：')
+    if (raw.length > MAX_ATTACHMENT_COUNT) return refuse(`一次最多带 ${MAX_ATTACHMENT_COUNT} 个附件。`, '附件未发送：')
+    let total = 0
+    for (const [index, item] of raw.entries()) {
+      const label = `第 ${index + 1} 个附件`
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return refuse(`${label}格式不正确。`, '附件未发送：')
+      const entry = item as { kind?: unknown; name?: unknown; mediaType?: unknown; dataBase64?: unknown }
+      if (entry.kind !== 'image' && entry.kind !== 'file') return refuse(`${label}的类型不受支持。`, '附件未发送：')
+      const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+      if (name === '') return refuse(`${label}缺少文件名。`, '附件未发送：')
+      if (name.length > 200) return refuse(`${label}的文件名太长（最多 200 字）。`, '附件未发送：')
+      if (typeof entry.dataBase64 !== 'string' || entry.dataBase64.trim() === '') return refuse(`${label}（${name}）是空的。`, '附件未发送：')
+      const base64 = entry.dataBase64.replace(/\s+/g, '')
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+        return refuse(`${label}（${name}）不是有效的 base64 数据。`, '附件未发送：')
+      }
+      const bytes = decodedBase64Bytes(base64)
+      if (bytes <= 0) return refuse(`${label}（${name}）是空的。`, '附件未发送：')
+      if (bytes > MAX_ATTACHMENT_BYTES) return refuse(`${label}（${name}）超过 24.0 MB。`, '附件未发送：')
+      total += bytes
+      if (total > MAX_ATTACHMENT_TOTAL_BYTES) return refuse('附件加起来超过 32.0 MB。', '附件未发送：')
+      const row: Record<string, unknown> = { kind: entry.kind, name, dataBase64: base64 }
+      if (entry.mediaType !== undefined && entry.mediaType !== null) {
+        if (typeof entry.mediaType !== 'string') return refuse(`${label}格式不正确。`, '附件未发送：')
+        const mediaType = entry.mediaType.trim()
+        if (mediaType.length > 120) return refuse(`${label}格式不正确。`, '附件未发送：')
+        if (mediaType !== '') row.mediaType = mediaType
+      }
+      rows.push(row)
+    }
+  }
+  const prompt: OutgoingPrompt = {
+    type: 'prompt', text: record.text, ...meta, ...(rows.length > 0 ? { attachments: rows } : {}),
+  }
+  return { ok: true, prompt }
+}
+
+function rejectPrompt(clientId: string | undefined, message: string): void {
+  if (!win || win.isDestroyed()) return
+  if (clientId !== undefined) win.webContents.send('orb:prompt-ack', { clientId, ok: false, message })
+  else win.webContents.send('orb:status', message)
+}
+
+/** Validate locally, enforce the host's frame budget, then send through the one write path. */
+function forwardPrompt(message: unknown): void {
+  const checked = checkOutgoingPrompt(message)
+  if (!checked.ok) {
+    rejectPrompt(checked.clientId, checked.error)
+    return
+  }
+  let chars = 0
+  try {
+    chars = JSON.stringify(checked.prompt).length
+  } catch {
+    rejectPrompt(checked.prompt.clientId, '消息格式不正确。')
+    return
+  }
+  if (chars >= HOST_MAX_FRAME_CHARS) {
+    rejectPrompt(checked.prompt.clientId, '附件或消息过大，未发送（附件总量上限 32MB）。')
+    return
+  }
+  if (!write(checked.prompt)) rejectPrompt(checked.prompt.clientId, '桌面连接不可用，消息未发送。')
+}
+
+function decodedBase64Bytes(value: string): number {
+  const data = value.startsWith('data:') ? value.slice(value.indexOf(',') + 1) : value
+  const compact = data.replace(/\s+/g, '')
+  if (compact === '') return 0
+  const padding = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding)
+}
+
+function mimeForAttachment(name: string): string {
+  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.')).toLowerCase() : ''
+  return ATTACHMENT_MIME[ext] ?? 'application/octet-stream'
+}
+
+function attachmentKindFor(name: string, mediaType: string): 'image' | 'file' {
+  return mediaType.startsWith('image/') || IMAGE_ATTACHMENT_EXT.test(name) ? 'image' : 'file'
+}
+
+interface ReadAttachmentOk {
+  ok: true
+  attachment: { name: string; kind: 'image' | 'file'; mediaType: string; dataBase64: string; bytes: number }
+}
+interface ReadAttachmentError {
+  ok: false
+  name: string
+  reason: 'missing' | 'not-file' | 'empty' | 'too-large' | 'read-failed'
+}
+
+async function readAttachmentPath(filePath: string): Promise<ReadAttachmentOk | ReadAttachmentError> {
+  const name = basename(filePath) || filePath
+  try {
+    const info = await stat(filePath)
+    if (!info.isFile()) return { ok: false, name, reason: 'not-file' }
+    if (info.size <= 0) return { ok: false, name, reason: 'empty' }
+    if (info.size > MAX_ATTACHMENT_BYTES) return { ok: false, name, reason: 'too-large' }
+    const buffer = await readFile(filePath)
+    if (buffer.byteLength <= 0) return { ok: false, name, reason: 'empty' }
+    if (buffer.byteLength > MAX_ATTACHMENT_BYTES) return { ok: false, name, reason: 'too-large' }
+    const mediaType = mimeForAttachment(name)
+    return {
+      ok: true,
+      attachment: {
+        name,
+        kind: attachmentKindFor(name, mediaType),
+        mediaType,
+        dataBase64: buffer.toString('base64'),
+        bytes: buffer.byteLength,
+      },
+    }
+  } catch (error) {
+    const code = (error as { code?: unknown })?.code
+    return { ok: false, name, reason: code === 'ENOENT' ? 'missing' : 'read-failed' }
+  }
+}
+
+/** Turn one pasted line back into a filesystem path; null when it is not local. */
+function localPathFromText(value: string): string | null {
+  let text = value.trim()
+  if (text.length >= 2) {
+    const first = text[0]
+    const last = text[text.length - 1]
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) text = text.slice(1, -1).trim()
+  }
+  if (text === '' || text.length > 4096) return null
+  if (/^file:\/\//i.test(text)) {
+    try {
+      return fileURLToPath(text)
+    } catch {
+      return null
+    }
+  }
+  if (process.platform === 'win32') return /^[A-Za-z]:[\\/]/.test(text) || text.startsWith('\\\\') ? text : null
+  return isAbsolute(text) ? text : null
+}
+
+ipcMain.handle('orb:pick-attachments', async (event) => {
+  if (!fromBall(event) || !win) return { attachments: [], errors: [] }
+  const zh = menuZh()
+  const picked = await dialog.showOpenDialog(win, {
+    title: zh ? '添加图片或文件' : 'Add images or files',
+    properties: ['openFile', 'multiSelections'],
+    filters: [
+      { name: zh ? '图片' : 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] },
+      { name: zh ? '所有文件' : 'All files', extensions: ['*'] },
+    ],
+  })
+  if (picked.canceled || !Array.isArray(picked.filePaths) || picked.filePaths.length === 0) {
+    return { attachments: [], errors: [] }
+  }
+  const attachments: unknown[] = []
+  const errors: Array<{ name: string; reason: string }> = []
+  for (const filePath of picked.filePaths.slice(0, MAX_ATTACHMENT_COUNT)) {
+    const result = await readAttachmentPath(filePath)
+    if (result.ok) attachments.push(result.attachment)
+    else errors.push({ name: result.name, reason: result.reason })
+  }
+  if (picked.filePaths.length > MAX_ATTACHMENT_COUNT) errors.push({ name: '', reason: 'too-many' })
+  return { attachments, errors }
+})
+
+ipcMain.handle('orb:read-local-paths', async (event, rawPaths) => {
+  if (!fromBall(event)) return { attachments: [], errors: [], unresolved: [] }
+  const list = Array.isArray(rawPaths)
+    ? rawPaths.filter((item): item is string => typeof item === 'string').slice(0, MAX_ATTACHMENT_COUNT)
+    : []
+  const attachments: unknown[] = []
+  const errors: Array<{ name: string; reason: string }> = []
+  const unresolved: string[] = []
+  for (const raw of list) {
+    const filePath = localPathFromText(raw)
+    if (filePath === null) {
+      unresolved.push(raw)
+      continue
+    }
+    const result = await readAttachmentPath(filePath)
+    if (result.ok) {
+      attachments.push(result.attachment)
+      continue
+    }
+    if (result.reason === 'missing' || result.reason === 'not-file') unresolved.push(raw)
+    else errors.push({ name: result.name, reason: result.reason })
+  }
+  return { attachments, errors, unresolved }
 })
 
 ipcMain.on('orb:question-answer', (event, payload) => {
@@ -456,6 +715,17 @@ function deliver(message: unknown): void {
     win.webContents.send('orb:status', (record as { text?: unknown }).text)
     return
   }
+  if (record.type === 'prompt-ack') {
+    const ack = record as { clientId?: unknown; ok?: unknown; message?: unknown }
+    if (typeof ack.clientId === 'string' && ack.clientId !== '') {
+      win.webContents.send('orb:prompt-ack', {
+        clientId: ack.clientId,
+        ok: ack.ok === true,
+        ...(ack.ok === true ? {} : { message: typeof ack.message === 'string' ? ack.message : '' }),
+      })
+    }
+    return
+  }
   if (record.type === 'update') {
     const text = updateStatusText(record as { state?: unknown; version?: unknown; reason?: unknown }, menuZh())
     if (text !== '') win.webContents.send('orb:status', text)
@@ -521,6 +791,15 @@ function deliver(message: unknown): void {
   }
   if (record.type === 'voice-prompt' && typeof (record as { text?: unknown }).text === 'string') {
     win.webContents.send('orb:voice-prompt', (record as { text: string }).text)
+    return
+  }
+  if (record.type === 'mic-state') {
+    const enabled = (record as { enabled?: unknown }).enabled
+    if (typeof enabled === 'boolean') {
+      chrome.micEnabled = enabled
+      lastMicState = enabled
+      win.webContents.send('orb:mic-state', enabled)
+    }
     return
   }
   if (record.type === 'chrome') {
@@ -589,9 +868,32 @@ function askTcc(message: unknown): Promise<unknown> {
   })
 }
 
-function write(message: unknown): void {
-  if (!live) return
-  live.write(`${JSON.stringify(message)}\n`)
+function write(message: unknown): boolean {
+  const socket = live
+  if (!socket || socket.destroyed || !socket.writable) return false
+  let line: string
+  try {
+    const json = JSON.stringify(message)
+    if (typeof json !== 'string') return false
+    line = `${json}\n`
+  } catch (error) {
+    console.error(`dsh-orb helper: could not serialise frame: ${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+  try {
+    socket.write(line, (error?: Error | null) => {
+      if (!error) return
+      console.error(`dsh-orb helper: socket write failed: ${error.message}`)
+      if (live === socket) live = undefined
+      socket.destroy()
+    })
+    return true
+  } catch (error) {
+    console.error(`dsh-orb helper: socket write threw: ${error instanceof Error ? error.message : String(error)}`)
+    if (live === socket) live = undefined
+    socket.destroy()
+    return false
+  }
 }
 
 /**
@@ -686,6 +988,7 @@ function readChrome(value: unknown): ChromeState {
     background?: MenuSelection
     millifractionEnabled?: unknown
     voiceEnabled?: unknown
+    micEnabled?: unknown
     openMain?: unknown
     update?: unknown
     catalog?: MenuCatalog
@@ -695,6 +998,7 @@ function readChrome(value: unknown): ChromeState {
     background: selectionOr(record.background, chrome.background),
     millifractionEnabled: record.millifractionEnabled === true,
     voiceEnabled: record.voiceEnabled === true,
+    micEnabled: typeof record.micEnabled === 'boolean' ? record.micEnabled : chrome.micEnabled,
     openMain: record.openMain === true,
     update: typeof record.update === 'string' && record.update !== '' ? record.update : null,
     catalog: record.catalog ?? { groups: [] },
@@ -713,6 +1017,10 @@ async function showMenu(window: BrowserWindow): Promise<void> {
     setOverlay: (selection) => { write({ type: 'set-overlay', selection }) },
     setBackground: (selection) => { write({ type: 'set-background', selection }) },
     setMillifraction: (enabled) => { void confirmMillifraction(window, enabled) },
+    setMic: (enabled) => {
+      chrome.micEnabled = enabled
+      write({ type: 'set-mic', enabled })
+    },
     setVoice: (enabled) => { write({ type: 'set-voice', enabled }) },
     update: () => { write({ type: 'update' }) },
     disable: () => { write({ type: 'disable' }) },

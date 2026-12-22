@@ -6,7 +6,7 @@ import { once } from 'node:events'
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { OrbRuntime, scheduleBlankSweep, type OrbContext } from '../src/orb.ts'
+import { HELPER_MAX_FRAME_CHARS, OrbRuntime, createHelperLineFramer, scheduleBlankSweep, type OrbContext } from '../src/orb.ts'
 import { ProfileStore } from '../src/preferences.ts'
 import type { TccRight, TccStatus } from '../src/tcc.ts'
 import type { UpdateChecker } from '../src/update.ts'
@@ -1971,6 +1971,131 @@ describe('ball control socket', { concurrency: 1 }, () => {
       harness.runtime.halt()
     }
   })
+describe('helper framing and prompt acknowledgement', { concurrency: 1 }, () => {
+  it('frames NDJSON incrementally and drops one oversize line without losing the next', () => {
+    const lines: string[] = []
+    let oversizes = 0
+    const framer = createHelperLineFramer(9, (line) => lines.push(line), () => { oversizes += 1 })
+    // Nine chars is the exact legal limit; a newline split across chunks still joins once.
+    framer.push('12345')
+    framer.push('6789\nnext ')
+    framer.push('line\n')
+    // Oversize in several small chunks enters discarding mode, and the newline reports once.
+    framer.push('oversized-')
+    framer.push('still-too-long')
+    framer.push('\nre')
+    framer.push('cover\n')
+    assert.deepEqual(lines, ['123456789', 'next line', 'recover'])
+    assert.equal(oversizes, 1)
+    // An oversize line containing its newline in the same chunk reports exactly once too.
+    framer.push('1234567890\nok\nabcdefghijk\nend\n')
+    assert.deepEqual(lines, ['123456789', 'next line', 'recover', 'ok', 'end'])
+    assert.equal(oversizes, 3)
+    // Blank lines are delivered to the caller, which skips them; they do not stall framing.
+    framer.push('\n')
+    assert.equal(lines.at(-1), '')
+  })
+
+  it('keeps partial lines as chunks and joins only once at a newline', () => {
+    const lines: string[] = []
+    const framer = createHelperLineFramer(20_000, (line) => lines.push(line), () => {})
+    for (let index = 0; index < 4000; index += 1) framer.push('abcd')
+    framer.push('\n')
+    assert.equal(lines.length, 1)
+    assert.equal(lines[0]?.length, 16_000)
+    const source = readFileSync(new URL('../src/orb.ts', import.meta.url), 'utf8')
+    assert.match(source, /parts\.push\(rest\)/)
+    assert.match(source, /const line = parts\.join\(''\)/)
+    assert.equal(source.includes('`${this.buffers.get(socket) ?? \'\'}${chunk}`'), false)
+    assert.match(source, /const framer = createHelperLineFramer\(HELPER_MAX_FRAME_CHARS,/)
+  })
+
+  it('discards an oversize helper line without destroying its socket, then serves the next prompt', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      const mark = client.messages.length
+      // No JSON at all: the framer must discard by length without trying to parse or destroy.
+      client.socket.write(' '.repeat(HELPER_MAX_FRAME_CHARS + 1))
+      client.socket.write('\n')
+      await waitFor(() => client.messages.slice(mark).some((message) => message.type === 'status'
+        && typeof message.text === 'string' && message.text.includes('附件或消息过大')), 20_000)
+      assert.equal(client.socket.destroyed, false, 'an oversize line must not tear down the helper connection')
+      client.send({ type: 'prompt', text: '超限之后仍能发送', clientId: 'pc-after-oversize' })
+      await waitFor(() => client.messages.some((message) => message.type === 'prompt-ack'
+        && message.clientId === 'pc-after-oversize' && message.ok === true), 5000)
+      await waitFor(() => harness.calls.prompt.length === 1)
+      assert.equal(harness.calls.prompt[0]?.content?.[0]?.text, '超限之后仍能发送')
+    } finally {
+      client.socket.destroy()
+      harness.runtime.halt()
+    }
+  })
+
+  it('sends one prompt-ack per clientId: refusal, success, and execution failure', async () => {
+    const harness = boot()
+    const client = await connect(harness.runtime)
+    try {
+      const tiny = { kind: 'file', name: 'a.txt', mediaType: 'text/plain', dataBase64: 'YQ==' }
+      const markRefused = client.messages.length
+      client.send({
+        type: 'prompt', text: '附件太多', clientId: 'pc-refused',
+        attachments: Array.from({ length: 10 }, () => tiny),
+      })
+      await waitFor(() => client.messages.slice(markRefused).some((message) => message.type === 'prompt-ack'
+        && message.clientId === 'pc-refused'))
+      const refused = client.messages.slice(markRefused)
+      assert.deepEqual(refused.filter((message) => message.type === 'prompt-ack'), [{
+        type: 'prompt-ack', clientId: 'pc-refused', ok: false, message: '附件未发送：一次最多带 9 个附件。',
+      }])
+      // A clientId refusal is acknowledged once and does not also spam the status line.
+      assert.equal(refused.some((message) => message.type === 'status'
+        && typeof message.text === 'string' && message.text.includes('附件未发送')), false)
+      assert.equal(harness.calls.prompt.length, 0, 'an invalid attachment set never starts a turn')
+
+      // Legacy prompts without a clientId keep the old status-only contract (no ack).
+      const markLegacy = client.messages.length
+      client.send({ type: 'prompt', text: '旧客户端' })
+      await waitFor(() => harness.calls.prompt.length === 1)
+      const first = harness.calls.prompt[0]?.sessionId
+      assert.ok(first)
+      assert.equal(client.messages.slice(markLegacy).some((message) => message.type === 'prompt-ack'), false)
+      const endedFirst = client.messages.length
+      harness.inject(first, { type: 'turn/end', seq: 1, data: { turn: 1 } })
+      await waitFor(() => client.messages.slice(endedFirst).some((message) => message.type === 'turn' && message.running === false))
+
+      const markOk = client.messages.length
+      client.send({ type: 'prompt', text: '正常发送', clientId: 'pc-ok' })
+      await waitFor(() => client.messages.slice(markOk).some((message) => message.type === 'prompt-ack'
+        && message.clientId === 'pc-ok'))
+      assert.deepEqual(client.messages.slice(markOk).filter((message) => message.type === 'prompt-ack'), [
+        { type: 'prompt-ack', clientId: 'pc-ok', ok: true },
+      ])
+      await waitFor(() => harness.calls.prompt.length === 2)
+      assert.equal(harness.calls.prompt[1]?.content?.[0]?.text, '正常发送')
+      const second = harness.calls.prompt[1]?.sessionId
+      assert.ok(second)
+      const endedSecond = client.messages.length
+      harness.inject(second, { type: 'turn/end', seq: 2, data: { turn: 2 } })
+      await waitFor(() => client.messages.slice(endedSecond).some((message) => message.type === 'turn' && message.running === false))
+
+      harness.failPrompt(new Error('session refused'))
+      const markFailed = client.messages.length
+      client.send({ type: 'prompt', text: '这次会失败', clientId: 'pc-failed' })
+      await waitFor(() => client.messages.slice(markFailed).some((message) => message.type === 'prompt-ack'
+        && message.clientId === 'pc-failed'), 5000)
+      const failed = client.messages.slice(markFailed)
+      const ack = failed.find((message) => message.type === 'prompt-ack' && message.clientId === 'pc-failed')
+      assert.equal(ack?.ok, false)
+      assert.match(String(ack?.message), /session refused/)
+      assert.equal(failed.filter((message) => message.type === 'prompt-ack' && message.clientId === 'pc-failed').length, 1)
+      assert.equal(failed.some((message) => message.type === 'accepted'), false)
+    } finally {
+      client.socket.destroy()
+      harness.runtime.halt()
+    }
+  })
+})
 })
 
 describe('blank conversation sweep', () => {

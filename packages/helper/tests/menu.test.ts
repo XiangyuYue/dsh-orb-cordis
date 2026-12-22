@@ -9,7 +9,10 @@ import { modelMenuItems } from '../src/model-menu.ts'
 const here = dirname(fileURLToPath(import.meta.url))
 
 interface PreloadApi {
-  send?: (text: string) => void
+  send?: (message: string | { type: string; text?: string; attachments?: unknown[]; enabled?: boolean }) => void
+  setMic?: (enabled: boolean) => void
+  pickAttachments?: () => Promise<unknown>
+  readLocalPaths?: (paths: string[]) => Promise<unknown>
   setPermission?: (preset: string) => void
   requestHistory?: () => void
   openSession?: (id: string) => void
@@ -119,6 +122,7 @@ describe('ball menu', () => {
       background: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' },
       millifractionEnabled: false,
       voiceEnabled: true,
+      micEnabled: true,
       openMain: true,
       update: '0.2.0',
     }, true, {
@@ -127,6 +131,7 @@ describe('ball menu', () => {
       setOverlay: () => { actions.push('overlay') },
       setBackground: () => { actions.push('background') },
       setMillifraction: (enabled) => { actions.push(`fraction:${enabled}`) },
+      setMic: (enabled) => { actions.push(`mic:${enabled}`) },
       setVoice: (enabled) => { actions.push(`voice:${enabled}`) },
       update: () => { actions.push('update') },
       disable: () => { actions.push('disable') },
@@ -137,28 +142,34 @@ describe('ball menu', () => {
       '悬浮球 Agent 模型',
       '后台 Agent 模型',
       '千分比坐标',
-      '语音（唤醒 / 输入 / 播报）',
+      '麦克风收音',
+      '语音总开关（唤醒 / 输入 / 播报）',
       '更新到 0.2.0',
       'separator',
       '停用悬浮球',
     ])
     assert.equal(template[0]?.enabled, true)
+    assert.equal(template[5]?.type, 'checkbox')
+    assert.equal(template[5]?.checked, true)
+    assert.equal(template[6]?.checked, true)
     template[0]?.click?.({ checked: false })
     template[1]?.click?.({ checked: false })
     template[4]?.click?.({ checked: true })
     template[5]?.click?.({ checked: false })
     template[6]?.click?.({ checked: false })
-    template[8]?.click?.({ checked: false })
+    template[7]?.click?.({ checked: false })
+    template[9]?.click?.({ checked: false })
     const background = template[3]?.submenu?.find((item) => item.label === '✓ Flash')
     assert.equal(background?.submenu?.find((item) => item.label === 'Max')?.checked, true)
     background?.submenu?.[0]?.click?.({ checked: true })
-    assert.deepEqual(actions, ['open', 'settings', 'fraction:true', 'voice:false', 'update', 'disable', 'background'])
+    assert.deepEqual(actions, ['open', 'settings', 'fraction:true', 'mic:false', 'voice:false', 'update', 'disable', 'background'])
     const english = contextMenuTemplate({
       catalog: { groups: [] },
       overlay: { provider: 'deepseek-official', model: 'plain' },
       background: { provider: 'deepseek-official', model: 'plain' },
       millifractionEnabled: false,
       voiceEnabled: false,
+      micEnabled: false,
       openMain: false,
       update: null,
     }, false, {
@@ -167,11 +178,17 @@ describe('ball menu', () => {
       setOverlay() {},
       setBackground() {},
       setMillifraction() {},
+      setMic() {},
       setVoice() {},
       update() {},
       disable() {},
     })
     assert.equal(english[0]?.label, 'Open Main Window')
+    assert.equal(english[5]?.label, 'Microphone listening')
+    assert.equal(english[5]?.type, 'checkbox')
+    assert.equal(english[5]?.checked, false)
+    assert.equal(english[6]?.label, 'Voice master switch (wake / input / speech)')
+    assert.equal(english[6]?.checked, false)
     assert.equal(english[0]?.enabled, false)
     // The settings panel is a main-window surface: no main window, no row to click.
     assert.equal(english[1]?.label, 'Open floating-ball settings')
@@ -185,6 +202,11 @@ describe('ball menu', () => {
   it('sends ball controls from the ball preload and keeps them off the toolbar', () => {
     const ball = loadPreload('../preload.cjs')
     ball.api.send?.('hello')
+    ball.api.send?.({ type: 'prompt', text: 'with files', attachments: [{ kind: 'file', name: 'a.txt', dataBase64: 'YQ==' }] })
+    ball.api.send?.({ type: 'set-mic', enabled: false })
+    ball.api.setMic?.(true)
+    void ball.api.pickAttachments?.()
+    void ball.api.readLocalPaths?.(['C:/tmp/a.png'])
     ball.api.setPermission?.('read-only')
     ball.api.requestHistory?.()
     ball.api.openSession?.('session-1')
@@ -195,6 +217,9 @@ describe('ball menu', () => {
     void ball.api.openTcc?.('screen')
     assert.deepEqual(ball.sent.filter(([channel]) => !channel.startsWith('listen:')), [
       ['orb:prompt', 'hello'],
+      ['orb:prompt', { type: 'prompt', text: 'with files', attachments: [{ kind: 'file', name: 'a.txt', dataBase64: 'YQ==' }] }],
+      ['orb:set-mic', false],
+      ['orb:set-mic', true],
       ['orb:permission', 'read-only'],
       ['orb:history', undefined],
       ['orb:open', 'session-1'],
@@ -203,6 +228,8 @@ describe('ball menu', () => {
       ['orb:question-answer', { id: 'q', answers: [{ id: 'q', selected: ['a'] }] }],
     ])
     assert.deepEqual(ball.invoked, [
+      ['orb:pick-attachments', undefined],
+      ['orb:read-local-paths', ['C:/tmp/a.png']],
       ['orb:tcc-status', undefined],
       ['orb:tcc-open', 'screen'],
     ])

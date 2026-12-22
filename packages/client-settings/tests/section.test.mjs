@@ -199,6 +199,7 @@ function loadSection(hooks = {}) {
       if (options.method === 'POST' && path === '/.dsh-orb/millifraction') snapshot.millifractionEnabled = JSON.parse(options.body).enabled
       if (options.method === 'POST' && path === '/.dsh-orb/observation-frame') snapshot.observationFrameEnabled = JSON.parse(options.body).enabled
       if (options.method === 'POST' && path === '/.dsh-orb/overlay-model') snapshot.overlay = JSON.parse(options.body)
+      if (options.method === 'POST' && path === '/.dsh-orb/background-model') snapshot.background = JSON.parse(options.body)
       if (options.method === 'POST' && path === '/.dsh-orb/avatar/preset') snapshot.avatarPresetId = JSON.parse(options.body).preset
       if (options.method === 'POST' && path === '/.dsh-orb/update/check') {
         snapshot.update = { ...snapshot.update, latestVersion: '0.2.0', available: true, checkedAt: 1700000000000 }
@@ -1440,6 +1441,48 @@ describe('settings section', () => {
     view = page.render()
     const dialog = find(view, (node) => node.props?.role === 'dialog')[0]
     assert.equal(find(dialog, (node) => node.children?.includes('要下载 TTS 模型。')).length, 1)
+  })
+
+  it('posts a model pin only when the user actually changes a picker', async () => {
+    const page = loadSection()
+    const pins = () => page.calls.filter(call => call.options.method === 'POST'
+      && ['/.dsh-orb/overlay-model', '/.dsh-orb/background-model'].includes(call.path))
+    let view = page.render()
+    await page.flush()
+    await page.tick()
+    view = page.render()
+    // Opening the page, loading the catalog, and polled settings refreshes never write a pin.
+    assert.deepEqual(pins(), [])
+    const pick = (label) => find(view, node => node.type === 'select' && node.props['aria-label'] === label)[0]
+    const overlay = pick('悬浮球 Agent')
+    const background = pick('后台 Agent')
+    assert.ok(overlay && background)
+    // A synthetic same-value change event is not a user edit: no POST.
+    overlay.props.onChange({ target: { value: 'deepseek-official\u001fdeepseek-flash' } })
+    await settle()
+    assert.equal(pins().length, 0)
+    // A real user selection of another model writes exactly one pin.
+    overlay.props.onChange({ target: { value: 'deepseek-official\u001fdeepseek-pro' } })
+    await settle()
+    assert.equal(pins().length, 1)
+    assert.equal(pins()[0].path, '/.dsh-orb/overlay-model')
+    assert.deepEqual(JSON.parse(pins()[0].options.body), { provider: 'deepseek-official', model: 'deepseek-pro' })
+    view = page.render()
+    // The background picker was never touched; a poll and a same-value event still write nothing.
+    await page.tick()
+    view = page.render()
+    assert.equal(pins().length, 1)
+    background.props.onChange({ target: { value: 'deepseek-official\u001fdeepseek-flash' } })
+    await settle()
+    assert.equal(pins().length, 1)
+    // Only the explicit background selection posts its own pin.
+    pick('后台 Agent').props.onChange({ target: { value: 'deepseek-official\u001fdeepseek-pro' } })
+    await settle()
+    assert.equal(pins().length, 2)
+    assert.equal(pins()[1].path, '/.dsh-orb/background-model')
+    assert.deepEqual(JSON.parse(pins()[1].options.body), { provider: 'deepseek-official', model: 'deepseek-pro' })
+    await page.tick()
+    assert.equal(pins().length, 2)
   })
 })
 

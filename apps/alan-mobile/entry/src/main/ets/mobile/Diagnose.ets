@@ -33,8 +33,8 @@ export async function explainFailure(raw: string, token: string): Promise<string
       method: http.RequestMethod.GET,
       header: { Authorization: `Bearer ${token}` },
       expectDataType: http.HttpDataType.STRING,
-      connectTimeout: 6000,
-      readTimeout: 6000
+      connectTimeout: 3500,
+      readTimeout: 3500
     })
     const code = response.responseCode
     if (code === 401) return '电脑在，但配对令牌不对'

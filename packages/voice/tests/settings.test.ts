@@ -99,4 +99,36 @@ describe('voice settings', () => {
     assert.equal(Math.round(models.wake.bytes / (1024 * 1024)), 9)
     assert.equal(Math.round(models.tts.bytes / (1024 * 1024)), 197)
   })
+
+  it('defaults micEnabled to true for old files and keeps it independent of the master switch', () => {
+    assert.equal(DEFAULT_VOICE_SETTINGS.micEnabled, true)
+    assert.equal(parseVoiceSettings(undefined).micEnabled, true)
+    // 老 orb-voice.json 没有 micEnabled：自动按 true 读，不改变 voiceEnabled 的旧文件语义。
+    assert.equal(parseVoiceSettings({ voiceEnabled: true, wakeEnabled: true }).micEnabled, true)
+    assert.equal(parseVoiceSettings({ micEnabled: false }).micEnabled, false)
+    assert.equal(parseVoiceSettings({ micEnabled: false, voiceEnabled: true }).voiceEnabled, true)
+    assert.equal(parseVoiceSettings({ micEnabled: 'no' }).micEnabled, true, 'invalid type falls back to the factory value')
+    assert.equal(parseVoiceSettings({ micEnabled: 0 }).micEnabled, true)
+    assert.equal(parseVoiceSettings({ micEnabled: false }).ttsEnabled, DEFAULT_VOICE_SETTINGS.ttsEnabled, 'muting the mic never disables TTS')
+  })
+
+  it('exposes anti-noise VAD settings with safe defaults and clamps explicit values', () => {
+    const defaults = parseVoiceSettings({})
+    assert.equal(defaults.vadThreshold, 0.6)
+    assert.equal(defaults.minSpeechMs, 500)
+    assert.equal(defaults.minSpeechRms, 0.008)
+    // 旧文件里没有这些键也自动生效。
+    assert.equal(parseVoiceSettings({ voiceEnabled: true, wakeThreshold: 0.35, wakeScore: 1.2 }).vadThreshold, 0.6)
+    assert.equal(parseVoiceSettings({ vadThreshold: 0.49 }).vadThreshold, 0.49, 'an explicit old-style 0.5 is still honoured')
+    assert.equal(parseVoiceSettings({ vadThreshold: 9 }).vadThreshold, 0.95)
+    assert.equal(parseVoiceSettings({ vadThreshold: 0.1 }).vadThreshold, 0.3)
+    assert.equal(parseVoiceSettings({ vadThreshold: 'loud' }).vadThreshold, 0.6)
+    assert.equal(parseVoiceSettings({ minSpeechMs: 900 }).minSpeechMs, 900)
+    assert.equal(parseVoiceSettings({ minSpeechMs: 10 }).minSpeechMs, 100)
+    assert.equal(parseVoiceSettings({ minSpeechMs: 99999 }).minSpeechMs, 3000)
+    assert.equal(parseVoiceSettings({ minSpeechRms: 0.02 }).minSpeechRms, 0.02)
+    assert.equal(parseVoiceSettings({ minSpeechRms: -1 }).minSpeechRms, 0)
+    assert.equal(parseVoiceSettings({ minSpeechRms: 5 }).minSpeechRms, 0.2)
+    assert.equal(parseVoiceSettings({ minSpeechRms: Number.NaN }).minSpeechRms, 0.008)
+  })
 })

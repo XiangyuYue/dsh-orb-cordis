@@ -20,6 +20,10 @@
   --error: #a33;
   --ball-shadow: 0 3px 8px rgba(17, 17, 17, 0.32);
   --panel-shadow: 0 4px 8px rgba(17, 17, 17, 0.22);
+  --mic-on: #1769aa;
+  --mic-on-border: #8ec5ff;
+  --mic-off: #b3261e;
+  --mic-off-border: #d9534f;
   /* Bookmark strip: reserved window width and per-conversation attribution hues. */
   --strip-w: 0px;
   /* Offset of the panel's far edge: its own chrome plus the reserved strip. The panel
@@ -43,6 +47,10 @@ body[data-ds-dark-theme] {
   --error: rgb(242, 90, 90);
   --ball-shadow: 0 3px 8px rgba(0, 0, 0, 0.48);
   --panel-shadow: 0 4px 8px rgba(0, 0, 0, 0.45);
+  --mic-on: #8ec5ff;
+  --mic-on-border: #8ec5ff;
+  --mic-off: #ff8a80;
+  --mic-off-border: #ff8a80;
   --agent-c0: #6ea8ff;
   --agent-c1: #45d0c2;
   --agent-c2: #ffb066;
@@ -968,6 +976,41 @@ body.expand-down #selection-chip {
   clip: rect(0 0 0 0);
 }
 
+/* The paperclip sits in the composer's free end, opposite the ball, on the first text line.
+ * The prompt keeps that gutter so typed text never runs under the button. */
+#attach-button {
+  position: absolute;
+  z-index: 4;
+  top: calc(var(--prompt-pad) + 3px);
+  left: 6px;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  padding: 0;
+  color: var(--pin);
+  background: transparent;
+  cursor: pointer;
+}
+
+#attach-button:hover {
+  color: var(--black);
+  background: var(--input-bg);
+}
+
+#attach-button svg {
+  width: 16px;
+  height: 16px;
+}
+
+body.expand-right #attach-button {
+  left: auto;
+  right: 6px;
+}
+
 #prompt {
   box-sizing: border-box;
   width: 100%;
@@ -975,7 +1018,7 @@ body.expand-down #selection-chip {
   overflow-x: hidden;
   overflow-y: auto;
   border: 0;
-  padding: var(--prompt-pad) 8px;
+  padding: var(--prompt-pad) 8px var(--prompt-pad) 34px;
   color: var(--black);
   background: transparent;
   outline: none;
@@ -1020,6 +1063,11 @@ body.composer-capped.expand-right #prompt {
   padding-left: var(--ball);
 }
 
+body.expand-right #prompt {
+  padding-left: 8px;
+  padding-right: 34px;
+}
+
 body.composer-capped #prompt::before {
   content: none;
   width: 0;
@@ -1031,6 +1079,146 @@ body.composer-capped #prompt::before {
   content: attr(data-placeholder);
   color: var(--pin);
   line-height: calc(var(--ball) - 2 * var(--prompt-pad));
+}
+
+/* Queued attachments float directly above (or below, when the panel grows down) the input
+ * pill. The tray is anchored to the composer, so it follows the composer's dynamic height. */
+#attachment-tray {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: auto;
+}
+
+#attachment-tray[hidden],
+#attachment-strip[hidden],
+#attachment-error[hidden] {
+  display: none;
+}
+
+body.expand-down #attachment-tray {
+  bottom: auto;
+  top: calc(100% + 6px);
+}
+
+#attachment-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  max-height: 104px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  max-width: 230px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--black);
+  background: var(--white);
+  box-shadow: 0 1px 3px rgba(17, 17, 17, 0.18);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.attachment-chip img {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.attachment-chip-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--input-bg);
+  font-size: 15px;
+}
+
+.attachment-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip-size {
+  flex: none;
+  color: var(--pin);
+  font-size: 11px;
+}
+
+.attachment-chip-remove {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  padding: 0;
+  color: var(--pin);
+  background: transparent;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.attachment-chip-remove:hover {
+  color: var(--black);
+  background: var(--input-bg);
+}
+
+#attachment-error {
+  align-self: flex-end;
+  max-width: 100%;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 10px;
+  color: #fff;
+  background: var(--error);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+#drop-overlay {
+  position: absolute;
+  z-index: 8;
+  inset: 22px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed #388fd5;
+  border-radius: var(--panel-radius);
+  color: var(--black);
+  background: rgba(56, 143, 213, 0.12);
+  pointer-events: none;
+}
+
+#drop-overlay[hidden] {
+  display: none;
+}
+
+#drop-overlay span {
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--white);
+  font-size: 13px;
 }
 
 #ball {
@@ -1147,47 +1335,74 @@ body.docked #stop {
 }
 
 #voice-toggle {
+  /* A 28px badge pinned 2px inside the window's outer corner. The collapsed window is
+   * 2*chrome + ball = 96px, so the old 38px badge at chrome+ball-14 started at -12px and the
+   * window border sliced it off. The default anchors follow the ball at the bottom-right;
+   * expand-right mirrors to the bottom-left and expand-down lifts it to the top, including
+   * the expand-right + expand-down pair. Every anchor keeps the full border box inside the
+   * window with a 2px margin in all directions.
+   * pointer-events on the GIF are none, so the small badge stays clickable without taking
+   * the ball's main drag area. Docked mode hides the ball and panel entirely (a 6px edge
+   * tab only), so there is no visible ball corner to attach to there. */
   position: absolute;
   z-index: 3;
-  right: calc(var(--chrome) + var(--ball) - 14px);
-  bottom: calc(var(--chrome) + var(--ball) - 14px);
+  box-sizing: border-box;
+  right: 2px;
+  bottom: 2px;
+  left: auto;
+  top: auto;
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
+  width: 28px;
+  height: 28px;
   border: 1px solid var(--border);
   border-radius: 50%;
   padding: 0;
   color: var(--black);
   background: var(--white);
-  box-shadow: var(--ball-shadow);
+  box-shadow: 0 1px 4px rgba(17, 17, 17, 0.28);
   cursor: pointer;
 }
 
 #voice-toggle svg {
-  width: 19px;
-  height: 19px;
+  width: 16px;
+  height: 16px;
+}
+
+#voice-toggle .mic-slash {
+  display: none;
 }
 
 #voice-toggle.active {
-  color: #1769aa;
-  border-color: #8ec5ff;
-  box-shadow: 0 0 0 3px rgb(142 197 255 / 24%), var(--ball-shadow);
+  color: var(--mic-on);
+  border-color: var(--mic-on-border);
+  background: var(--white);
+}
+
+#voice-toggle.muted {
+  color: var(--mic-off);
+  border-color: var(--mic-off-border);
+  background: var(--white);
+}
+
+#voice-toggle.muted .mic-slash {
+  display: inline;
 }
 
 #voice-toggle.speech {
   color: #fff;
+  border-color: #388fd5;
   background: #388fd5;
 }
 
 body.expand-right #voice-toggle {
   right: auto;
-  left: calc(var(--chrome) + var(--ball) - 14px);
+  left: 2px;
 }
 
 body.expand-down #voice-toggle {
   bottom: auto;
-  top: calc(var(--chrome) + var(--ball) - 14px);
+  top: 2px;
 }
 
 body.docked #voice-toggle {

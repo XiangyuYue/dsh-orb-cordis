@@ -368,4 +368,63 @@ describe('profile preferences', () => {
     assert.equal(broken.chatStyle().enabled, false, 'a non-boolean switch reads as off')
     assert.ok(broken.chatStyle().text.includes('朋友'), 'a non-string text falls back to the draft')
   })
+
+  it('persists pins only from explicit picks, never from fallback sync, and can unpin them', () => {
+    const path = dir('pin-provenance')
+    const store = new ProfileStore(path)
+    const file = join(path, 'orb-agent-models.json')
+    const account = { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'max' }
+    const opencode = { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+    const official = { provider: 'deepseek-official', model: 'deepseek-flash' }
+
+    // Catalog/product-default sync only moves the in-memory fallback: no pin file may appear,
+    // no matter how many times the default moves or how bad the provider is.
+    for (const selection of [DEFAULT_MODEL, account, opencode, official, opencode]) {
+      store.applyModelFallback(selection)
+      assert.equal(existsSync(file), false, 'fallback sync must never create orb-agent-models.json')
+    }
+    assert.deepEqual(store.models(), { overlay: opencode, background: opencode })
+
+    // Invalid values and empty effort are ignored instead of being frozen into the file.
+    store.setOverlay({ provider: '', model: '' })
+    store.setBackground({ provider: 'x', model: 'y', reasoningEffort: '' })
+    assert.equal(existsSync(file), false)
+
+    // An explicit pick writes only its own track.
+    store.setOverlay(opencode)
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { overlay: opencode })
+    const pinned = readFileSync(file, 'utf8')
+    // Later sync moves the fallback of the untouched track, but must not rewrite the pin file.
+    store.applyModelFallback(account)
+    assert.equal(readFileSync(file, 'utf8'), pinned)
+    assert.deepEqual(store.models(), { overlay: opencode, background: account })
+    const reloaded = new ProfileStore(path)
+    assert.deepEqual(reloaded.models().overlay, opencode)
+    assert.deepEqual(reloaded.models().background, DEFAULT_MODEL, 'unpicked track falls back, not opencode')
+
+    // Clearing the only pin removes the file, so both tracks follow the fallback again.
+    store.clearOverlay()
+    assert.equal(existsSync(file), false)
+    assert.deepEqual(store.models(), { overlay: account, background: account })
+    store.setBackground(opencode)
+    store.clearBackground()
+    assert.equal(existsSync(file), false)
+    store.setOverlay(opencode)
+    store.setBackground(official)
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, 'utf8'))).sort(), ['background', 'overlay'])
+    store.clearModels()
+    assert.equal(existsSync(file), false)
+
+    // A legacy file with an opencode-go pin is still an explicit pick and is read as designed.
+    writeFileSync(file, JSON.stringify({
+      overlay: opencode,
+      background: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+    }), 'utf8')
+    const legacy = new ProfileStore(path)
+    assert.deepEqual(legacy.models().overlay, opencode)
+    assert.deepEqual(legacy.models().background, { provider: 'opencode-go', model: 'deepseek-v4.1-flash' })
+    legacy.applyModelFallback(account)
+    assert.deepEqual(legacy.models().overlay, opencode)
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).overlay, opencode)
+  })
 })
