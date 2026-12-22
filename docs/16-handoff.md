@@ -15,7 +15,7 @@
 | --- | --- |
 | 本地仓库 | `D:\dsh\dsh-orb-cordis` |
 | 当前开发分支 | `feat/kernel-0.3-migration`（唯一活跃开发分支） |
-| 交接时 HEAD | `e1bb5c0e5318839cf34c18984edd04a6986c5cfe`（`docs(orb): 同步分支清理结果…`），本地与 `fork` 一致，工作树干净 |
+| 交接时代码基线 | `e1bb5c0`（分支清理与文档同步完成时的提交）；本交接文档及其入口链接作为后续文档提交叠加在同一分支上。接手时以 `git log -1` 和 `git status` 看最新 HEAD，正常应与 `fork/feat/kernel-0.3-migration` 一致、工作树干净 |
 | profile 已装版本 | `0.2.0-dsh.165`（2026-12-20 23:53 装入；profile `package.json` 指向 `file:D:/dsh/dsh-orb-cordis/dsh-orb-0.2.0-dsh.165.tgz`） |
 | 当前运行实例版本 | **已加载 dsh.165**：当前 DSH Host（`host.js`）、语音子进程（`node_modules\dsh-orb\dist\voice\child.js`）、Electron helper 全部启动于 **2026-12-22 14:23**（晚于 dsh.165 装机时间） |
 | 桌面壳版本 | `DSH NEXT.exe` 版本 `2.0.29-next`（装在 `D:\新建文件夹\DSH NEXT\`）；bundle `engines.dsh` 声明 `>=0.3.0-rc.1 <0.4.0-0`（内部内核包此前记录为 0.3.0-rc.x） |
