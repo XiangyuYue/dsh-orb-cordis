@@ -1,6 +1,8 @@
 import { http } from '@kit.NetworkKit'
 import { BusinessError } from '@kit.BasicServicesKit'
+import { common } from '@kit.AbilityKit'
 import { OrbClient } from './OrbClient'
+import { caPathFor } from './CloudTls'
 
 /** What the phone learned about one address, in words the sender can act on. */
 export interface AddressCheck {
@@ -26,16 +28,20 @@ export function baseUrlOf(raw: string): string {
  * WebSocket says nothing useful on its own, so the same address is probed over plain HTTP:
  * that separates a wrong host, a closed port, a TLS problem, and a bad token.
  */
-export async function explainFailure(raw: string, token: string): Promise<string> {
+export async function explainFailure(raw: string, token: string, context: common.UIAbilityContext): Promise<string> {
   const request = http.createHttp()
   try {
-    const response = await request.request(`${baseUrlOf(raw)}/health`, {
+    const url = `${baseUrlOf(raw)}/health`
+    const options: http.HttpRequestOptions = {
       method: http.RequestMethod.GET,
       header: { Authorization: `Bearer ${token}` },
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 3500,
       readTimeout: 3500
-    })
+    }
+    const cp = caPathFor(context, url)
+    if (cp !== '') options.caPath = cp
+    const response = await request.request(url, options)
     const code = response.responseCode
     if (code === 401) return '电脑在，但配对令牌不对'
     if (code === 404) return '这个地址上没有阿岚的网关（检查端口）'

@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { absentVoiceModels } from '@dsh-orb/voice/manifest'
 import { normalizeCatalog } from '../src/catalog.ts'
+import { readBallStyle, writeBallStyle } from '../src/ball-style.ts'
 import { ProfileStore, MAX_AVATAR_BYTES } from '../src/preferences.ts'
 import { orbSupported, registerOrbRoutes, tokensMatch, type OrbControl } from '../src/routes.ts'
 import { TccMonitor } from '../src/tcc.ts'
@@ -239,6 +240,16 @@ describe('settings routes', () => {
     const custom = response()
     await handler(request('GET', '/.dsh-orb/avatar?v=2', undefined, { 'x-dsh-user': 'ok' }), custom)
     assert.equal(custom.body.equals(png), true)
+
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+    const uploadedJpeg = response()
+    await handler(request('POST', '/.dsh-orb/avatar', jpeg, { 'x-dsh-user': 'ok' }), uploadedJpeg)
+    assert.equal(uploadedJpeg.status, 200)
+    assert.deepEqual(store.readAvatar(), { bytes: jpeg, mime: 'image/jpeg' })
+    const customJpeg = response()
+    await handler(request('GET', '/.dsh-orb/avatar', undefined, { 'x-dsh-user': 'ok' }), customJpeg)
+    assert.equal(customJpeg.status, 200)
+    assert.equal(customJpeg.body.equals(jpeg), true)
 
     const invalid = response()
     await handler(request('POST', '/.dsh-orb/avatar', Buffer.from('nope'), { 'x-dsh-user': 'ok' }), invalid)
@@ -920,6 +931,104 @@ describe('settings routes', () => {
     await oldHandler(request('POST', '/.dsh-orb/runtime/redownload', '{}'), unsupported)
     assert.equal(unsupported.status, 404)
     disposeOld()
+  })
+})
+
+describe('ball style routes', () => {
+  async function setup(withControl: boolean) {
+    const profile = mkdtempSync(join(root, 'ball-style-'))
+    const store = new ProfileStore(profile)
+    const patches: unknown[] = []
+    const control: OrbControl = {
+      helperAuthorized: () => false,
+      takeJump: () => null,
+      confirmJump() {},
+      takeSettingsOpen: () => null,
+      confirmSettingsOpen() {},
+      async publishChrome() {},
+      async setOverlayModel() {},
+      async setBackgroundModel() {},
+      async setSelectionEnabled() {},
+      async setMillifractionEnabled() {},
+      async setObservationFrameEnabled() {},
+      async setBallEnabled() {},
+      async setChatStyle() {},
+      updateState: () => ({ ...EMPTY_UPDATE_STATE }),
+      async checkUpdate() {},
+      installUpdate() {},
+      setAutoCheck() {},
+      ...(withControl ? {
+        ballStyle: () => readBallStyle(profile),
+        async setBallStyle(patch: unknown) { patches.push(patch); writeBallStyle(profile, patch) },
+      } : {}),
+    }
+    let handler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
+    const dispose = registerOrbRoutes({
+      ctx: {
+        webServer: { register(route) { handler = route.handler; return () => { handler = undefined } } },
+        connection: { admit: (req) => req.headers['x-dsh-user'] === 'ok' ? { peer: { id: 'local' } } : { rejection: 401 } },
+      },
+      store,
+      tcc: new TccMonitor(),
+      control,
+    })
+    assert.ok(handler)
+    return { profile, patches, handler, dispose }
+  }
+  const user = { 'x-dsh-user': 'ok' }
+  const readBody = (res: { body: Buffer }) => JSON.parse(res.body.toString('utf8')) as { ballStyle: { palette: string; panelOpacity: number; fontScale: number } }
+
+  it('requires login, serves defaults and persists normalized writes through the control', async () => {
+    const { profile, patches, handler, dispose } = await setup(true)
+    const deniedGet = response()
+    await handler(request('GET', '/.dsh-orb/ball-style'), deniedGet)
+    assert.equal(deniedGet.status, 401)
+    const deniedPost = response()
+    await handler(request('POST', '/.dsh-orb/ball-style', '{"palette":"ocean"}'), deniedPost)
+    assert.equal(deniedPost.status, 401)
+    assert.deepEqual(readBallStyle(profile), { palette: 'default', panelOpacity: 1, fontScale: 1 })
+
+    const initial = response()
+    await handler(request('GET', '/.dsh-orb/ball-style', undefined, user), initial)
+    assert.equal(initial.status, 200)
+    assert.deepEqual(readBody(initial), { ballStyle: { palette: 'default', panelOpacity: 1, fontScale: 1 } })
+
+    const saved = response()
+    await handler(request('POST', '/.dsh-orb/ball-style', '{"palette":"sakura","panelOpacity":0.82,"fontScale":1.1}', user), saved)
+    assert.equal(saved.status, 200)
+    assert.deepEqual(readBody(saved), { ballStyle: { palette: 'sakura', panelOpacity: 0.82, fontScale: 1.1 } })
+    assert.equal(patches.length, 1)
+    assert.deepEqual(readBallStyle(profile), { palette: 'sakura', panelOpacity: 0.82, fontScale: 1.1 })
+    dispose()
+  })
+
+  it('clamps bad values, defaults invalid palette and falls back to direct persistence without control hooks', async () => {
+    const { profile, patches, handler, dispose } = await setup(true)
+    const clamped = response()
+    await handler(request('POST', '/.dsh-orb/ball-style', '{"palette":"ocean","panelOpacity":0.1,"fontScale":8}', user), clamped)
+    assert.equal(clamped.status, 200)
+    assert.deepEqual(readBody(clamped).ballStyle, { palette: 'ocean', panelOpacity: 0.75, fontScale: 1.2 })
+    const invalid = response()
+    await handler(request('POST', '/.dsh-orb/ball-style', '{"palette":"neon","panelOpacity":"x","fontScale":0.1}', user), invalid)
+    assert.equal(invalid.status, 200)
+    assert.deepEqual(readBody(invalid).ballStyle, { palette: 'default', panelOpacity: 1, fontScale: 0.9 })
+    const malformed = response()
+    await handler(request('POST', '/.dsh-orb/ball-style', '{bad', user), malformed)
+    assert.equal(malformed.status, 400)
+    assert.equal(patches.length, 2)
+    dispose()
+
+    const fallback = await setup(false)
+    const get = response()
+    await fallback.handler(request('GET', '/.dsh-orb/ball-style', undefined, user), get)
+    assert.equal(get.status, 200)
+    assert.deepEqual(readBody(get).ballStyle, { palette: 'default', panelOpacity: 1, fontScale: 1 })
+    const post = response()
+    await fallback.handler(request('POST', '/.dsh-orb/ball-style', '{"palette":"mint","fontScale":1.05}', user), post)
+    assert.equal(post.status, 200)
+    assert.deepEqual(readBody(post).ballStyle, { palette: 'mint', panelOpacity: 1, fontScale: 1.05 })
+    assert.deepEqual(readBallStyle(fallback.profile), { palette: 'mint', panelOpacity: 1, fontScale: 1.05 })
+    fallback.dispose()
   })
 })
 

@@ -1764,3 +1764,188 @@
     transition: none;
   }
 }
+
+/* ----- Ball style palettes for transcript bubbles and markdown tokens ----- */
+/* Token overrides sit on body (after theme.css) so chat surfaces, user bubbles and
+ * assistant text follow the selected palette in both light and dark themes. */
+body[data-ball-palette="default"] {
+  --dsw-alias-bg-base: #ffffff;
+  --dsw-alias-label-primary: #0f1115;
+  --dsw-alias-label-secondary: #3f4650;
+  --dsw-alias-label-tertiary: #4f5863;
+  --dsw-alias-label-caption: #5b6470;
+  --dsw-specific-bubble: #edf3fe;
+  --dsw-alias-interactive-bg-hover: rgba(38, 49, 72, 0.06);
+  --dsw-alias-markdown-inline-code: #eef1f5;
+  --dsw-alias-markdown-code-block: #f5f7fa;
+  --dsw-alias-border-l2: rgba(0, 0, 0, 0.12);
+  --dsw-alias-link: #1f5d82;
+}
+
+body[data-ball-palette="ocean"] {
+  --dsw-alias-bg-base: #eaf3f9;
+  --dsw-alias-label-primary: #13212c;
+  --dsw-alias-label-secondary: #2f4658;
+  --dsw-alias-label-tertiary: #3c5568;
+  --dsw-alias-label-caption: #486074;
+  --dsw-specific-bubble: #cfe0ee;
+  --dsw-alias-interactive-bg-hover: rgba(47, 103, 136, 0.1);
+  --dsw-alias-markdown-inline-code: #d7e5f0;
+  --dsw-alias-markdown-code-block: #e1edf6;
+  --dsw-alias-border-l2: rgba(25, 55, 80, 0.16);
+  --dsw-alias-link: #1d5b7e;
+}
+
+body[data-ball-palette="sakura"] {
+  --dsw-alias-bg-base: #fbf2f6;
+  --dsw-alias-label-primary: #2b1821;
+  --dsw-alias-label-secondary: #5a3346;
+  --dsw-alias-label-tertiary: #684456;
+  --dsw-alias-label-caption: #755165;
+  --dsw-specific-bubble: #f0d3e0;
+  --dsw-alias-interactive-bg-hover: rgba(156, 77, 110, 0.1);
+  --dsw-alias-markdown-inline-code: #f1dde6;
+  --dsw-alias-markdown-code-block: #f7e8ef;
+  --dsw-alias-border-l2: rgba(90, 40, 65, 0.15);
+  --dsw-alias-link: #8f3d62;
+}
+
+body[data-ball-palette="mint"] {
+  --dsw-alias-bg-base: #f1f9f5;
+  --dsw-alias-label-primary: #13251f;
+  --dsw-alias-label-secondary: #2e5345;
+  --dsw-alias-label-tertiary: #3a6354;
+  --dsw-alias-label-caption: #466f60;
+  --dsw-specific-bubble: #cfe8dd;
+  --dsw-alias-interactive-bg-hover: rgba(47, 122, 99, 0.1);
+  --dsw-alias-markdown-inline-code: #d7ece3;
+  --dsw-alias-markdown-code-block: #e2f2ea;
+  --dsw-alias-border-l2: rgba(25, 70, 55, 0.15);
+  --dsw-alias-link: #1f6e56;
+}
+
+body[data-ball-palette="amber"] {
+  --dsw-alias-bg-base: #fcf7ee;
+  --dsw-alias-label-primary: #2a2113;
+  --dsw-alias-label-secondary: #5a472a;
+  --dsw-alias-label-tertiary: #685435;
+  --dsw-alias-label-caption: #756140;
+  --dsw-specific-bubble: #f0e0c2;
+  --dsw-alias-interactive-bg-hover: rgba(148, 106, 36, 0.1);
+  --dsw-alias-markdown-inline-code: #f1e5cf;
+  --dsw-alias-markdown-code-block: #f7eddc;
+  --dsw-alias-border-l2: rgba(90, 65, 25, 0.16);
+  --dsw-alias-link: #855d1a;
+}
+
+body[data-ball-palette="lavender"] {
+  --dsw-alias-bg-base: #f5f2fb;
+  --dsw-alias-label-primary: #211b31;
+  --dsw-alias-label-secondary: #463c61;
+  --dsw-alias-label-tertiary: #544972;
+  --dsw-alias-label-caption: #61567f;
+  --dsw-specific-bubble: #dcd4ef;
+  --dsw-alias-interactive-bg-hover: rgba(106, 85, 163, 0.1);
+  --dsw-alias-markdown-inline-code: #e7e1f3;
+  --dsw-alias-markdown-code-block: #eee9f8;
+  --dsw-alias-border-l2: rgba(60, 45, 95, 0.15);
+  --dsw-alias-link: #5a4696;
+}
+
+body[data-ds-dark-theme][data-ball-palette="default"] {
+  --dsw-alias-bg-base: rgb(21, 21, 23);
+  --dsw-alias-label-primary: #f2f4f7;
+  --dsw-alias-label-secondary: #c3cbd6;
+  --dsw-alias-label-tertiary: #a7b1be;
+  --dsw-alias-label-caption: #9aa5b3;
+  --dsw-specific-bubble: rgb(44, 44, 46);
+  --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.08);
+  --dsw-alias-markdown-inline-code: #2a2d33;
+  --dsw-alias-markdown-code-block: #1c1e22;
+  --dsw-alias-border-l2: rgba(255, 255, 255, 0.14);
+  --dsw-alias-link: #8cc6ea;
+}
+
+body[data-ds-dark-theme][data-ball-palette="ocean"] {
+  --dsw-alias-bg-base: #16212b;
+  --dsw-alias-label-primary: #eef4f9;
+  --dsw-alias-label-secondary: #c5d5e2;
+  --dsw-alias-label-tertiary: #aac0d1;
+  --dsw-alias-label-caption: #9db4c6;
+  --dsw-specific-bubble: #2f4b61;
+  --dsw-alias-interactive-bg-hover: rgba(160, 205, 235, 0.12);
+  --dsw-alias-markdown-inline-code: #23394a;
+  --dsw-alias-markdown-code-block: #1b2c3a;
+  --dsw-alias-border-l2: rgba(180, 210, 235, 0.18);
+  --dsw-alias-link: #8cc6ea;
+}
+
+body[data-ds-dark-theme][data-ball-palette="sakura"] {
+  --dsw-alias-bg-base: #241a20;
+  --dsw-alias-label-primary: #f9eef3;
+  --dsw-alias-label-secondary: #e2c9d5;
+  --dsw-alias-label-tertiary: #cbb0be;
+  --dsw-alias-label-caption: #bd9fb0;
+  --dsw-specific-bubble: #5a3b4b;
+  --dsw-alias-interactive-bg-hover: rgba(235, 170, 200, 0.12);
+  --dsw-alias-markdown-inline-code: #3b2a33;
+  --dsw-alias-markdown-code-block: #2d2028;
+  --dsw-alias-border-l2: rgba(235, 190, 210, 0.18);
+  --dsw-alias-link: #eba7c4;
+}
+
+body[data-ds-dark-theme][data-ball-palette="mint"] {
+  --dsw-alias-bg-base: #182622;
+  --dsw-alias-label-primary: #ecf7f2;
+  --dsw-alias-label-secondary: #c6ddd3;
+  --dsw-alias-label-tertiary: #aac9bc;
+  --dsw-alias-label-caption: #9bbcb0;
+  --dsw-specific-bubble: #2f5246;
+  --dsw-alias-interactive-bg-hover: rgba(150, 215, 190, 0.12);
+  --dsw-alias-markdown-inline-code: #223a32;
+  --dsw-alias-markdown-code-block: #1d2e28;
+  --dsw-alias-border-l2: rgba(170, 215, 198, 0.18);
+  --dsw-alias-link: #86d4b7;
+}
+
+body[data-ds-dark-theme][data-ball-palette="amber"] {
+  --dsw-alias-bg-base: #262017;
+  --dsw-alias-label-primary: #faf2e2;
+  --dsw-alias-label-secondary: #e3d3b6;
+  --dsw-alias-label-tertiary: #cbb997;
+  --dsw-alias-label-caption: #bca987;
+  --dsw-specific-bubble: #57452a;
+  --dsw-alias-interactive-bg-hover: rgba(235, 200, 140, 0.12);
+  --dsw-alias-markdown-inline-code: #3b3022;
+  --dsw-alias-markdown-code-block: #2e261b;
+  --dsw-alias-border-l2: rgba(225, 200, 160, 0.18);
+  --dsw-alias-link: #e8bd70;
+}
+
+body[data-ds-dark-theme][data-ball-palette="lavender"] {
+  --dsw-alias-bg-base: #1e1b28;
+  --dsw-alias-label-primary: #f3effc;
+  --dsw-alias-label-secondary: #d6cdea;
+  --dsw-alias-label-tertiary: #bdb3d6;
+  --dsw-alias-label-caption: #ada2c7;
+  --dsw-specific-bubble: #433c62;
+  --dsw-alias-interactive-bg-hover: rgba(190, 170, 235, 0.12);
+  --dsw-alias-markdown-inline-code: #2d293d;
+  --dsw-alias-markdown-code-block: #252132;
+  --dsw-alias-border-l2: rgba(200, 190, 230, 0.18);
+  --dsw-alias-link: #c7b3f5;
+}
+
+/* User bubble and assistant prose take the palette ink explicitly; font sizes follow
+ * the helper's --ball-font-scale via --dsh-content-font-size / --ball-font-scale. */
+body[data-ball-palette] #transcript {
+  font-size: calc(14px * var(--ball-font-scale, 1));
+}
+body[data-ball-palette] #transcript .user-bubble {
+  background: var(--dsw-specific-bubble);
+  color: var(--dsw-alias-label-primary);
+}
+body[data-ball-palette] #transcript .am,
+body[data-ball-palette] #transcript .md {
+  color: var(--dsw-alias-label-primary);
+}

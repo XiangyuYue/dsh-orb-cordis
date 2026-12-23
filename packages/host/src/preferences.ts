@@ -64,7 +64,7 @@ export function sameSelection(left: AgentModelSelection, right: AgentModelSelect
     && left.reasoningEffort === right.reasoningEffort
 }
 
-export type AvatarMime = 'image/gif' | 'image/png' | 'image/webp'
+export type AvatarMime = 'image/gif' | 'image/png' | 'image/webp' | 'image/jpeg'
 
 /** What the ball shows: the shipped GIF, an uploaded image, or a built-in preset. */
 export type AvatarSelection =
@@ -541,6 +541,9 @@ export function sniffAvatarMime(bytes: Uint8Array): AvatarMime | undefined {
     && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
     return 'image/webp'
   }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg'
+  }
   return undefined
 }
 
@@ -615,7 +618,7 @@ function readChatStyle(dir: string): ChatStyle {
 
 function readAvatarMime(dir: string): AvatarMime | undefined {
   const mime = record(readJson(join(dir, AVATAR_META_FILE)))?.mime
-  if (mime === 'image/gif' || mime === 'image/png' || mime === 'image/webp') return mime
+  if (mime === 'image/gif' || mime === 'image/png' || mime === 'image/webp' || mime === 'image/jpeg') return mime
   return undefined
 }
 

@@ -2,6 +2,8 @@ import { common, wantConstant } from '@kit.AbilityKit'
 import { KeyboardAvoidMode as UiKeyboardAvoidMode } from '@kit.ArkUI'
 import { util } from '@kit.ArkTS'
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
+import { http } from '@kit.NetworkKit'
+import { preferences } from '@kit.ArkData'
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit'
 import { ChatCacheStore, MAX_DRAFT_CHARS, MAX_OUTBOX_ITEMS, OutboxItem } from '../mobile/ChatCacheStore'
 import { ConnectionStore } from '../mobile/ConnectionStore'
@@ -11,6 +13,11 @@ import { ThumbCache } from '../mobile/Attachments'
 import { clearReplyNotification, notifyReply } from '../mobile/ReplyNotifier'
 import { explainFailure } from '../mobile/Diagnose'
 import { uploadAttachment } from '../mobile/Uploader'
+import { AvatarStore, AvatarView, AVATAR_PRESET_IDS } from '../mobile/AvatarStore'
+import { ChatLook, ChatLookStore } from '../mobile/ChatLookStore'
+import { VoiceInputController } from '../mobile/VoiceInputController'
+import { CLOUD_HTTP_BASE, caPathFor } from '../mobile/CloudTls'
+import { publishWidgetData, refreshAllForms } from '../entryformability/EntryFormAbility'
 import {
   PickedItem,
   pickDocuments,
@@ -49,6 +56,26 @@ const ACCENT = '#5B5FE8'
 const ACCENT_SOFT = '#EEEEFD'
 const DANGER = '#C2564A'
 const ONLINE = '#3EA46B'
+const OCR_BUSY = '#D9A63C'
+const DEFAULT_CHAT_LOOK: ChatLook = { themeMode: 'light', bubbleColor: 'blue', wallpaperPath: '', wallpaperAlpha: 0.16 }
+const CHAT_THEME_MODES: string[] = ['light', 'dark', 'system']
+const CHAT_BUBBLE_COLORS: string[] = ['blue', 'black', 'green', 'orange', 'purple']
+const CHAT_WALLPAPER_ALPHAS: number[] = [0.10, 0.16, 0.25]
+const BALL_PALETTES: string[] = ['default', 'ocean', 'sakura', 'mint', 'amber', 'lavender']
+const BALL_OPACITIES: number[] = [0.75, 0.88, 1]
+const BALL_FONT_SCALES: number[] = [0.9, 1, 1.15]
+
+interface BallStylePatch {
+  palette?: string
+  panelOpacity?: number
+  fontScale?: number
+}
+
+interface BallStyleResponse {
+  ok?: boolean
+  pcOnline?: boolean
+  error?: string
+}
 
 /**
  * What the attachment overlay is showing right now. `kind` is the whole state machine: `none`
@@ -106,6 +133,23 @@ struct Index {
   @State private settingsOpen: boolean = false
   @State private outboxCount: number = 0
   @State private showJump: boolean = false
+  /** true only while the winning socket is a relay and the home computer is absent. */
+  @State private pcOnline: boolean = true
+  @State private bridgeMode: boolean = false
+  @State private avatarView: AvatarView = { uri: '', kind: '', presetId: '', version: 0 }
+  @State private avatarOpen: boolean = false
+  @State private avatarBusy: boolean = false
+  @State private presetUris: string[] = ['', '', '', '', '', '']
+  @State private chatLook: ChatLook = DEFAULT_CHAT_LOOK
+  @State private voiceDirect: boolean = false
+  @State private voiceActive: boolean = false
+  @State private voiceState: string = 'idle'
+  @State private voiceDetail: string = ''
+  @State private lookHint: string = ''
+  @State private ballPalette: string = 'default'
+  @State private ballOpacity: number = 1
+  @State private ballFontScale: number = 1
+  @State private ballBusy: boolean = false
   /** Downloaded photo paths per attachment id; a new Map is assigned so the bubble redraws. */
   @State private thumbs: Map<string, string> = new Map()
   /** Attachment id → why its preview could not be fetched, so the bubble shows a reason. */
@@ -121,6 +165,18 @@ struct Index {
   private client: OrbClient | null = null
   private voicePlayer: VoicePlayer | null = null
   private thumbCache: ThumbCache | null = null
+  private avatarStore: AvatarStore | null = null
+  private chatLookStore: ChatLookStore | null = null
+  private voice: VoiceInputController | null = null
+  private voicePref: preferences.Preferences | null = null
+  private preVoiceDraft: string = ''
+  private voiceDetailTimer: number = -1
+  private avatarRefreshTimer: number = -1
+  private avatarRefreshing: boolean = false
+  private avatarRefreshAgain: boolean = false
+  private widgetTimer: number = -1
+  /** The SDK's system-dark query is not wired yet; 'system' follows light as the safe default. */
+  private readonly systemDark: boolean = false
   private outbox: OutboxItem[] = []
   private readonly outgoing: Map<string, OutgoingDraft> = new Map()
   private readonly serverOutgoing: Map<string, string> = new Map()
@@ -169,6 +225,18 @@ struct Index {
       onError: (message: string) => { this.notice = message }
     })
     this.thumbCache = new ThumbCache(context)
+    this.chatLookStore = new ChatLookStore(context)
+    this.chatLook = this.chatLookStore.load()
+    this.avatarStore = new AvatarStore(context, (): string => this.token)
+    this.avatarView = this.avatarStore.loadCached()
+    void this.refreshAvatar()
+    this.voicePref = preferences.getPreferencesSync(context, { name: 'alan_settings' })
+    try { this.voiceDirect = this.voicePref.getSync('alan_voice_direct', false) === true } catch (_) { this.voiceDirect = false }
+    this.voice = new VoiceInputController(context, {
+      onStateChange: (state: string, detail: string): void => { this.onVoiceState(state, detail) },
+      onPartial: (text: string): void => { this.onVoiceText(text, false) },
+      onFinal: (text: string): void => { this.onVoiceText(text, true) }
+    })
     if (saved.configured) this.connect()
   }
 
@@ -187,14 +255,21 @@ struct Index {
       return
     }
     if (!this.client.isConnected() && !this.client.isConnecting()) this.client.reconnectNow()
+    this.scheduleWidgetUpdate()
   }
 
   onForegroundChanged(): void {
     if (!this.appForeground) {
+      this.cancelVoice()
       this.flushLocalNow()
       return
     }
     if (this.configured && this.client !== null && !this.client.isConnected()) this.client.reconnectNow()
+    if (this.configured) {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      refreshAllForms(context)
+      this.scheduleWidgetUpdate()
+    }
   }
 
   aboutToDisappear(): void {
@@ -202,10 +277,20 @@ struct Index {
     if (this.saveDraftTimer >= 0) clearTimeout(this.saveDraftTimer)
     if (this.statusTimer >= 0) clearTimeout(this.statusTimer)
     if (this.sessionSyncTimer >= 0) clearTimeout(this.sessionSyncTimer)
+    if (this.widgetTimer >= 0) clearTimeout(this.widgetTimer)
+    if (this.voiceDetailTimer >= 0) clearTimeout(this.voiceDetailTimer)
+    if (this.avatarRefreshTimer >= 0) clearTimeout(this.avatarRefreshTimer)
     this.saveMessagesTimer = -1
     this.saveDraftTimer = -1
     this.statusTimer = -1
     this.sessionSyncTimer = -1
+    this.widgetTimer = -1
+    this.voiceDetailTimer = -1
+    this.avatarRefreshTimer = -1
+    this.voice?.cancel()
+    this.voice?.release()
+    this.voiceActive = false
+    if (this.configured) this.publishWidgetNow()
     this.flushLocalNow()
     this.client?.stop()
     this.voicePlayer?.destroy()
@@ -223,17 +308,22 @@ struct Index {
     return value
   }
 
-  /** lastGood → primary → fallback, deduplicated; lastGood only wins when still configured. */
+  /** lastGood → primary → fallback → cloud, deduplicated. The saved LAN address stays first. */
   private buildCandidates(): string[] {
-    const list: string[] = []
+    const configured: string[] = []
     const primary = this.endpoint.trim()
     const fallback = this.fallback.trim()
+    const cloud = CLOUD_HTTP_BASE.trim()
+    for (const raw of [primary, fallback, cloud]) {
+      if (raw !== '' && !configured.includes(raw)) configured.push(raw)
+    }
     const lastGood = this.cacheStore === null ? '' : this.cacheStore.getLastGoodEndpoint()
-    // Only prefer lastGood while it is still one of the configured addresses; a user who edits
-    // the address must not keep racing an obsolete endpoint first.
-    if (lastGood !== '' && (lastGood === primary || lastGood === fallback)) list.push(lastGood)
-    for (const raw of [primary, fallback]) {
-      if (raw !== '' && !list.includes(raw)) list.push(raw)
+    // Only prefer lastGood while it is still one of the configured addresses; editing an address
+    // must not keep racing an obsolete endpoint first.
+    const list: string[] = []
+    if (lastGood !== '' && configured.includes(lastGood)) list.push(lastGood)
+    for (const raw of configured) {
+      if (!list.includes(raw)) list.push(raw)
     }
     return list
   }
@@ -243,6 +333,7 @@ struct Index {
     this.lastFailure = ''
     this.connectionDetail = ''
     const candidates = this.buildCandidates()
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
     const token = this.token.trim()
     if (candidates.length === 0 || token === '') {
       this.connection = '未配置'
@@ -251,8 +342,9 @@ struct Index {
     if (this.client === null) {
       this.client = new OrbClient(candidates, token, {
         onEvent: (event: ServerEvent) => { this.handleEvent(event) },
-        onState: (state: string, detail: string) => { this.onClientState(state, detail) }
-      })
+        onState: (state: string, detail: string) => { this.onClientState(state, detail) },
+        onPcOnline: (online: boolean, bridge: boolean) => { this.onPcAvailability(online, bridge) }
+      }, context)
       this.client.start()
       return
     }
@@ -265,6 +357,7 @@ struct Index {
     if (state === '连接中') {
       this.connection = '连接中'
       this.activeHost = ''
+      this.scheduleWidgetUpdate()
       if (detail !== '') {
         this.connectionDetail = detail
         this.lastFailure = detail
@@ -275,6 +368,9 @@ struct Index {
       this.connection = '已连接'
       this.connectionDetail = ''
       this.lastFailure = ''
+      this.pcOnline = true
+      this.bridgeMode = false
+      this.scheduleWidgetUpdate()
       const active = this.client === null ? '' : this.client.activeEndpoint()
       this.activeHost = active === '' ? '' : Index.hostOf(active)
       if (active !== '') {
@@ -288,6 +384,7 @@ struct Index {
     if (state === '连接失败' || state === '已断开') {
       this.connection = state
       this.activeHost = ''
+      this.scheduleWidgetUpdate()
       // No live turn is visible while disconnected; this also lets the user queue a normal
       // offline prompt instead of being stuck behind an interject button that cannot send.
       this.running = false
@@ -302,6 +399,7 @@ struct Index {
     if (state === '未配置' || state === '未连接') {
       this.connection = state
       this.activeHost = ''
+      this.scheduleWidgetUpdate()
       this.running = false
       if (detail !== '') this.connectionDetail = detail
       return
@@ -319,6 +417,330 @@ struct Index {
     }
   }
 
+  private onPcAvailability(online: boolean, bridge: boolean): void {
+    this.pcOnline = online
+    this.bridgeMode = bridge
+    if (online) void this.flushOutbox()
+    this.scheduleWidgetUpdate()
+  }
+
+  private hint(message: string): void {
+    this.notice = message
+    this.lookHint = message
+    this.showStatus(message)
+  }
+
+  private async refreshAvatar(): Promise<void> {
+    const store = this.avatarStore
+    if (store === null) return
+    if (this.avatarRefreshing) { this.avatarRefreshAgain = true; return }
+    this.avatarRefreshing = true
+    try {
+      const view = await store.refresh()
+      if (view.uri !== '' || view.kind !== '') this.avatarView = view
+    } catch (_) {
+      // Keep the cached avatar on any background refresh failure.
+    } finally {
+      this.avatarRefreshing = false
+      if (this.avatarRefreshAgain) { this.avatarRefreshAgain = false; void this.refreshAvatar() }
+    }
+  }
+
+  private scheduleAvatarRefresh(): void {
+    if (this.avatarRefreshTimer >= 0) clearTimeout(this.avatarRefreshTimer)
+    this.avatarRefreshTimer = setTimeout(() => {
+      this.avatarRefreshTimer = -1
+      void this.refreshAvatar()
+    }, 350)
+  }
+
+  private openAvatarPicker(): void {
+    this.avatarOpen = true
+    this.lookHint = ''
+    this.presetUris = ['', '', '', '', '', '']
+    void this.loadPresetUris()
+    void this.refreshAvatar()
+  }
+
+  private async loadPresetUris(): Promise<void> {
+    const store = this.avatarStore
+    if (store === null) return
+    const next: string[] = []
+    for (const id of AVATAR_PRESET_IDS) {
+      let uri = ''
+      try { uri = await store.fetchPresetUri(id) } catch (_) { uri = '' }
+      next.push(uri)
+    }
+    this.presetUris = next
+  }
+
+  private async chooseAvatarPreset(id: string): Promise<void> {
+    const store = this.avatarStore
+    if (store === null || this.avatarBusy) return
+    this.avatarBusy = true
+    try {
+      const view = await store.selectPreset(id)
+      this.avatarView = view
+      this.hint('已更换阿岚头像')
+    } catch (error) {
+      this.hint('更换头像失败：' + (error instanceof Error ? error.message : String(error)))
+    } finally { this.avatarBusy = false }
+  }
+
+  private async chooseAvatarImage(): Promise<void> {
+    const store = this.avatarStore
+    if (store === null || this.avatarBusy) return
+    this.avatarBusy = true
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const picked = await pickPhotos(context)
+      if (picked.length === 0) return
+      const raw = readBytes(picked[0].uri)
+      const jpeg = await toJpeg(raw)
+      const view = await store.uploadCustomImage(new Uint8Array(jpeg), 'image/jpeg')
+      this.avatarView = view
+      this.avatarOpen = false
+      this.hint('已上传自定义头像')
+    } catch (error) {
+      let message = error instanceof Error ? error.message : String(error)
+      if (message.indexOf('4MB') >= 0 || message.indexOf('4MiB') >= 0) message = '图片过大，请选择小于 4MB 的图片'
+      this.hint('上传头像失败：' + message)
+    } finally { this.avatarBusy = false }
+  }
+
+  private onVoiceState(state: string, detail: string): void {
+    this.voiceState = state
+    this.voiceActive = state === 'starting' || state === 'listening' || state === 'finishing'
+    if (state === 'error') {
+      let message = detail === '' ? '语音识别失败，请重试' : detail
+      if (message.indexOf('权限') >= 0 || message.indexOf('麦克风') >= 0) {
+        message = message + '；请到系统设置开启阿岚的麦克风权限'
+      }
+      this.voiceDetail = message
+      this.notice = message
+      this.showStatus(message)
+      if (this.voiceDetailTimer >= 0) clearTimeout(this.voiceDetailTimer)
+      this.voiceDetailTimer = setTimeout(() => {
+        this.voiceDetailTimer = -1
+        this.voiceDetail = ''
+      }, 5000)
+      return
+    }
+    if (state === 'idle') {
+      if (this.voiceDetailTimer < 0) this.voiceDetail = ''
+      return
+    }
+    if (this.voiceDetailTimer >= 0) { clearTimeout(this.voiceDetailTimer); this.voiceDetailTimer = -1 }
+    this.voiceDetail = detail
+  }
+
+  private setDraftFromVoice(value: string): void {
+    this.draft = value.length > MAX_DRAFT_CHARS ? value.substring(0, MAX_DRAFT_CHARS) : value
+    this.schedulePersistDraft()
+  }
+
+  private onVoiceText(text: string, finalText: boolean): void {
+    const joined = joinVoiceText(this.preVoiceDraft, text)
+    if (joined === '') return
+    this.setDraftFromVoice(joined)
+    if (finalText && this.voiceDirect && joined.trim() !== '') {
+      const mode = this.running && this.pcOnline !== false ? 'interject' : 'prompt'
+      void this.sendDraft(mode)
+    }
+  }
+
+  private toggleMic(): void {
+    const voice = this.voice
+    if (voice === null) return
+    if (voice.isActive()) { voice.finish(); return }
+    this.preVoiceDraft = this.draft
+    this.voiceDetail = ''
+    if (this.voiceDetailTimer >= 0) { clearTimeout(this.voiceDetailTimer); this.voiceDetailTimer = -1 }
+    this.voiceState = 'starting'
+    this.voiceActive = true
+    void voice.start().then((ok: boolean): void => {
+      if (ok) return
+      let message = this.voiceDetail === '' ? '无法启动语音输入，请到系统设置开启阿岚的麦克风权限' : this.voiceDetail
+      if (message.indexOf('系统设置') < 0 && (message.indexOf('权限') >= 0 || message.indexOf('麦克风') >= 0)) {
+        message = message + '；请到系统设置开启阿岚的麦克风权限'
+      }
+      this.voiceDetail = message
+      this.notice = message
+      this.showStatus(message)
+    })
+  }
+
+  private cancelVoice(): void {
+    this.voice?.cancel()
+    this.voiceActive = false
+    this.voiceState = 'idle'
+    if (this.voiceDetailTimer >= 0) clearTimeout(this.voiceDetailTimer)
+    this.voiceDetailTimer = -1
+    this.voiceDetail = ''
+  }
+
+  private setVoiceDirect(value: boolean): void {
+    this.voiceDirect = value
+    try {
+      if (this.voicePref === null) this.voicePref = preferences.getPreferencesSync(this.getUIContext().getHostContext() as common.UIAbilityContext, { name: 'alan_settings' })
+      this.voicePref.putSync('alan_voice_direct', value)
+      this.voicePref.flush().catch(() => {})
+    } catch (_) { /* in-memory preference still governs this session */ }
+  }
+
+  private saveChatLook(theme: string, bubble: string, alpha: number): void {
+    const store = this.chatLookStore
+    if (store === null) return
+    try { this.chatLook = store.save(theme, bubble, alpha); this.hint('聊天外观已更新') } catch (error) { this.hint('保存聊天外观失败：' + (error instanceof Error ? error.message : String(error))) }
+  }
+
+  private selectChatTheme(mode: string): void { this.saveChatLook(mode, this.chatLook.bubbleColor, this.chatLook.wallpaperAlpha) }
+  private selectBubbleColor(color: string): void { this.saveChatLook(this.chatLook.themeMode, color, this.chatLook.wallpaperAlpha) }
+  private selectWallpaperAlpha(alpha: number): void { this.saveChatLook(this.chatLook.themeMode, this.chatLook.bubbleColor, alpha) }
+
+  private async chooseWallpaper(): Promise<void> {
+    const store = this.chatLookStore
+    if (store === null) return
+    let tempPath = ''
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const picked = await pickPhotos(context)
+      if (picked.length === 0) return
+      let sourceUri = picked[0].uri
+      if (picked[0].bytes > 8 * 1024 * 1024) {
+        const jpeg = await toJpeg(readBytes(sourceUri))
+        tempPath = `${context.cacheDir}/alan-wallpaper-${Date.now()}.jpg`
+        const file = fileIo.openSync(tempPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC)
+        try { fileIo.writeSync(file.fd, jpeg) } finally { fileIo.closeSync(file) }
+        sourceUri = fileUri.getUriFromPath(tempPath)
+      }
+      this.chatLook = store.setWallpaperFromUri(sourceUri)
+      this.hint('聊天壁纸已更新')
+    } catch (error) {
+      this.hint('设置壁纸失败：' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      if (tempPath !== '') { try { fileIo.unlinkSync(tempPath) } catch (_) { /* temp already gone */ } }
+    }
+  }
+
+  private clearWallpaper(): void {
+    const store = this.chatLookStore
+    if (store === null) return
+    try { this.chatLook = store.clearWallpaper(); this.hint('已清除聊天壁纸') } catch (error) { this.hint('清除壁纸失败：' + (error instanceof Error ? error.message : String(error))) }
+  }
+
+  private pageBackground(): string {
+    return this.chatLookStore === null ? '#F5F6F8' : this.chatLookStore.pageColors(this.chatLook, this.systemDark).pageBg
+  }
+  private textPrimary(): string {
+    return this.chatLookStore === null ? '#1B1D22' : this.chatLookStore.pageColors(this.chatLook, this.systemDark).textMain
+  }
+  private textSecondary(): string {
+    return this.chatLookStore === null ? '#6B7280' : this.chatLookStore.pageColors(this.chatLook, this.systemDark).textSub
+  }
+  private inputBackground(): string {
+    return this.chatLookStore === null ? '#FFFFFF' : this.chatLookStore.pageColors(this.chatLook, this.systemDark).inputBg
+  }
+  private chatIsDark(): boolean {
+    return this.chatLook.themeMode === 'dark' || (this.chatLook.themeMode === 'system' && this.systemDark)
+  }
+  private userBubbleBackground(): string {
+    return this.chatLookStore === null ? '#1D6FEB' : this.chatLookStore.userBubbleStyle(this.chatLook, this.chatIsDark()).bg
+  }
+  private userBubbleText(): string {
+    return this.chatLookStore === null ? '#FFFFFF' : this.chatLookStore.userBubbleStyle(this.chatLook, this.chatIsDark()).text
+  }
+  private wallpaperUri(): string {
+    return this.chatLookStore === null ? '' : this.chatLookStore.wallpaperImageUri(this.chatLook)
+  }
+
+  private useBallPalette(value: string): void {
+    const patch: BallStylePatch = { palette: value }
+    void this.sendBallStyle(patch)
+  }
+  private useBallOpacity(value: number): void {
+    const patch: BallStylePatch = { panelOpacity: value }
+    void this.sendBallStyle(patch)
+  }
+  private useBallFontScale(value: number): void {
+    const patch: BallStylePatch = { fontScale: value }
+    void this.sendBallStyle(patch)
+  }
+
+  /** Patch only the field the user changed; the bridge validates/clamps and forwards to the PC. */
+  private async sendBallStyle(patch: BallStylePatch): Promise<void> {
+    if (this.ballBusy) return
+    this.ballBusy = true
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+    const url = `${CLOUD_HTTP_BASE}/ball-style`
+    const headers: Record<string, string> = {
+      'Authorization': `Bearer ${this.token}`,
+      'Content-Type': 'application/json'
+    }
+    const options: http.HttpRequestOptions = {
+      method: http.RequestMethod.POST,
+      header: headers,
+      extraData: JSON.stringify(patch),
+      expectDataType: http.HttpDataType.STRING,
+      connectTimeout: 5000,
+      readTimeout: 5000
+    }
+    const cp = caPathFor(context, url)
+    if (cp !== '') options.caPath = cp
+    const request = http.createHttp()
+    try {
+      const response = await request.request(url, options)
+      const code = response.responseCode
+      let body: BallStyleResponse = {}
+      if (typeof response.result === 'string' && response.result.trim() !== '') {
+        try { body = JSON.parse(response.result) as BallStyleResponse } catch (_) { body = {} }
+      }
+      if (code === 200 && body.ok === true) {
+        if (patch.palette !== undefined) this.ballPalette = patch.palette
+        if (patch.panelOpacity !== undefined) this.ballOpacity = patch.panelOpacity
+        if (patch.fontScale !== undefined) this.ballFontScale = patch.fontScale
+        this.hint('电脑悬浮球样式已下发')
+      } else if ((code === 200 && body.ok === false && body.pcOnline === false) || code === 503) {
+        this.hint('电脑离线，暂时不能修改电脑悬浮球（请电脑在线时再改）')
+      } else if (code === 401) {
+        this.hint('配对令牌无效，无法修改电脑悬浮球')
+      } else {
+        const reason = body.error === undefined || body.error === '' ? '电脑悬浮球未生效，请确认电脑在线后重试' : body.error
+        this.hint('电脑悬浮球样式未生效：' + reason)
+      }
+    } catch (error) {
+      this.hint('电脑悬浮球修改失败：' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      request.destroy()
+      this.ballBusy = false
+    }
+  }
+
+  private scheduleWidgetUpdate(): void {
+    if (this.widgetTimer >= 0) clearTimeout(this.widgetTimer)
+    this.widgetTimer = setTimeout(() => {
+      this.widgetTimer = -1
+      this.publishWidgetNow()
+    }, 1000)
+  }
+
+  private widgetStatusText(): string {
+    if (this.connection === '已连接') return this.pcOnline === false && this.bridgeMode ? '已连服务器 · 电脑离线' : '阿岚在线'
+    if (this.connection === '连接中') return '正在连接…'
+    return '未连接'
+  }
+
+  private publishWidgetNow(): void {
+    if (!this.configured) return
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const now = new Date()
+      const hour = now.getHours() < 10 ? `0${now.getHours()}` : `${now.getHours()}`
+      const minute = now.getMinutes() < 10 ? `0${now.getMinutes()}` : `${now.getMinutes()}`
+      publishWidgetData(context, this.widgetStatusText(), widgetSummary(this.messages), `${hour}:${minute}`)
+    } catch (_) { /* the home-screen snapshot is best effort */ }
+  }
+
   /** Name the cause once the socket gave up; probe every candidate but stay off the race path. */
   private async diagnose(): Promise<void> {
     if (this.diagnosing) return
@@ -329,7 +751,7 @@ struct Index {
       const lines: string[] = []
       for (const target of candidates) {
         if (this.client?.isConnected() === true) return
-        const reason = await explainFailure(target, this.token)
+        const reason = await explainFailure(target, this.token, this.getUIContext().getHostContext() as common.UIAbilityContext)
         lines.push(`${Index.hostOf(target)}：${reason}`)
       }
       if (this.client?.isConnected() === true) return
@@ -528,7 +950,7 @@ struct Index {
     try {
       while (true) {
         const client = this.client
-        if (client === null || !client.isConnected()) break
+        if (client === null || !client.canDeliverPrompt()) break
         const index = this.outbox.findIndex((item: OutboxItem) =>
           item.localState === 'queued' && (item.sessionId === '' || item.sessionId === this.sessionId))
         if (index < 0) break
@@ -657,6 +1079,18 @@ struct Index {
   }
 
   private handleEvent(event: ServerEvent): void {
+    if (event.type === 'avatar-changed') {
+      this.scheduleAvatarRefresh()
+      return
+    }
+    if (event.type === 'bridge-status') {
+      const online = event.pcOnline !== false
+      this.pcOnline = online
+      if (event.bridge === true) this.bridgeMode = true
+      if (online) void this.flushOutbox()
+      this.scheduleWidgetUpdate()
+      return
+    }
     if (event.type === 'hello') {
       this.handleHello(event)
       return
@@ -731,6 +1165,8 @@ struct Index {
       this.client?.stop()
       return
     }
+    this.pcOnline = event.pcOnline !== false
+    this.bridgeMode = event.bridge === true
     this.name = event.name ?? '阿岚'
     const nextSession = event.sessionId ?? ''
     let merged: MobileBlock[]
@@ -766,6 +1202,7 @@ struct Index {
     } else {
       this.scrollToBottom(false)
     }
+    this.scheduleWidgetUpdate()
     void this.flushOutbox()
   }
 
@@ -822,6 +1259,8 @@ struct Index {
     if (clientId === '' || this.handledFailureClients.has(clientId)) return
     let record = this.findOutgoingByClient(clientId)
     const index = this.outbox.findIndex((item: OutboxItem) => item.clientId === clientId)
+    // An ack is a correlation frame, not a command to clear UI state. Ignore unknown ids.
+    if (record === undefined && !this.pendingInterjects.has(clientId) && (index < 0 || this.outbox[index].localState !== 'sending')) return
     let bubbleKey = ''
     if (index >= 0) {
       const item = this.outbox[index]
@@ -908,6 +1347,9 @@ struct Index {
     if (next.kind === 'assistant' && next.running === false && !this.appForeground) {
       notifyReply(this.name).catch(() => {})
     }
+    // Streaming token snapshots never touch the home-screen card. Only a completed block
+    // (or a new user block) schedules the debounced plain-text summary.
+    if (next.kind !== 'assistant' || next.running !== true) this.scheduleWidgetUpdate()
     this.scrollToBottom(false)
   }
 
@@ -1020,23 +1462,27 @@ struct Index {
    * empty draft, but never twice (drop keys have their own handled set).
    */
   private markOneSendingFailed(clientId: string, detail: string): void {
-    if (this.handledFailureClients.has(clientId)) {
-      this.notice = detail
-      return
-    }
-    this.handledFailureClients.add(clientId)
     const pendingLocal = this.pendingInterjects.get(clientId)
-    if (pendingLocal !== undefined) this.pendingInterjects.delete(clientId)
     let record = this.findOutgoingByClient(clientId)
     if (record === undefined && pendingLocal !== undefined) record = this.outgoing.get(pendingLocal)
     const outIndex = this.outbox.findIndex((item: OutboxItem) => item.clientId === clientId)
-    if (outIndex >= 0) {
+    const outSending = outIndex >= 0 && this.outbox[outIndex].localState === 'sending'
+    // Only a locally known pending/outbox/current send may be failed. A foreign id is ignored.
+    if (record === undefined && pendingLocal === undefined && !outSending) return
+    if (outSending) {
       this.markOutboxFailed(clientId)
       this.handledFailureClients.add(this.outbox[outIndex].key)
     }
+    if (pendingLocal !== undefined) this.pendingInterjects.delete(clientId)
+    const handled = record !== undefined ? record.clientId : clientId
+    if (this.handledFailureClients.has(handled)) {
+      this.notice = detail
+      return
+    }
+    this.handledFailureClients.add(handled)
     let localKey = pendingLocal === undefined ? clientId : pendingLocal
     if (record !== undefined) localKey = record.key
-    else if (outIndex >= 0) localKey = this.outbox[outIndex].key
+    else if (outSending) localKey = this.outbox[outIndex].key
     const targetKey = record !== undefined && record.serverKey !== '' ? record.serverKey : localKey
     this.failBubble(targetKey)
     if (record !== undefined) {
@@ -1046,24 +1492,12 @@ struct Index {
     this.notice = detail
   }
 
-  /** Legacy error frames without an id cannot correlate safely; fail visibly, never guess a draft. */
+  /** Errors without a matching local clientId never mutate bubbles, outbox or the composer. */
   private markSendingFailed(detail: string, clientId: string = ''): void {
     if (clientId !== '') {
       this.markOneSendingFailed(clientId, detail)
       return
     }
-    let changed = false
-    const next: MobileBlock[] = []
-    for (const item of this.messages) {
-      if (item.localState === 'sending') {
-        next.push(copyBlockWithState(item, 'failed', item.localAt === undefined ? Date.now() : item.localAt))
-        changed = true
-      } else {
-        next.push(item)
-      }
-    }
-    if (changed) this.updateMessages(next)
-    this.failOutboxSending()
     this.notice = detail
   }
 
@@ -1106,19 +1540,29 @@ struct Index {
     if (text === '' && tray.length === 0) return
     const client = this.client
     const connected = client !== null && client.isConnected()
+    const pcOffline = connected && client !== null && client.isBridge() && !client.isPcOnline()
     if (mode === 'interject') {
       if (!connected) {
         this.notice = '未连接，打断未发出，文字已保留在输入框'
         return
       }
-    } else if (!connected) {
+      if (pcOffline) {
+        this.notice = '电脑离线，暂时不能插话'
+        this.showStatus('电脑离线，暂时不能插话')
+        return
+      }
+    } else if (!connected || pcOffline) {
       if (tray.length > 0) {
-        this.notice = '离线时附件不能待发，已保留在输入框；联网后再发送。'
+        this.notice = pcOffline ? '电脑离线，附件不能待发，已保留在输入框；电脑上线后再发送。' : '离线时附件不能待发，已保留在输入框；联网后再发送。'
         return
       }
       if (!this.enqueueOutbox(text)) return
       this.draft = ''
       this.schedulePersistDraft()
+      if (pcOffline) {
+        this.notice = '电脑离线，已存待发（电脑上线后自动发送）'
+        this.showStatus('电脑离线，已存待发（电脑上线后自动发送）')
+      }
       return
     }
     const now = Date.now()
@@ -1165,7 +1609,7 @@ struct Index {
             mediaType = 'image/jpeg'
             name = jpegName(item.name)
           }
-          const uploaded = await uploadAttachment(endpoint, this.token, data, name, mediaType)
+          const uploaded = await uploadAttachment(this.getUIContext().getHostContext() as common.UIAbilityContext, endpoint, this.token, data, name, mediaType)
           ids.push(uploaded.id)
         }
         this.notice = ''
@@ -1180,6 +1624,10 @@ struct Index {
     const live = this.client
     if (live === null || !live.isConnected()) {
       this.markSendingFailed('发送失败：连接已断开，消息未发出。', key)
+      return
+    }
+    if (live.isBridge() && !live.isPcOnline()) {
+      this.markSendingFailed(mode === 'interject' ? '电脑离线，暂时不能插话' : '电脑离线，消息未发出，请上线后重试。', key)
       return
     }
     if (mode === 'interject' && !this.pendingInterjects.has(key)) {
@@ -1343,15 +1791,15 @@ struct Index {
   }
 
   private pillLabel(): string {
-    if (this.connection === '已连接') return '已连接'
+    if (this.connection === '已连接') return this.pcOnline === false && this.bridgeMode === true ? '已连服务器 · 电脑离线' : '已连接'
     if (this.connection === '连接中') return '连接中…'
     return '未连接'
   }
 
   private statusColor(): string {
-    if (this.connection === '已连接') return ONLINE
-    if (this.connection === '连接中') return '#D9A63C'
-    return '#C4C4C9'
+    if (this.connection === '已连接') return this.pcOnline === false && this.bridgeMode === true ? '#B4770A' : ONLINE
+    if (this.connection === '连接中') return OCR_BUSY
+    return '#B6B8BF'
   }
 
   private static hostOfEndpoint(raw: string): string {
@@ -1509,33 +1957,43 @@ struct Index {
     Circle()
       .width(6)
       .height(6)
-      .fill(this.connection === '已连接' ? ONLINE : this.connection === '连接中' ? '#D9A63C' : '#C4C4C9')
+      .fill(this.statusColor())
       .margin({ right: 5 })
   }
 
   @Builder
   Header() {
     Row() {
-      Stack() {
-        Text(this.name.substring(0, 1))
-          .fontSize(16)
-          .fontColor(Color.White)
-          .fontWeight(FontWeight.Medium)
+      if (this.avatarView.uri !== '') {
+        Image(this.avatarView.uri)
+          .width(28)
+          .height(28)
+          .borderRadius(14)
+          .objectFit(ImageFit.Cover)
+          .onClick(() => { this.openAvatarPicker() })
+      } else {
+        Stack() {
+          Text(this.name.substring(0, 1))
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#4450A8')
+        }
+          .width(28)
+          .height(28)
+          .borderRadius(14)
+          .backgroundColor('#E3E7FF')
+          .onClick(() => { this.openAvatarPicker() })
       }
-        .width(36)
-        .height(36)
-        .borderRadius(12)
-        .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
       Column({ space: 2 }) {
         Text(this.name)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
-          .fontColor(INK)
+          .fontColor(this.textPrimary())
         Text(this.connection === '已连接' && this.activeHost !== '' ? this.activeHost : '手机与电脑里的同一个阿岚')
           .fontSize(11)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .fontColor(SUB)
+          .fontColor(this.textSecondary())
       }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1563,11 +2021,12 @@ struct Index {
       Row({ space: 5 }) {
         this.StatusDot()
         Text(this.pillLabel())
-          .fontSize(12)
-          .fontColor(this.connection === '已连接' ? ONLINE : this.connection === '连接中' ? '#A27716' : SUB)
+          .fontSize(11)
+          .maxLines(1)
+          .fontColor(this.statusColor())
       }
         .padding({ left: 9, right: 10, top: 6, bottom: 6 })
-        .backgroundColor(this.connection === '已连接' ? '#EAF7EF' : SURFACE)
+        .backgroundColor(this.connection === '已连接' ? (this.pcOnline === false && this.bridgeMode ? '#FFF3DC' : '#EAF7EF') : SURFACE)
         .borderRadius(12)
         .margin({ left: 4 })
         .onClick(() => {
@@ -1589,7 +2048,8 @@ struct Index {
         .height('100%')
         .backgroundColor('#66000000')
         .onClick(() => { this.settingsOpen = false })
-      Column({ space: 10 }) {
+      Scroll() {
+        Column({ space: 10 }) {
         Row() {
           Text('连接设置')
             .fontSize(19)
@@ -1677,6 +2137,7 @@ struct Index {
             .onClick(() => { this.manualSync() })
         }
           .width('100%')
+        this.AppearanceSettings()
         if (this.notice !== '') {
           Text(this.notice)
             .width('100%')
@@ -1684,8 +2145,208 @@ struct Index {
             .lineHeight(17)
             .fontColor(SUB)
         }
+        }
+          .width('100%')
+          .padding(18)
+          .alignItems(HorizontalAlign.Start)
       }
         .width('92%')
+        .constraintSize({ maxHeight: '86%' })
+        .backgroundColor(Color.White)
+        .borderRadius(22)
+        .scrollBar(BarState.Auto)
+    }
+      .width('100%')
+      .height('100%')
+  }
+
+  @Builder
+  AppearanceSettings() {
+    Column({ space: 10 }) {
+      Divider().color('#ECECEF')
+      Row() {
+        Text('阿岚头像').fontSize(14).fontWeight(FontWeight.Medium).fontColor(INK)
+        Blank()
+        Text('选择或上传头像')
+          .fontSize(12).fontColor(ACCENT).padding({ left: 8, right: 4, top: 5, bottom: 5 })
+          .onClick(() => { this.openAvatarPicker() })
+      }.width('100%').alignItems(VerticalAlign.Center)
+      Row() {
+        Text('语音直发（说完自动发送）').fontSize(13).fontColor(INK).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.voiceDirect })
+          .onChange((isOn: boolean) => { this.setVoiceDirect(isOn) })
+      }.width('100%').alignItems(VerticalAlign.Center)
+      Text('默认关闭；识别出最终文字后才发送。语音识别在本机完成。').fontSize(10).lineHeight(15).fontColor(SUB)
+      Divider().color('#ECECEF')
+      Row() {
+        Text('阿岚聊天外观').fontSize(14).fontWeight(FontWeight.Medium).fontColor(INK)
+        Blank()
+        Text(themeModeLabel(this.chatLook.themeMode)).fontSize(11).fontColor(ACCENT)
+      }.width('100%')
+      if (this.lookHint !== '') {
+        Text(this.lookHint).width('100%').fontSize(11).lineHeight(16).fontColor(ACCENT)
+      }
+      Text('主题').fontSize(12).fontColor(SUB)
+      Row({ space: 8 }) {
+        ForEach(CHAT_THEME_MODES, (mode: string) => {
+          Text(themeModeLabel(mode))
+            .fontSize(12)
+            .fontColor(this.chatLook.themeMode === mode ? Color.White : INK)
+            .padding({ left: 13, right: 13, top: 8, bottom: 8 })
+            .backgroundColor(this.chatLook.themeMode === mode ? INK : SURFACE)
+            .borderRadius(10)
+            .onClick(() => { this.selectChatTheme(mode) })
+        }, (mode: string) => mode)
+      }.width('100%')
+      Text('气泡颜色 · ' + bubbleColorLabel(this.chatLook.bubbleColor)).fontSize(12).fontColor(SUB)
+      Row({ space: 12 }) {
+        ForEach(CHAT_BUBBLE_COLORS, (color: string) => {
+          Text('●')
+            .fontSize(25)
+            .fontColor(bubbleSwatch(color))
+            .padding(2)
+            .border({ width: this.chatLook.bubbleColor === color ? 2 : 0, color: INK })
+            .borderRadius(16)
+            .onClick(() => { this.selectBubbleColor(color) })
+        }, (color: string) => color)
+      }.width('100%')
+      Text('聊天壁纸').fontSize(12).fontColor(SUB)
+      Row({ space: 8 }) {
+        Text('从相册设置壁纸')
+          .fontSize(12).fontColor(Color.White).padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .backgroundColor(INK).borderRadius(10)
+          .onClick(() => { void this.chooseWallpaper() })
+        Text('清除壁纸')
+          .fontSize(12).fontColor(INK).padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .backgroundColor(SURFACE).borderRadius(10)
+          .onClick(() => { this.clearWallpaper() })
+      }.width('100%')
+      Row({ space: 8 }) {
+        ForEach(CHAT_WALLPAPER_ALPHAS, (alpha: number) => {
+          Text(wallpaperAlphaLabel(alpha))
+            .fontSize(11)
+            .fontColor(Math.abs(this.chatLook.wallpaperAlpha - alpha) < 0.006 ? Color.White : INK)
+            .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+            .backgroundColor(Math.abs(this.chatLook.wallpaperAlpha - alpha) < 0.006 ? INK : SURFACE)
+            .borderRadius(10)
+            .onClick(() => { this.selectWallpaperAlpha(alpha) })
+        }, (alpha: number) => alpha.toString())
+      }.width('100%')
+      Text('壁纸深浅只改变背景透明度；底色、主次文字、输入框与气泡配色均可读。').fontSize(10).lineHeight(15).fontColor(SUB)
+      Divider().color('#ECECEF')
+      Row() {
+        Text('电脑悬浮球外观').fontSize(14).fontWeight(FontWeight.Medium).fontColor(INK)
+        Blank()
+        Text(this.ballBusy ? '正在下发…' : ballPaletteLabel(this.ballPalette)).fontSize(11).fontColor(ACCENT)
+      }.width('100%')
+      Text('配色（电脑悬浮球）').fontSize(12).fontColor(SUB)
+      Row({ space: 5 }) {
+        ForEach(BALL_PALETTES, (palette: string) => {
+          Text(ballPaletteLabel(palette))
+            .fontSize(11)
+            .fontColor(this.ballPalette === palette ? Color.White : INK)
+            .padding({ left: 8, right: 8, top: 7, bottom: 7 })
+            .backgroundColor(this.ballPalette === palette ? INK : SURFACE)
+            .borderRadius(10)
+            .enabled(!this.ballBusy)
+            .onClick(() => { this.useBallPalette(palette) })
+        }, (palette: string) => palette)
+      }.width('100%')
+      Text('面板透明度（电脑悬浮球）').fontSize(12).fontColor(SUB)
+      Row({ space: 8 }) {
+        ForEach(BALL_OPACITIES, (value: number) => {
+          Text(ballOpacityLabel(value))
+            .fontSize(11)
+            .fontColor(this.ballOpacity === value ? Color.White : INK)
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .backgroundColor(this.ballOpacity === value ? INK : SURFACE)
+            .borderRadius(10)
+            .enabled(!this.ballBusy)
+            .onClick(() => { this.useBallOpacity(value) })
+        }, (value: number) => value.toString())
+      }.width('100%')
+      Text('字号（电脑悬浮球）').fontSize(12).fontColor(SUB)
+      Row({ space: 8 }) {
+        ForEach(BALL_FONT_SCALES, (value: number) => {
+          Text(ballFontLabel(value))
+            .fontSize(11)
+            .fontColor(this.ballFontScale === value ? Color.White : INK)
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .backgroundColor(this.ballFontScale === value ? INK : SURFACE)
+            .borderRadius(10)
+            .enabled(!this.ballBusy)
+            .onClick(() => { this.useBallFontScale(value) })
+        }, (value: number) => value.toString())
+      }.width('100%')
+      Text('电脑在线时实时下发并持久化到电脑端；离线会明确提示，不会假装已生效。').fontSize(10).lineHeight(15).fontColor(SUB)
+      Divider().color('#ECECEF')
+    }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  AvatarOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+        .onClick(() => { this.avatarOpen = false })
+      Column({ space: 12 }) {
+        Row() {
+          Text('阿岚头像').fontSize(19).fontWeight(FontWeight.Medium).fontColor(INK)
+          Blank()
+          Text('关闭').fontSize(13).fontColor(SUB).padding({ left: 10, right: 4, top: 4, bottom: 4 })
+            .onClick(() => { this.avatarOpen = false })
+        }.width('100%')
+        Text('当前：' + (this.avatarView.kind === 'preset' ? '预置 · ' + avatarPresetLabel(this.avatarView.presetId) : this.avatarView.kind === 'custom' ? '自定义图片' : '内置「岚」字占位'))
+          .width('100%').fontSize(12).fontColor(SUB)
+        if (this.lookHint !== '') {
+          Text(this.lookHint).width('100%').fontSize(11).lineHeight(16).fontColor(ACCENT)
+        }
+        Grid() {
+          ForEach(AVATAR_PRESET_IDS, (id: string, index: number) => {
+            GridItem() {
+              Column({ space: 5 }) {
+                if (this.presetUris[index] !== undefined && this.presetUris[index] !== '') {
+                  Image(this.presetUris[index])
+                    .width(64).height(64).borderRadius(32).objectFit(ImageFit.Cover)
+                    .backgroundColor('#F1F2FF')
+                } else {
+                  Stack() {
+                    Text(avatarPresetLabel(id)).fontSize(12).fontColor('#4450A8')
+                  }
+                    .width(64).height(64).borderRadius(32).backgroundColor('#E3E7FF')
+                }
+                Text(avatarPresetLabel(id)).fontSize(11).fontColor(SUB)
+              }
+                .width('100%')
+                .alignItems(HorizontalAlign.Center)
+            }
+            .onClick(() => { if (!this.avatarBusy) void this.chooseAvatarPreset(id) })
+          }, (id: string) => id)
+        }
+          .width('100%')
+          .height(212)
+          .columnsTemplate('1fr 1fr 1fr')
+          .rowsTemplate('1fr 1fr')
+          .columnsGap(8)
+          .rowsGap(10)
+        Button(this.avatarBusy ? '正在处理…' : '从相册选择图片做头像')
+          .width('100%')
+          .height(44)
+          .borderRadius(14)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(ACCENT)
+          .fontColor(Color.White)
+          .enabled(!this.avatarBusy)
+          .onClick(() => { void this.chooseAvatarImage() })
+        Text('点预置头像即可更换并同步服务端。自定义照片会压缩后上传，最大 4 MiB；过大时请换一张更小的图片。')
+          .width('100%').fontSize(10).lineHeight(15).fontColor(SUB)
+      }
+        .width('90%')
         .padding(18)
         .backgroundColor(Color.White)
         .borderRadius(22)
@@ -2057,10 +2718,10 @@ struct Index {
               .maxLines(200)
               .fontSize(15)
               .lineHeight(23)
-              .fontColor(INK)
+              .fontColor(this.userBubbleText())
               .copyOption(CopyOptions.LocalDevice)
               .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-              .backgroundColor(SURFACE)
+              .backgroundColor(this.userBubbleBackground())
               .borderRadius(18)
               .gesture(LongPressGesture().onAction(() => { this.copyText(bubbleText(item)) }))
           }
@@ -2088,16 +2749,26 @@ struct Index {
         .margin({ top: 6, bottom: 6 })
     } else {
       Row({ space: 8 }) {
-        Stack() {
-          Text(this.name.substring(0, 1))
-            .fontSize(12)
-            .fontColor(Color.White)
+        if (this.avatarView.uri !== '') {
+          Image(this.avatarView.uri)
+            .width(32)
+            .height(32)
+            .borderRadius(16)
+            .objectFit(ImageFit.Cover)
+            .margin({ top: 2 })
+        } else {
+          Stack() {
+            Text(this.name.substring(0, 1))
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#4450A8')
+          }
+            .width(32)
+            .height(32)
+            .borderRadius(16)
+            .backgroundColor('#E3E7FF')
+            .margin({ top: 2 })
         }
-          .width(26)
-          .height(26)
-          .borderRadius(9)
-          .linearGradient({ angle: 135, colors: [[ACCENT, 0], ['#8A6BF0', 1]] })
-          .margin({ top: 2 })
         Column({ space: 6 }) {
           if (item.attachments !== undefined && item.attachments.length > 0) {
             ForEach(item.attachments, (att: BlockAttachment) => {
@@ -2113,7 +2784,7 @@ struct Index {
               .maxLines(2000)
               .fontSize(15)
               .lineHeight(24)
-              .fontColor(INK)
+              .fontColor(this.textPrimary())
               .copyOption(CopyOptions.LocalDevice)
               .gesture(LongPressGesture().onAction(() => { this.copyText(bubbleText(item)) }))
           }
@@ -2138,10 +2809,10 @@ struct Index {
       Text('你好，我是阿岚')
         .fontSize(26)
         .fontWeight(FontWeight.Medium)
-        .fontColor(INK)
+        .fontColor(this.textPrimary())
       Text('文字、图片、文件都可以发过来。')
         .fontSize(13)
-        .fontColor(SUB)
+        .fontColor(this.textSecondary())
       Row({ space: 8 }) {
         this.Suggestion('今天有什么安排？')
         this.Suggestion('帮我看看这张图')
@@ -2269,26 +2940,56 @@ struct Index {
           .width('100%')
           .constraintSize({ minHeight: 44, maxHeight: 132 })
           .fontSize(15)
-          .fontColor(INK)
-          .placeholderColor(SUB)
+          .fontColor(this.textPrimary())
+          .placeholderColor(this.textSecondary())
           .backgroundColor(Color.Transparent)
           .padding({ left: 12, right: 12, top: 10, bottom: 4 })
           .onChange((value: string) => { this.onDraftChange(value) })
           .onFocus(() => {
             if (this.stickToBottom) setTimeout((): void => { this.scroller.scrollEdge(Edge.Bottom) }, 350)
           })
+        if (this.voiceActive) {
+          Text('正在听，再点结束；也可取消')
+            .fontSize(10)
+            .fontColor(DANGER)
+            .padding({ left: 12, right: 12, bottom: 2 })
+        } else if (this.voiceDetail !== '') {
+          Text(this.voiceDetail)
+            .fontSize(10)
+            .lineHeight(15)
+            .fontColor(DANGER)
+            .padding({ left: 12, right: 12, bottom: 2 })
+        }
         Row({ space: 8 }) {
           Stack() {
             Text('+')
               .fontSize(22)
-              .fontColor(INK)
+              .fontColor(this.textPrimary())
               .fontWeight(FontWeight.Regular)
           }
             .width(34)
             .height(34)
             .borderRadius(17)
-            .backgroundColor(Color.White)
+            .backgroundColor(this.inputBackground())
             .onClick(() => { this.attachOpen = !this.attachOpen })
+          Stack() {
+            Text(this.voiceActive ? '结束' : '麦')
+              .fontSize(this.voiceActive ? 11 : 13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.voiceActive ? Color.White : this.textPrimary())
+          }
+            .width(34)
+            .height(34)
+            .borderRadius(17)
+            .backgroundColor(this.voiceActive ? DANGER : this.inputBackground())
+            .onClick(() => { this.toggleMic() })
+          if (this.voiceActive) {
+            Text('取消')
+              .fontSize(11)
+              .fontColor(DANGER)
+              .padding({ left: 3, right: 3, top: 6, bottom: 6 })
+              .onClick(() => { this.cancelVoice() })
+          }
           if (this.tray.length > 0) {
             Text(`${this.tray.length} 个附件`)
               .fontSize(11)
@@ -2333,14 +3034,14 @@ struct Index {
               .width(34)
               .height(34)
               .borderRadius(17)
-              .backgroundColor(this.canSend() ? INK : '#D3D3D8')
+              .backgroundColor(this.canSend() ? ACCENT : '#D3D3D8')
               .onClick(() => { void this.sendDraft('prompt') })
           }
         }
           .width('100%')
           .padding({ left: 8, right: 8, bottom: 6 })
       }
-        .backgroundColor(SURFACE)
+        .backgroundColor(this.inputBackground())
         .borderRadius(24)
         .padding({ left: 4, right: 4, top: 4 })
     }
@@ -2358,8 +3059,16 @@ struct Index {
 
   @Builder
   ChatPage() {
-    Column() {
-      this.Header()
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.wallpaperUri() !== '') {
+        Image(this.wallpaperUri())
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .opacity(this.chatLook.wallpaperAlpha)
+      }
+      Column() {
+        this.Header()
       if (this.statusToast !== '') {
         Text(this.statusToast)
           .width('100%')
@@ -2420,13 +3129,17 @@ struct Index {
           .maxLines(3)
           .fontSize(11)
           .lineHeight(17)
-          .fontColor(this.notice.startsWith('已保存') || this.notice.startsWith('已复制') || this.notice.startsWith('离线') || this.notice.startsWith('正在同步') ? SUB : DANGER)
+          .fontColor(this.notice.startsWith('已保存') || this.notice.startsWith('已复制') || this.notice.startsWith('离线') || this.notice.startsWith('正在同步') ? this.textSecondary() : DANGER)
           .padding({ left: 20, right: 20, top: 4, bottom: 6 })
       }
       this.Composer()
     }
       .width('100%')
       .height('100%')
+    }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(this.pageBackground())
   }
 
   build() {
@@ -2446,6 +3159,9 @@ struct Index {
       }
       if (this.settingsOpen) {
         this.SettingsOverlay()
+      }
+      if (this.avatarOpen) {
+        this.AvatarOverlay()
       }
     }
       .width('100%')
@@ -2500,6 +3216,89 @@ function attachmentBubble(text: string, attachments: BlockAttachment[]): string 
 
 function jpegName(name: string): string {
   return `${name.replace(/\.[^.]+$/, '')}.jpg`
+}
+
+/** Speech callbacks carry a cumulative snapshot: replace the spoken region after the pre-voice draft. */
+function joinVoiceText(prefix: string, snapshot: string): string {
+  const left = prefix.trim()
+  const right = snapshot.trim()
+  if (left === '') return right
+  if (right === '') return left
+  return `${left} ${right}`
+}
+
+function themeModeLabel(mode: string): string {
+  if (mode === 'dark') return '深色'
+  if (mode === 'system') return '跟随系统'
+  return '浅色'
+}
+
+function bubbleSwatch(color: string): string {
+  if (color === 'black') return '#222428'
+  if (color === 'green') return '#12805C'
+  if (color === 'orange') return '#B8510C'
+  if (color === 'purple') return '#6C4FE0'
+  return '#1D6FEB'
+}
+
+function bubbleColorLabel(color: string): string {
+  if (color === 'black') return '黑'
+  if (color === 'green') return '绿'
+  if (color === 'orange') return '橙'
+  if (color === 'purple') return '紫'
+  return '蓝'
+}
+
+function wallpaperAlphaLabel(alpha: number): string {
+  if (alpha < 0.13) return '淡 10%'
+  if (alpha < 0.21) return '适中 16%'
+  return '稍明显 25%'
+}
+
+function ballPaletteLabel(value: string): string {
+  if (value === 'ocean') return '海蓝'
+  if (value === 'sakura') return '樱粉'
+  if (value === 'mint') return '薄荷'
+  if (value === 'amber') return '琥珀'
+  if (value === 'lavender') return '薰衣草'
+  return '默认'
+}
+
+function ballOpacityLabel(value: number): string { return `${Math.round(value * 100)}%` }
+function ballFontLabel(value: number): string { return `${Math.round(value * 100)}%` }
+
+function avatarPresetLabel(id: string): string {
+  if (id === 'point') return '点点'
+  if (id === 'rice') return '米粒'
+  if (id === 'heart') return '比心'
+  if (id === 'cheer') return '加油'
+  if (id === 'cheeks') return '脸红'
+  if (id === 'smile') return '微笑'
+  return '预置'
+}
+
+/** One bounded plain-text line for the 2x2 home-screen card; no Markdown or attachment labels. */
+function widgetPlainText(raw: string): string {
+  let text = visibleText(raw)
+  text = text.replace(/```[\s\S]*?```/g, ' [代码] ')
+  text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  text = text.replace(/<[^>]+>/g, ' ')
+  text = text.replace(/[`*_>#~|]/g, ' ')
+  text = text.replace(/\s+/g, ' ').trim()
+  if (text.length > 80) text = text.substring(0, 79) + '…'
+  return text
+}
+
+function widgetSummary(messages: MobileBlock[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const item = messages[i]
+    if ((item.kind === 'assistant' || item.kind === 'user') && item.localState === undefined && item.running !== true) {
+      const plain = widgetPlainText(bubbleText(item))
+      if (plain !== '') return plain
+    }
+  }
+  return ''
 }
 
 function delay(ms: number): Promise<void> {

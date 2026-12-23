@@ -1,5 +1,7 @@
 import { webSocket } from '@kit.NetworkKit'
 import { BusinessError } from '@kit.BasicServicesKit'
+import { common } from '@kit.AbilityKit'
+import { migrateLegacyCloudUrl, caPathFor } from './CloudTls'
 
 /** What one message carried, as the host stores it: the phone fetches bytes by id. */
 export interface BlockAttachment {
@@ -64,6 +66,8 @@ export interface ServerEvent {
   durationMs?: number
   bytes?: number
   createdAt?: number
+  pcOnline?: boolean
+  bridge?: boolean
 }
 
 interface ClientMessage {
@@ -76,6 +80,8 @@ interface ClientMessage {
 export interface OrbClientListener {
   onEvent: (event: ServerEvent) => void
   onState: (state: string, detail: string) => void
+  /** Fired whenever hello/bridge-status changes the computer-availability state. */
+  onPcOnline?: (pcOnline: boolean, bridge: boolean) => void
 }
 
 /** One in-flight socket. Every callback captures its own attempt, never a shared `socket`. */
@@ -93,6 +99,10 @@ export class OrbClient {
   /** Must equal MOBILE_PROTOCOL_VERSION on the host; a mismatch is reported, never papered over. */
   static readonly protocol: number = 3
   private readonly listener: OrbClientListener
+  private readonly context: common.UIAbilityContext
+  /** Defaults to online so a direct LAN gateway without bridge metadata is never gated. */
+  private pcOnline: boolean = true
+  private bridge: boolean = false
   private candidates: string[] = []
   private token: string = ''
   private shouldConnect: boolean = false
@@ -111,8 +121,9 @@ export class OrbClient {
   private activeAttempt: ConnectAttempt | null = null
   private readonly attempts: Map<number, ConnectAttempt> = new Map()
 
-  constructor(endpoints: string[], token: string, listener: OrbClientListener) {
+  constructor(endpoints: string[], token: string, listener: OrbClientListener, context: common.UIAbilityContext) {
     this.listener = listener
+    this.context = context
     this.configure(endpoints, token)
   }
 
@@ -120,7 +131,7 @@ export class OrbClient {
   configure(endpoints: string[], token: string): void {
     const next: string[] = []
     for (const raw of endpoints) {
-      const value = raw.trim()
+      const value = migrateLegacyCloudUrl(raw)
       if (value !== '' && !next.includes(value)) next.push(value)
     }
     this.candidates = next
@@ -128,7 +139,7 @@ export class OrbClient {
   }
 
   static normalizeEndpoint(raw: string): string {
-    let endpoint = raw.trim()
+    let endpoint = migrateLegacyCloudUrl(raw)
     if (endpoint.startsWith('http://')) endpoint = `ws://${endpoint.substring(7)}`
     if (endpoint.startsWith('https://')) endpoint = `wss://${endpoint.substring(8)}`
     if (!endpoint.startsWith('ws://') && !endpoint.startsWith('wss://')) endpoint = `ws://${endpoint}`
@@ -149,6 +160,20 @@ export class OrbClient {
   /** The address that actually won the race; HTTP uploads/attachments/audio use this. */
   activeEndpoint(): string {
     return this.active
+  }
+
+  /** The bridge reports false while the home computer is offline; direct LAN stays true. */
+  isPcOnline(): boolean {
+    return this.pcOnline !== false
+  }
+
+  isBridge(): boolean {
+    return this.bridge
+  }
+
+  /** Normal prompts may enter this connection only while the computer can receive them. */
+  canDeliverPrompt(): boolean {
+    return this.isConnected() && (this.bridge !== true || this.pcOnline !== false)
   }
 
   start(): void {
@@ -177,6 +202,8 @@ export class OrbClient {
     this.shouldConnect = false
     this.connected = false
     this.active = ''
+    this.pcOnline = true
+    this.bridge = false
     this.cycle += 1
     this.clearReconnectTimer()
     this.clearHeartbeat()
@@ -231,6 +258,8 @@ export class OrbClient {
     this.disposeAllAttempts()
     this.connected = false
     this.active = ''
+    this.pcOnline = true
+    this.bridge = false
     this.cycle += 1
     const cycle = this.cycle
     this.nextCandidateIndex = 0
@@ -284,7 +313,9 @@ export class OrbClient {
         this.disposeAttempt(attempt, true)
         return
       }
-      // Winner: stop the race before touching shared state, so a late loser cannot interfere.
+        // Winner: stop the race before touching shared state, so a late loser cannot interfere.
+      this.pcOnline = true
+      this.bridge = false
       this.cancelStagger()
       this.clearReconnectTimer()
       this.disposeOtherAttempts(attempt.id)
@@ -311,7 +342,10 @@ export class OrbClient {
       this.lastMessageAt = Date.now()
       try {
         const event = JSON.parse(data) as ServerEvent
-        if (typeof event.type === 'string') this.listener.onEvent(event)
+        if (typeof event.type === 'string') {
+          this.applyAvailability(event)
+          this.listener.onEvent(event)
+        }
       } catch (_) {
         this.listener.onState('消息异常', '电脑返回了无法识别的内容。')
       }
@@ -334,9 +368,12 @@ export class OrbClient {
     })
 
     try {
-      socket.connect(normalized, {
+      const options: webSocket.WebSocketRequestOptions = {
         header: { Authorization: `Bearer ${this.token}` }
-      }, (error: BusinessError) => {
+      }
+      const cp = caPathFor(this.context, normalized)
+      if (cp !== '') options.caPath = cp
+      socket.connect(normalized, options, (error: BusinessError) => {
         if (error) {
           if (attempt === this.activeAttempt && this.connected) this.failActive(attempt, error.message)
           else this.failAttempt(attempt, cycle, error.message)
@@ -346,6 +383,23 @@ export class OrbClient {
       const message = error instanceof Error ? error.message : String(error)
       this.failAttempt(attempt, cycle, message)
     }
+  }
+
+  private applyAvailability(event: ServerEvent): void {
+    let changed = false
+    if (event.type === 'hello') {
+      const nextOnline = event.pcOnline !== false
+      const nextBridge = event.bridge === true
+      changed = this.pcOnline !== nextOnline || this.bridge !== nextBridge
+      this.pcOnline = nextOnline
+      this.bridge = nextBridge
+    } else if (event.type === 'bridge-status' && typeof event.pcOnline === 'boolean') {
+      changed = this.pcOnline !== event.pcOnline
+      this.pcOnline = event.pcOnline
+    } else {
+      return
+    }
+    if (changed && this.listener.onPcOnline !== undefined) this.listener.onPcOnline(this.pcOnline, this.bridge)
   }
 
   private isWinner(attempt: ConnectAttempt, cycle: number): boolean {

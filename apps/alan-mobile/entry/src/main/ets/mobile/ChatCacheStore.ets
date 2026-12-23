@@ -3,6 +3,7 @@ import { common } from '@kit.AbilityKit'
 import { fileIo } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { BlockAttachment, MobileBlock } from './OrbClient'
+import { migrateLegacyCloudUrl } from './CloudTls'
 
 /** Stable id survives a cold restart; sending is persisted as failed so it is never auto-resent. */
 export interface OutboxItem {
@@ -93,7 +94,13 @@ export class ChatCacheStore {
 
   getLastGoodEndpoint(): string {
     try {
-      return (this.store.getSync('lastGoodEndpoint', '') as string).trim()
+      const raw = (this.store.getSync('lastGoodEndpoint', '') as string).trim()
+      const migrated = migrateLegacyCloudUrl(raw)
+      if (migrated !== raw) {
+        this.store.putSync('lastGoodEndpoint', migrated)
+        this.store.flush().catch(() => {})
+      }
+      return migrated
     } catch (_) {
       return ''
     }
@@ -101,7 +108,7 @@ export class ChatCacheStore {
 
   setLastGoodEndpoint(endpoint: string): void {
     try {
-      this.store.putSync('lastGoodEndpoint', endpoint.trim())
+      this.store.putSync('lastGoodEndpoint', migrateLegacyCloudUrl(endpoint))
       this.store.flush().catch(() => {})
     } catch (_) {
       // Best-effort metadata only.

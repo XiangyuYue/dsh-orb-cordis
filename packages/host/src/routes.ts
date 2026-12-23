@@ -11,6 +11,7 @@ import { AVATAR_PRESETS, avatarPresetPath, isAvatarPresetId } from './avatar-pre
 import { normalizeCatalog, readModelCatalog, type ModelCatalog } from './catalog.ts'
 import { EMPTY_HISTORY_STATE, type HistoryPreview, type HistoryState } from './history.ts'
 import { type ChatStyle } from './chat-style.ts'
+import { type BallStyle, readBallStyle, writeBallStyle } from './ball-style.ts'
 import { parseChatMode, syncChatMode, type ChatMode } from './chat-mode.ts'
 import {
   isAgentModelSelection,
@@ -58,6 +59,10 @@ export interface OrbControl {
   setObservationFrameEnabled(enabled: boolean): Promise<void>
   /** The ball's conversation style. Applies on the next assembly; no session is rebuilt. */
   setChatStyle(next: ChatStyle): Promise<void>
+  /** The ball's persisted look; optional so minimal test doubles keep compiling. */
+  ballStyle?(): BallStyle
+  /** Validate, persist and broadcast a partial appearance patch. */
+  setBallStyle?(patch: unknown): Promise<void>
   setBallEnabled(enabled: boolean): Promise<void>
   /**
    * Fetch the helper runtime again from zero: drop the attempt in flight, delete what an
@@ -413,6 +418,27 @@ async function handle(deps: RouteDeps, req: IncomingMessage, res: ServerResponse
       ...(text === undefined ? {} : { text }),
     })
     sendJson(res, 200, await snapshot(deps))
+    return
+  }
+  if (method === 'GET' && path === `${PREFIX}/ball-style`) {
+    sendJson(res, 200, { ballStyle: deps.control.ballStyle?.() ?? readBallStyle(deps.store.dir) })
+    return
+  }
+  if (method === 'POST' && path === `${PREFIX}/ball-style`) {
+    const bytes = await readBody(req, 16 * 1024)
+    let patch: unknown
+    if (bytes.length > 0) {
+      try {
+        patch = JSON.parse(bytes.toString('utf8')) as unknown
+      } catch {
+        sendJson(res, 400, { error: 'invalid-json' })
+        return
+      }
+    }
+    const next = deps.control.setBallStyle === undefined
+      ? writeBallStyle(deps.store.dir, patch)
+      : await deps.control.setBallStyle(patch).then(() => deps.control.ballStyle?.() ?? readBallStyle(deps.store.dir))
+    sendJson(res, 200, { ballStyle: next })
     return
   }
   if (method === 'POST' && path === `${PREFIX}/observation-frame`) {

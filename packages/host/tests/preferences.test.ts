@@ -167,7 +167,7 @@ describe('profile preferences', () => {
     assert.equal(new ProfileStore(path).observationFrameEnabled(), false)
   })
 
-  it('turns the ball off in ball-enabled.json and accepts only gif, png, and webp avatars', () => {
+  it('turns the ball off in ball-enabled.json and accepts only gif, png, webp, and jpeg avatars', () => {
     const path = dir('avatar')
     const store = new ProfileStore(path)
     store.setPermission('read-only')
@@ -178,13 +178,17 @@ describe('profile preferences', () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])
     const gif = Buffer.from('GIF89a', 'ascii')
     const webp = Buffer.from('RIFF\0\0\0\0WEBP', 'ascii')
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
     assert.equal(sniffAvatarMime(png), 'image/png')
     assert.equal(sniffAvatarMime(gif), 'image/gif')
     assert.equal(sniffAvatarMime(webp), 'image/webp')
+    assert.equal(sniffAvatarMime(jpeg), 'image/jpeg')
     assert.equal(sniffAvatarMime(Buffer.from('not-an-image')), undefined)
     store.writeAvatar(png, 'image/png')
     assert.equal(store.readAvatar()?.mime, 'image/png')
     assert.ok(store.avatarVersion() > 0)
+    store.writeAvatar(jpeg, 'image/jpeg')
+    assert.deepEqual(new ProfileStore(path).readAvatar(), { bytes: jpeg, mime: 'image/jpeg' })
     writeFileSync(join(path, 'orb-avatar.json'), JSON.stringify({ mime: 'image/gif' }))
     assert.equal(new ProfileStore(path).readAvatar(), undefined)
     store.restoreAvatar()

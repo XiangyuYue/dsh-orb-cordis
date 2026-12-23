@@ -27,6 +27,18 @@ interface Appearance {
   locale?: string
 }
 
+type BallPalette = 'default' | 'ocean' | 'sakura' | 'mint' | 'amber' | 'lavender'
+
+interface BallStyle {
+  palette: BallPalette
+  panelOpacity: number
+  fontScale: number
+}
+
+const BALL_PALETTES: readonly BallPalette[] = ['default', 'ocean', 'sakura', 'mint', 'amber', 'lavender']
+const BALL_PANEL_OPACITY_RANGE = { min: 0.75, max: 1 } as const
+const BALL_FONT_SCALE_RANGE = { min: 0.9, max: 1.2 } as const
+
 interface ChromeState {
   overlay: MenuSelection
   background: MenuSelection
@@ -91,6 +103,8 @@ let lastAgentItems: unknown[] = []
 let lastPinned: boolean | undefined
 /** Last mic-state from the host: replayed to a reloaded page like the pin. */
 let lastMicState: boolean | undefined
+/** Last ball appearance from the host: replayed to a reloaded page like the mic state. */
+let lastBallStyle: BallStyle | undefined
 
 const MAX_ATTACHMENT_COUNT = 9
 const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
@@ -154,6 +168,7 @@ void app.whenReady().then(async () => {
       applyStrip(lastAgentItems.length > 0)
       if (lastAgentItems.length > 0) win.webContents.send('orb:agents', lastAgentItems)
       if (lastMicState !== undefined) win.webContents.send('orb:mic-state', lastMicState)
+      if (lastBallStyle !== undefined) win.webContents.send('orb:ball-style', lastBallStyle)
     }
   })
   // OS scheme flips ride through while the theme preference is `system`.
@@ -802,6 +817,13 @@ function deliver(message: unknown): void {
     }
     return
   }
+  if (record.type === 'ball-style') {
+    const style = readBallStyle((record as { style?: unknown }).style)
+    if (style === undefined) return
+    lastBallStyle = style
+    win.webContents.send('orb:ball-style', style)
+    return
+  }
   if (record.type === 'chrome') {
     chrome = readChrome(record)
     return
@@ -938,6 +960,26 @@ function readAppearanceEnv(): Appearance {
 
 function themeSourceOr(value: unknown, fallback: ThemeSource | undefined): ThemeSource | undefined {
   return value === 'light' || value === 'dark' || value === 'system' ? value : fallback
+}
+
+/** Clamp a numeric style knob; anything non-finite falls back to the neutral default. */
+function readBallNumber(value: unknown, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 1
+  return Math.min(max, Math.max(min, value))
+}
+
+/** Accept only a well-formed ball style; unknown palettes fall back to default. */
+function readBallStyle(value: unknown): BallStyle | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as { palette?: unknown; panelOpacity?: unknown; fontScale?: unknown }
+  const palette = typeof record.palette === 'string' && (BALL_PALETTES as readonly string[]).includes(record.palette)
+    ? record.palette as BallPalette
+    : 'default'
+  return {
+    palette,
+    panelOpacity: readBallNumber(record.panelOpacity, BALL_PANEL_OPACITY_RANGE.min, BALL_PANEL_OPACITY_RANGE.max),
+    fontScale: readBallNumber(record.fontScale, BALL_FONT_SCALE_RANGE.min, BALL_FONT_SCALE_RANGE.max),
+  }
 }
 
 /** Accept only well-formed preference fields; anything else keeps the current value. */

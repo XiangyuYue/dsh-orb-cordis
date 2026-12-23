@@ -5,6 +5,7 @@ import { fileIo } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { OrbClient, VoiceAudioClip } from './OrbClient'
+import { caPathFor } from './CloudTls'
 
 interface VoicePlayerListener {
   onPlaying: (playing: boolean) => void
@@ -112,13 +113,17 @@ export class VoicePlayer {
     const request = http.createHttp()
     this.request = request
     try {
-      const response = await request.request(`${base}${clip.url}`, {
+      const url = `${base}${clip.url}`
+      const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: { Authorization: `Bearer ${this.token}` },
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 10000,
         readTimeout: 60000
-      })
+      }
+      const cp = caPathFor(this.context, url)
+      if (cp !== '') options.caPath = cp
+      const response = await request.request(url, options)
       if (response.responseCode !== 200) throw new Error(`HTTP ${response.responseCode}`)
       const bytes = response.result as ArrayBuffer
       const file = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)

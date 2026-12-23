@@ -156,6 +156,9 @@ contextBridge.exposeInMainWorld('dshOrb', {
   onAppearance(callback) {
     ipcRenderer.on('orb:appearance', (_event, appearance) => callback(appearance))
   },
+  onBallStyle(callback) {
+    ipcRenderer.on('orb:ball-style', (_event, style) => callback(style))
+  },
   onPin(callback) {
     ipcRenderer.on('orb:pin', () => callback())
   },

@@ -60,6 +60,7 @@ import {
   type WorkspaceState,
 } from './preferences.ts'
 import { type ChatStyle } from './chat-style.ts'
+import { type BallStyle, onBallStyleChange, readBallStyle, writeBallStyle } from './ball-style.ts'
 import { tokensMatch } from './routes.ts'
 import { OVERLAY_GUARD_ACK_TIMEOUT_MS, createOverlayGuard } from './overlay-guard.ts'
 import {
@@ -424,6 +425,9 @@ export class OrbRuntime {
   private server: Server | undefined
   private port = 0
   private readonly sockets = new Set<Socket>()
+  /** Latest written look; kept warm by the write subscription below. */
+  private ballStyleCache: BallStyle | undefined
+  private detachBallStyle: (() => void) | undefined
   private readonly framers = new Map<Socket, HelperLineFramer>()
   private readonly blocks = new Map<string, BlockMessage>()
   private readonly blockOrder: string[] = []
@@ -606,6 +610,8 @@ export class OrbRuntime {
     } = {},
   ) {
     this.tcc = options.tcc ?? new TccMonitor()
+    this.ballStyleCache = readBallStyle(this.store.dir)
+    this.subscribeBallStyle()
     const access = productionAccessibility()
     this.selection = new SelectionController({
       enabled: () => this.store.selectionEnabled(),
@@ -803,6 +809,7 @@ export class OrbRuntime {
   /** Open the socket, prepare a session, and spawn the helper. A halted ball can start again. */
   async start(): Promise<void> {
     if (process.platform === 'linux') return
+    this.subscribeBallStyle()
     this.halted = false
     this.failures = 0
     this.helperError = undefined
@@ -992,13 +999,42 @@ export class OrbRuntime {
    * {@link start} listens and then launches the helper process.
    */
   async bind(): Promise<{ port: number; token: string }> {
+    this.subscribeBallStyle()
     if (!this.server) await this.listen()
     this.startPolls()
     return { port: this.port, token: this.token }
   }
 
+  /** The floating ball's current look. Broadcasts are triggered by writes, not reads. */
+  ballStyle(): BallStyle {
+    if (this.ballStyleCache === undefined) this.ballStyleCache = readBallStyle(this.store.dir)
+    return this.ballStyleCache
+  }
+
+  /** Persist a partial style from the desktop or the phone bridge. One write, one broadcast. */
+  async setBallStyle(patch: unknown): Promise<void> {
+    const next = writeBallStyle(this.store.dir, patch)
+    // A live runtime is subscribed and the write above already reached the helpers.
+    // Only the unsubscribed (halted/before-start) case needs this direct fallback.
+    if (this.detachBallStyle === undefined) {
+      this.ballStyleCache = next
+      this.broadcast({ type: 'ball-style', style: next })
+    }
+  }
+
+  /** Register once; start/bind revive a subscription released by halt. */
+  private subscribeBallStyle(): void {
+    if (this.detachBallStyle !== undefined) return
+    this.detachBallStyle = onBallStyleChange((style) => {
+      this.ballStyleCache = style
+      this.broadcast({ type: 'ball-style', style })
+    })
+  }
+
   /** Stop the helper and the socket. Settings can call {@link start} again. */
   halt(): void {
+    this.detachBallStyle?.()
+    this.detachBallStyle = undefined
     this.coWatch.stop()
     this.generation += 1
     this.halted = true
@@ -1150,6 +1186,7 @@ export class OrbRuntime {
     this.send(socket, { type: 'voice-mode', mode: this.voice.listenMode() })
     this.send(socket, { type: 'mic-state', enabled: this.voiceMicEnabled() })
     this.send(socket, { type: 'voice-level', value: 0 })
+    this.send(socket, { type: 'ball-style', style: this.ballStyle() })
     this.send(socket, { type: 'voice-speech', open: this.voice.speaking() })
     if (Object.keys(this.appearance).length > 0) this.send(socket, { type: 'appearance', ...this.appearance })
     if (this.pending) this.send(socket, this.questionPayload(this.pending.id))

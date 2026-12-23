@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit'
 import { http } from '@kit.NetworkKit'
 import { fileIo, fileUri } from '@kit.CoreFileKit'
 import { baseUrlOf } from './Diagnose'
+import { caPathFor } from './CloudTls'
 
 /**
  * Photo bytes for the transcript, fetched by attachment id and cached on disk.
@@ -11,6 +12,7 @@ import { baseUrlOf } from './Diagnose'
  * authenticated request against the same gateway.
  */
 export class ThumbCache {
+  private readonly context: common.UIAbilityContext
   private readonly dir: string
   private endpoint: string = ''
   private token: string = ''
@@ -23,6 +25,7 @@ export class ThumbCache {
   private readonly files: Map<string, string> = new Map()
 
   constructor(context: common.UIAbilityContext) {
+    this.context = context
     this.dir = `${context.filesDir}/attachments`
     try {
       fileIo.mkdirSync(this.dir, true)
@@ -92,16 +95,17 @@ export class ThumbCache {
   private async fetchTo(attachmentId: string, path: string): Promise<void> {
     const request = http.createHttp()
     try {
-      const response = await request.request(
-        `${baseUrlOf(this.endpoint)}/attachment/${encodeURIComponent(attachmentId)}`,
-        {
-          method: http.RequestMethod.GET,
-          header: { Authorization: `Bearer ${this.token}` },
-          expectDataType: http.HttpDataType.ARRAY_BUFFER,
-          connectTimeout: 10000,
-          readTimeout: 60000
-        }
-      )
+      const url = `${baseUrlOf(this.endpoint)}/attachment/${encodeURIComponent(attachmentId)}`
+      const options: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        header: { Authorization: `Bearer ${this.token}` },
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 10000,
+        readTimeout: 60000
+      }
+      const cp = caPathFor(this.context, url)
+      if (cp !== '') options.caPath = cp
+      const response = await request.request(url, options)
       if (response.responseCode !== 200) throw new Error(`HTTP ${response.responseCode}`)
       const bytes = response.result as ArrayBuffer
       const file = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)

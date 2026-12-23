@@ -9,6 +9,10 @@
   --chrome: 12px;
   --panel-radius: 36px;
   --selection-chip: 28px;
+  /* Ball style knobs: palette panel RGB + background alpha and text scale. */
+  --panel-rgb: 255, 255, 255;
+  --panel-alpha: 1;
+  --ball-font-scale: 1;
   /* Shell chrome keeps the fork's exact palette — the bar must match the
    * original ball window pixel for pixel. Chat content styles itself through
    * the --dsw-* token sheets (theme.css) instead of these variables. */
@@ -39,6 +43,7 @@
 
 body[data-ds-dark-theme] {
   color-scheme: dark;
+  --panel-rgb: 21, 21, 23;
   --black: rgb(249, 250, 251);
   --white: rgb(21, 21, 23);
   --input-bg: rgb(35, 35, 36);
@@ -89,7 +94,7 @@ body {
   box-sizing: border-box;
   padding: 20px 20px calc(var(--composer-height) + 10px);
   color: var(--black);
-  background: var(--white);
+  background: rgba(var(--panel-rgb), var(--panel-alpha));
   border-radius: var(--panel-radius);
   opacity: 0;
   transform-origin: var(--origin-x) var(--origin-y);
@@ -1023,7 +1028,7 @@ body.expand-right #attach-button {
   background: transparent;
   outline: none;
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px * var(--ball-font-scale, 1));
   line-height: var(--prompt-line);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1561,3 +1566,134 @@ body:not(.running):not(.voice-hold) #stop {
  * 见 shell.js::setExpanded 里的说明——那几帧球的坐标会错，藏起来是唯一不靠猜的处理。 */
 #ball { transition: opacity 70ms ease; }
 body.repositioning #ball { opacity: 0; transition: none; }
+
+/* ----- Ball style: palette, panel background alpha and font scale ----- */
+/* Palette rules only retint tokens; panel transparency comes from rgba() on the
+ * background using --panel-rgb/--panel-alpha, never an opacity on #panel, so text
+ * and controls stay fully opaque. */
+body {
+  --dsh-content-font-size: calc(14px * var(--ball-font-scale, 1));
+  --dsh-content-font-delta: calc(var(--dsh-content-font-size) - 14px);
+  --dsh-content-font-size-secondary: min(calc(var(--dsh-content-font-size) - 1px), max(13px, calc(var(--dsh-content-font-size) - 2px)));
+  --dsh-content-font-delta-secondary: calc(var(--dsh-content-font-size-secondary) - 13px);
+}
+
+body[data-ball-palette="default"] {
+  --panel-rgb: 255, 255, 255;
+  --white: #ffffff;
+  --black: #111111;
+  --input-bg: #eeeeee;
+  --border: #8a8a93;
+  --pin: #5c5c66;
+  --error: #aa3333;
+}
+
+body[data-ball-palette="ocean"] {
+  --panel-rgb: 232, 241, 248;
+  --white: #f6fafd;
+  --black: #13212c;
+  --input-bg: #d9e6f0;
+  --border: #8ea9bd;
+  --pin: #3d5669;
+  --error: #9c3b46;
+}
+
+body[data-ball-palette="sakura"] {
+  --panel-rgb: 249, 238, 243;
+  --white: #fdf8fb;
+  --black: #2b1821;
+  --input-bg: #f1dfe7;
+  --border: #c59eae;
+  --pin: #6b4356;
+  --error: #9c3348;
+}
+
+body[data-ball-palette="mint"] {
+  --panel-rgb: 233, 245, 240;
+  --white: #f6fbf9;
+  --black: #13251f;
+  --input-bg: #d7ece3;
+  --border: #8fb6a5;
+  --pin: #3a5f51;
+  --error: #9c3b46;
+}
+
+body[data-ball-palette="amber"] {
+  --panel-rgb: 249, 242, 231;
+  --white: #fdf9f2;
+  --black: #2a2113;
+  --input-bg: #f1e5cf;
+  --border: #c4ac85;
+  --pin: #6b5634;
+  --error: #9c3b2e;
+}
+
+body[data-ball-palette="lavender"] {
+  --panel-rgb: 241, 238, 249;
+  --white: #f9f7fe;
+  --black: #211b31;
+  --input-bg: #e1daef;
+  --border: #aaa0c4;
+  --pin: #554a70;
+  --error: #963b56;
+}
+
+body[data-ds-dark-theme][data-ball-palette="default"] {
+  --panel-rgb: 21, 21, 23;
+  --white: rgb(21, 21, 23);
+  --black: rgb(249, 250, 251);
+  --input-bg: rgb(35, 35, 36);
+  --border: rgba(255, 255, 255, 0.16);
+  --pin: rgb(151, 157, 166);
+  --error: rgb(242, 90, 90);
+}
+
+body[data-ds-dark-theme][data-ball-palette="ocean"] {
+  --panel-rgb: 22, 33, 43;
+  --white: #243442;
+  --black: #eef4f9;
+  --input-bg: #2d4152;
+  --border: rgba(170, 200, 225, 0.24);
+  --pin: #b0c5d5;
+  --error: #ff9a9a;
+}
+
+body[data-ds-dark-theme][data-ball-palette="sakura"] {
+  --panel-rgb: 40, 29, 36;
+  --white: #33252d;
+  --black: #f9eef3;
+  --input-bg: #3d2c36;
+  --border: rgba(232, 190, 210, 0.24);
+  --pin: #d6b5c4;
+  --error: #ff9aa8;
+}
+
+body[data-ds-dark-theme][data-ball-palette="mint"] {
+  --panel-rgb: 23, 37, 32;
+  --white: #21332d;
+  --black: #ecf7f2;
+  --input-bg: #2a4038;
+  --border: rgba(165, 215, 198, 0.24);
+  --pin: #aecdc1;
+  --error: #ff9a9a;
+}
+
+body[data-ds-dark-theme][data-ball-palette="amber"] {
+  --panel-rgb: 39, 33, 24;
+  --white: #332b20;
+  --black: #faf2e2;
+  --input-bg: #3e3426;
+  --border: rgba(220, 200, 160, 0.24);
+  --pin: #d6c19c;
+  --error: #ff9f8f;
+}
+
+body[data-ds-dark-theme][data-ball-palette="lavender"] {
+  --panel-rgb: 32, 29, 43;
+  --white: #2a2639;
+  --black: #f3effc;
+  --input-bg: #342f46;
+  --border: rgba(200, 190, 230, 0.24);
+  --pin: #c4bbdc;
+  --error: #ff9ab0;
+}

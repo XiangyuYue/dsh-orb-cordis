@@ -391,6 +391,37 @@ function main() {
   // Last message per block key: the locale refresh re-renders from it.
   const blockData = new Map()
   let lastTccStatus
+  const BALL_PALETTES = ['default', 'ocean', 'sakura', 'mint', 'amber', 'lavender']
+  const BALL_PANEL_OPACITY = { min: 0.75, max: 1 }
+  const BALL_FONT_SCALE = { min: 0.9, max: 1.2 }
+  let ballStyle = { palette: 'default', panelOpacity: 1, fontScale: 1 }
+
+  function clampBallStyleNumber(value, range) {
+    return typeof value === 'number' && Number.isFinite(value)
+      ? Math.min(range.max, Math.max(range.min, value))
+      : 1
+  }
+
+  /** Normalise a host ball-style payload; unknown palettes fall back to default. */
+  function readBallStyle(value) {
+    const record = typeof value === 'object' && value !== null ? value : {}
+    const palette = typeof record.palette === 'string' && BALL_PALETTES.includes(record.palette)
+      ? record.palette
+      : 'default'
+    return {
+      palette,
+      panelOpacity: clampBallStyleNumber(record.panelOpacity, BALL_PANEL_OPACITY),
+      fontScale: clampBallStyleNumber(record.fontScale, BALL_FONT_SCALE),
+    }
+  }
+
+  function applyBallStyle(next) {
+    if (typeof next !== 'object' || next === null) return
+    ballStyle = readBallStyle(next)
+    document.body.dataset.ballPalette = ballStyle.palette
+    document.body.style.setProperty('--panel-alpha', String(ballStyle.panelOpacity))
+    document.body.style.setProperty('--ball-font-scale', String(ballStyle.fontScale))
+  }
 
   /**
    * Re-apply every static label. Called at startup and on locale changes;
@@ -3421,6 +3452,7 @@ function main() {
       }
     })
   }
+  api.onBallStyle?.((next) => { applyBallStyle(next) })
   transcript.addEventListener('click', (event) => {
     const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null
     if (anchor === null) return

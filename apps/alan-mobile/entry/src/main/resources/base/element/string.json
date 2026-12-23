@@ -3,6 +3,7 @@
     { "name": "module_desc", "value": "阿岚的手机聊天窗口" },
     { "name": "EntryAbility_desc", "value": "连接到电脑里的阿岚" },
     { "name": "EntryAbility_label", "value": "阿岚" },
-    { "name": "internet_reason", "value": "通过局域网或加密连接与电脑里的阿岚聊天" }
+    { "name": "internet_reason", "value": "通过局域网或加密连接与电脑里的阿岚聊天" },
+    { "name": "microphone_reason", "value": "用于语音输入转文字" }
   ]
 }

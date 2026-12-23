@@ -3,8 +3,14 @@
  * The ball is a separate Electron process. This plugin owns the socket, the preferences, and the Computer Use session.
  */
 
+import { readFileSync } from 'node:fs'
 import { TccMonitor } from './tcc.ts'
-import { profileDirectory, ProfileStore } from './preferences.ts'
+import { profileDirectory, ProfileStore, sniffAvatarMime } from './preferences.ts'
+import { readMobileSettings } from './mobile.ts'
+import { startCloudRelay, type AvatarStateMessage, type CloudRelayHandle } from './relay-client.ts'
+import { writeBallStyle } from './ball-style.ts'
+import { avatarPresetPath, isAvatarPresetId } from './avatar-presets.ts'
+import { defaultAvatarPath } from './helper-path.ts'
 import { registerOrbRoutes } from './routes.ts'
 import { installOrbServices, watchOrbPermissions } from './services.ts'
 import { watchAppearance } from './appearance.ts'
@@ -100,7 +106,68 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
     const detachQuestions = runtime.attachQuestions()
     const detachPermissions = watchOrbPermissions(ctx, store)
     const detachRoutes = registerOrbRoutes({ ctx, store, tcc, control: runtime })
-    void runtime.startMobile().catch((error: unknown) => {
+    let cloudRelay: CloudRelayHandle | undefined
+    let disposed = false
+    const readAvatarState = (requestedPresetId?: string): AvatarStateMessage => {
+      const version = Math.trunc(store.avatarVersion())
+      const selection = store.avatarSelection()
+      let kind: 'preset' | 'custom' | 'default' = selection.kind
+      let id: string | undefined = selection.kind === 'preset' ? selection.id : undefined
+      let bytes: Buffer | undefined
+      let mime: string | undefined
+      if (requestedPresetId !== undefined && isAvatarPresetId(requestedPresetId)) {
+        kind = 'preset'
+        id = requestedPresetId
+        const preset = avatarPresetPath(requestedPresetId)
+        if (preset !== undefined) bytes = readFileSync(preset)
+        mime = 'image/gif'
+      } else if (selection.kind === 'preset') {
+        const preset = avatarPresetPath(selection.id)
+        if (preset !== undefined) bytes = readFileSync(preset)
+        mime = 'image/gif'
+      } else if (selection.kind === 'custom') {
+        const custom = store.readAvatar()
+        bytes = custom?.bytes
+        mime = custom?.mime
+      } else {
+        bytes = readFileSync(defaultAvatarPath())
+        mime = 'image/gif'
+      }
+      return {
+        meta: { kind, ...(id === undefined ? {} : { id }), version },
+        ...(mime === undefined ? {} : { mime }),
+        ...(bytes === undefined ? {} : { dataBase64: bytes.toString('base64') }),
+      }
+    }
+    void runtime.startMobile().then(() => {
+      if (disposed) return
+      const mobile = readMobileSettings(store.dir)
+      if (!mobile.enabled || mobile.token === '') return
+      cloudRelay = startCloudRelay({
+        localMobileUrl: 'ws://127.0.0.1:' + mobile.port + '/ws',
+        localToken: mobile.token,
+        applyBallStyle: (patch) => { writeBallStyle(store.dir, patch) },
+        getAvatarState: readAvatarState,
+        onAvatarSet: async (msg) => {
+          if (msg.kind === 'preset') {
+            if (!isAvatarPresetId(msg.id)) throw new Error('invalid avatar preset')
+            store.selectAvatarPreset(msg.id)
+          } else if (msg.kind === 'custom') {
+            if (typeof msg.dataBase64 !== 'string' || msg.dataBase64 === '') throw new Error('missing avatar bytes')
+            const bytes = Buffer.from(msg.dataBase64, 'base64')
+            if (bytes.length === 0 || bytes.length > 4 * 1024 * 1024) throw new Error('avatar is too large')
+            const mime = sniffAvatarMime(bytes)
+            if (mime === undefined || (msg.mime !== undefined && msg.mime !== mime)) throw new Error('unsupported avatar image')
+            store.writeAvatar(bytes, mime)
+          } else {
+            throw new Error('unsupported avatar kind')
+          }
+          // Same refresh path as POST /.dsh-orb/avatar and /avatar/preset in routes.ts.
+          await runtime.publishChrome()
+        },
+      })
+      if (disposed) { cloudRelay.close(); cloudRelay = undefined }
+    }).catch((error: unknown) => {
       console.error(`dsh-orb: mobile gateway failed: ${error instanceof Error ? error.message : String(error)}`)
     })
     // 自处时间：到点把她叫醒，让她自己决定要不要找他说话（配置见 orb-proactive.json）。
@@ -139,6 +206,9 @@ export function apply(ctx: OrbContext, config: { autoStart?: boolean } = {}): vo
     }
     return () => {
       cancelled = true
+      disposed = true
+      cloudRelay?.close()
+      cloudRelay = undefined
       detachSendToPhone?.()
       detachCoWatch?.()
       detachQuestions()

@@ -21,6 +21,8 @@ function loadSection(hooks = {}) {
   let confirm = false
   let previewRoots = 2
   let jump = null
+  /** Persisted floating-ball appearance the ball-style route reads and writes. */
+  let ballStyle = { palette: 'default', panelOpacity: 1, fontScale: 1, ...(hooks.initialBallStyle ?? {}) }
   /** Armed floating-ball-settings target, as `/.dsh-orb/settings-open` reports it. */
   let settingsOpen = null
   /** The `sidebar.settings` ledger, where a mounted settings shell leaves its store handle. */
@@ -166,6 +168,10 @@ function loadSection(hooks = {}) {
       if (path === '/.dsh-orb/settings') {
         return json(mode === 'linux' ? { ...snapshot, supported: false, tcc: { ...snapshot.tcc, applicable: false } } : snapshot)
       }
+      if (path === '/.dsh-orb/ball-style') {
+        if (options.method === 'POST') ballStyle = { ...ballStyle, ...JSON.parse(options.body) }
+        return json({ ballStyle })
+      }
       if (path === '/.dsh-orb/models') return json(catalog)
       if (path === '/.dsh-orb/update') return json(snapshot.update)
       if (path === '/.dsh-orb/history') return json(snapshot.history)
@@ -302,6 +308,8 @@ function loadSection(hooks = {}) {
     setConfirm(next) { confirm = next },
     /** Arm (or clear) the ball-initiated jump target the bridge polls for. */
     setJump(next) { jump = next },
+    /** Replace the stored appearance before the next card read. */
+    setBallStyle(next) { ballStyle = next },
     /**
      * Mount (or remove) a stand-in for the settings shell's `sidebar.settings` entry.
      * The shape mirrors SlotCore's register(): the store handle is a field of the entry
@@ -1483,6 +1491,141 @@ describe('settings section', () => {
     assert.deepEqual(JSON.parse(pins()[1].options.body), { provider: 'deepseek-official', model: 'deepseek-pro' })
     await page.tick()
     assert.equal(pins().length, 2)
+  })
+
+  it('renders the floating-ball appearance from defaults first and hydrates it in the background', async () => {
+    const page = loadSection({ initialBallStyle: { palette: 'lavender', panelOpacity: 0.8, fontScale: 1.15 } })
+    let view = page.render()
+    await page.flush()
+    view = page.render()
+    const cardOf = (root) => find(root, (node) => node.type === 'section'
+      && find(node, (child) => child.type === 'h3' && child.children?.includes('悬浮球外观')).length === 1)[0]
+    let card = cardOf(view)
+    assert.ok(card)
+    assert.equal(find(card, (node) => node.props?.['data-palette'] === 'default')[0].props['aria-pressed'], 'true')
+    assert.equal(find(card, (node) => node.type === 'output')[0].children[0], '100%')
+    await page.flush()
+    await settle()
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(find(card, (node) => node.props?.['data-palette'] === 'lavender')[0].props['aria-pressed'], 'true')
+    assert.equal(find(card, (node) => node.props?.['data-palette'] === 'default')[0].props['aria-pressed'], 'false')
+    const opacity = find(card, (node) => node.type === 'input' && node.props['aria-label'] === '面板不透明度')[0]
+    const font = find(card, (node) => node.type === 'input' && node.props['aria-label'] === '界面字号')[0]
+    assert.equal(opacity.props.value, 80)
+    assert.equal(opacity.props.step, 1)
+    assert.equal(font.props.value, 115)
+    assert.equal(font.props.step, 5)
+    assert.equal(find(card, (node) => node.type === 'output')[0].children[0], '80%')
+    assert.equal(find(card, (node) => node.type === 'output')[1].children[0], '115%')
+  })
+
+  it('saves palette clicks and slider releases with POSTs and previews drags without writing', async () => {
+    const page = loadSection()
+    let view = page.render()
+    await page.flush()
+    view = page.render()
+    await page.flush()
+    await settle()
+    view = page.render()
+    const cardOf = (root) => find(root, (node) => node.type === 'section'
+      && find(node, (child) => child.type === 'h3' && child.children?.includes('悬浮球外观')).length === 1)[0]
+    let card = cardOf(view)
+    const ocean = find(card, (node) => node.props?.['data-palette'] === 'ocean')[0]
+    ocean.props.onClick()
+    await settle()
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(find(card, (node) => node.props?.['data-palette'] === 'ocean')[0].props['aria-pressed'], 'true')
+    assert.match(find(card, (node) => node.props?.['data-palette'] === 'ocean')[0].props.className, /is-active/)
+    const posts = () => page.calls.filter((call) => call.path === '/.dsh-orb/ball-style' && call.options.method === 'POST')
+    assert.equal(posts().length, 1)
+    assert.deepEqual(JSON.parse(posts()[0].options.body), { palette: 'ocean' })
+    assert.ok(page.calls.filter((call) => call.path === '/.dsh-orb/ball-style' && call.options.method !== 'POST').length >= 1)
+    const slider = (root, label) => find(root, (node) => node.type === 'input' && node.props['aria-label'] === label)[0]
+    let opacity = slider(card, '面板不透明度')
+    opacity.props.onChange({ target: { value: '82' } })
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(posts().length, 1, 'dragging only previews locally')
+    assert.equal(find(card, (node) => node.type === 'output')[0].children[0], '82%')
+    opacity = slider(card, '面板不透明度')
+    opacity.props.onPointerUp({ target: { value: '82' } })
+    await settle()
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(posts().length, 2)
+    assert.deepEqual(JSON.parse(posts()[1].options.body), { panelOpacity: 0.82 })
+    assert.equal(find(card, (node) => node.type === 'output')[0].children[0], '82%')
+    opacity = slider(card, '面板不透明度')
+    opacity.props.onChange({ target: { value: '80' } })
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(find(card, (node) => node.type === 'output')[0].children[0], '80%')
+    opacity = slider(card, '面板不透明度')
+    opacity.props.onPointerUp({ target: { value: '80' } })
+    await settle()
+    opacity.props.onBlur({ target: { value: '80' } })
+    await settle()
+    assert.equal(posts().length, 3, 'release writes once and the trailing blur is ignored')
+    view = page.render()
+    card = cardOf(view)
+    const font = slider(card, '界面字号')
+    font.props.onChange({ target: { value: '115' } })
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(find(card, (node) => node.type === 'output')[1].children[0], '115%')
+    assert.equal(posts().length, 3)
+    slider(card, '界面字号').props.onBlur({ target: { value: '115' } })
+    await settle()
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(posts().length, 4)
+    assert.deepEqual(JSON.parse(posts().at(-1).options.body), { fontScale: 1.15 })
+    assert.equal(find(card, (node) => node.type === 'output')[1].children[0], '115%')
+    assert.equal(find(card, (node) => node.props?.role === 'status')[0].children[0], '已保存，实时生效')
+  })
+
+  it('rolls back a failed appearance save, explains it in Chinese and retries the same patch', async () => {
+    let failing = true
+    const page = loadSection({
+      answer(path, options) {
+        if (failing && path === '/.dsh-orb/ball-style' && options.method === 'POST') {
+          return { ok: false, status: 500, async text() { return JSON.stringify({ error: 'disk-full' }) } }
+        }
+        return undefined
+      },
+    })
+    let view = page.render()
+    await page.flush()
+    view = page.render()
+    await page.flush()
+    await settle()
+    view = page.render()
+    const cardOf = (root) => find(root, (node) => node.type === 'section'
+      && find(node, (child) => child.type === 'h3' && child.children?.includes('悬浮球外观')).length === 1)[0]
+    let card = cardOf(view)
+    find(card, (node) => node.props?.['data-palette'] === 'sakura')[0].props.onClick()
+    await settle()
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(find(card, (node) => node.props?.['data-palette'] === 'default')[0].props['aria-pressed'], 'true', 'failed save rolls back')
+    assert.equal(find(card, (node) => node.props?.['data-palette'] === 'sakura')[0].props['aria-pressed'], 'false')
+    const alert = find(card, (node) => node.props?.role === 'alert')[0]
+    assert.ok(alert)
+    assert.ok(find(alert, (node) => node.children?.some((child) => String(child).includes('悬浮球外观保存失败，已恢复上次设置'))).length === 1)
+    const retry = find(alert, (node) => node.type === 'button' && node.children?.includes('重试'))[0]
+    assert.ok(retry)
+    failing = false
+    retry.props.onClick()
+    await settle()
+    view = page.render()
+    card = cardOf(view)
+    assert.equal(find(card, (node) => node.props?.['data-palette'] === 'sakura')[0].props['aria-pressed'], 'true')
+    assert.equal(find(card, (node) => node.props?.role === 'alert').length, 0)
+    const posted = page.calls.filter((call) => call.path === '/.dsh-orb/ball-style' && call.options.method === 'POST')
+    assert.equal(posted.length, 2)
+    assert.deepEqual(JSON.parse(posted[1].options.body), { palette: 'sakura' }, 'retry repeats the failed patch')
   })
 })
 

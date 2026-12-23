@@ -72,6 +72,21 @@ window.__ModuleLoader__.load({
       chatModeFailed: '保存了配置，但写入工作区失败：{error}',
       chatTextLabel: '对话风格提示词',
       chatHint: '改完下一句话就生效，不用重启、也不会新建对话。默认文案是「朋友模式」：短句、口语、不写总结，但仍然会操作电脑。关掉开关就回到默认助手语气。',
+      ballStyleTitle: '悬浮球外观',
+      ballStyleDescription: '给悬浮球选配色，并调整面板背景透明度和界面字号。保存后立即生效，无需重启。',
+      paletteLabel: '配色主题',
+      paletteDefault: '默认黑白',
+      paletteOcean: '雾蓝',
+      paletteSakura: '樱花粉',
+      paletteMint: '薄荷绿',
+      paletteAmber: '暖杏色',
+      paletteLavender: '薰衣草',
+      panelOpacityLabel: '面板不透明度',
+      fontScaleLabel: '界面字号',
+      ballStyleSaving: '正在保存…',
+      ballStyleSaved: '已保存，实时生效',
+      ballStyleSaveError: '悬浮球外观保存失败，已恢复上次设置。',
+      retrySave: '重试',
       runtimePreparingTitle: '正在下载悬浮球运行时',
       runtimePreparing: '首次使用需要下载约 124–150 MB 的运行时，完成后悬浮球会自动出现。下载被中断或长时间不动时，点「重新下载」立即接着下。',
       whatsNew: {
@@ -327,6 +342,21 @@ window.__ModuleLoader__.load({
       chatModeFailed: 'Saved, but writing the workspace failed: {error}',
       chatTextLabel: 'Conversation style prompt',
       chatHint: 'The next message already follows it — no restart, no new conversation. The shipped text is 朋友模式: short, spoken, no recaps, and still able to drive the computer. Turn the switch off to go back to the default assistant voice.',
+      ballStyleTitle: 'Floating ball appearance',
+      ballStyleDescription: 'Pick a palette and tune panel opacity and interface text size. Changes apply live without a restart.',
+      paletteLabel: 'Palette',
+      paletteDefault: 'Monochrome',
+      paletteOcean: 'Mist blue',
+      paletteSakura: 'Sakura pink',
+      paletteMint: 'Mint',
+      paletteAmber: 'Warm apricot',
+      paletteLavender: 'Lavender',
+      panelOpacityLabel: 'Panel opacity',
+      fontScaleLabel: 'Interface text size',
+      ballStyleSaving: 'Saving…',
+      ballStyleSaved: 'Saved and applied live',
+      ballStyleSaveError: 'Could not save the appearance; the previous look was restored.',
+      retrySave: 'Retry',
       runtimePreparingTitle: 'Downloading the floating-ball runtime',
       runtimePreparing: 'The first launch downloads a ~124–150 MB runtime, then the ball appears on its own. If the download was interrupted or looks stuck, Download again picks it up from where it stopped.',
       whatsNew: {
@@ -968,6 +998,7 @@ window.__ModuleLoader__.load({
           // After the behaviour rows: the switch changes how the ball talks, and the textarea
           // needs the width of a full card, so it closes this column rather than splitting it.
           chatStyleCard(text, snap, disabled, mutate),
+          h(BallStyleCard, { text, disabled: !snap.supported }),
           chatModeCard(text, snap, disabled, mutate),
           snap.tcc && snap.tcc.applicable ? tccCard(text, snap, disabled, mutate) : null),
         h(WorkspaceCard, { text, snap, refreshSettings }),
@@ -1042,6 +1073,171 @@ window.__ModuleLoader__.load({
       })
     }
 
+    const BALL_STYLE_PALETTES = [
+      { id: 'default', label: 'paletteDefault', swatch: 'linear-gradient(135deg, #2f333a 50%, #f7f7f7 50%)' },
+      { id: 'ocean', label: 'paletteOcean', swatch: '#5b9cf8' },
+      { id: 'sakura', label: 'paletteSakura', swatch: '#f58fb4' },
+      { id: 'mint', label: 'paletteMint', swatch: '#4fc4a8' },
+      { id: 'amber', label: 'paletteAmber', swatch: '#f2ad5b' },
+      { id: 'lavender', label: 'paletteLavender', swatch: '#a48cf5' },
+    ]
+
+    function normalizeBallStyle(value) {
+      const record = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+      const known = BALL_STYLE_PALETTES.some((palette) => palette.id === record.palette)
+      const clamp = (number, min, max) => Math.min(max, Math.max(min, number))
+      return {
+        palette: known ? record.palette : 'default',
+        panelOpacity: typeof record.panelOpacity === 'number' && Number.isFinite(record.panelOpacity)
+          ? clamp(record.panelOpacity, 0.75, 1) : 1,
+        fontScale: typeof record.fontScale === 'number' && Number.isFinite(record.fontScale)
+          ? clamp(record.fontScale, 0.9, 1.2) : 1,
+      }
+    }
+
+    /**
+     * The floating ball's look. Rendered from defaults at once and filled in by its own
+     * background GET, so the rest of the settings page never waits for this card. Sliders
+     * preview while dragged and commit one POST on release; colours commit on click.
+     */
+    function BallStyleCard({ text, disabled }) {
+      const defaults = { palette: 'default', panelOpacity: 1, fontScale: 1 }
+      const [view, setView] = React.useState({ style: defaults, saving: false, error: false })
+      const stateRef = React.useRef(view)
+      stateRef.current = view
+      const savedRef = React.useRef(defaults)
+      const failedPatchRef = React.useRef(null)
+      const lastCommittedRef = React.useRef({})
+      const editedRef = React.useRef(false)
+      const seqRef = React.useRef(0)
+      const aliveRef = React.useRef(true)
+      const chainRef = React.useRef(Promise.resolve())
+
+      function publish(next) {
+        stateRef.current = next
+        setView(next)
+      }
+
+      React.useEffect(() => {
+        aliveRef.current = true
+        void request('/.dsh-orb/ball-style').then((body) => {
+          if (!aliveRef.current) return
+          if (editedRef.current) return
+          const next = normalizeBallStyle(body && body.ballStyle)
+          savedRef.current = next
+          publish({ ...stateRef.current, style: next })
+        }).catch(() => {
+          // Keep the defaults already on screen; one failed background read must not block settings.
+        })
+        return () => { aliveRef.current = false }
+      }, [])
+
+      function save(patch) {
+        editedRef.current = true
+        const seq = ++seqRef.current
+        const optimistic = normalizeBallStyle({ ...stateRef.current.style, ...patch })
+        publish({ ...stateRef.current, style: optimistic, saving: true, error: false })
+        const run = async () => {
+          try {
+            const body = await request('/.dsh-orb/ball-style', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(patch),
+            })
+            const next = normalizeBallStyle(body && body.ballStyle)
+            savedRef.current = next
+            failedPatchRef.current = null
+            if (aliveRef.current && seq === seqRef.current) {
+              publish({ ...stateRef.current, style: next, saving: false, error: false })
+            }
+          } catch {
+            if (aliveRef.current && seq === seqRef.current) {
+              failedPatchRef.current = patch
+              publish({ ...stateRef.current, style: { ...savedRef.current }, saving: false, error: true })
+            }
+          }
+        }
+        chainRef.current = chainRef.current.then(run, run)
+      }
+
+      function preview(patch) {
+        editedRef.current = true
+        publish({ ...stateRef.current, style: normalizeBallStyle({ ...stateRef.current.style, ...patch }) })
+      }
+
+      function commit(key, min, max, event) {
+        const raw = event && event.target && event.target.value !== undefined && event.target.value !== ''
+          ? Number(event.target.value)
+          : Math.round(stateRef.current.style[key] * 100)
+        if (!Number.isFinite(raw)) return
+        const percent = Math.min(max, Math.max(min, Math.round(raw)))
+        const stored = percent / 100
+        if (lastCommittedRef.current[key] === stored) return
+        lastCommittedRef.current[key] = stored
+        preview({ [key]: stored })
+        save({ [key]: stored })
+      }
+
+      const style = view.style
+      const paletteButtons = BALL_STYLE_PALETTES.map((palette) => {
+        const selected = style.palette === palette.id
+        const name = text[palette.label]
+        return h('button', {
+          key: palette.id,
+          type: 'button',
+          className: `dsh-orb-set-palette-option${selected ? ' is-active' : ''}`,
+          'aria-label': `${text.paletteLabel}：${name}`,
+          'aria-pressed': selected ? 'true' : 'false',
+          'data-palette': palette.id,
+          disabled,
+          onClick: () => { if (!selected) save({ palette: palette.id }) },
+        },
+        h('span', { className: 'dsh-orb-set-palette-swatch', 'aria-hidden': 'true', style: { background: palette.swatch } }),
+        h('span', null, name),
+        selected ? h('span', { className: 'dsh-orb-set-palette-check', 'aria-hidden': 'true' }, '✓') : null)
+      })
+      const slider = (key, label, min, max, step, value) => h('label', { className: 'dsh-orb-set-ball-style-field' },
+        h('span', { className: 'dsh-orb-set-ball-style-line' },
+          h('span', null, label),
+          h('output', { className: 'dsh-orb-set-ball-style-value' }, `${Math.round(value * 100)}%`)),
+        h('input', {
+          type: 'range',
+          className: 'dsh-orb-set-ball-range',
+          'aria-label': label,
+          min,
+          max,
+          step,
+          value: Math.round(value * 100),
+          disabled,
+          onChange: (event) => {
+            delete lastCommittedRef.current[key]
+            preview({ [key]: Number(event.target.value) / 100 })
+          },
+          onPointerUp: (event) => { commit(key, min, max, event) },
+          onKeyUp: (event) => {
+            if (event && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) {
+              commit(key, min, max, event)
+            }
+          },
+          onBlur: (event) => { commit(key, min, max, event) },
+        }))
+      return card({
+        icon: 'frame',
+        title: text.ballStyleTitle,
+        description: text.ballStyleDescription,
+        body: h('div', { className: 'dsh-orb-set-ball-style' },
+          h('div', { className: 'dsh-orb-set-ball-style-group' },
+            h('span', { className: 'dsh-orb-set-ball-style-label' }, text.paletteLabel),
+            h('div', { className: 'dsh-orb-set-palette-row', role: 'group', 'aria-label': text.paletteLabel }, paletteButtons)),
+          slider('panelOpacity', text.panelOpacityLabel, 75, 100, 1, style.panelOpacity),
+          slider('fontScale', text.fontScaleLabel, 90, 120, 5, style.fontScale),
+          view.error
+            ? h('div', { className: 'dsh-orb-set-ball-style-status is-error', role: 'alert' },
+                h('span', null, text.ballStyleSaveError),
+                h('button', { type: 'button', className: 'dsh-orb-set-button dsh-orb-set-ball-retry', disabled: view.saving, onClick: () => { save(failedPatchRef.current ?? {}) } }, text.retrySave))
+            : h('div', { className: 'dsh-orb-set-ball-style-status', role: 'status' }, view.saving ? text.ballStyleSaving : text.ballStyleSaved)),
+      })
+    }
     /** 闲聊模式：把一整个人设写进某个工作区的 AGENTS.md（标记块），按目录生效。 */
     function chatModeCard(text, snap, disabled, mutate) {
       const saved = snap.chatMode && typeof snap.chatMode === 'object'
@@ -2964,6 +3160,24 @@ window.__ModuleLoader__.load({
 .dsh-orb-set-voice-mic-icon { flex: none; display: flex; color: var(--dsw-alias-state-warning-primary, #b45309); }
 .dsh-orb-set .dsh-orb-set-voice-mic-text { flex: 1; min-width: 0; margin: 0; font-size: 12px; line-height: 1.45; color: inherit; }
 
+.dsh-orb-set-ball-style { display: flex; flex-direction: column; gap: 14px; }
+.dsh-orb-set-ball-style-group { display: flex; flex-direction: column; gap: 8px; }
+.dsh-orb-set-ball-style-label { font-size: 12px; font-weight: 600; color: color-mix(in srgb, currentColor 72%, transparent); }
+.dsh-orb-set-palette-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.dsh-orb-set-palette-option { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+.dsh-orb-set-palette-option:hover:not(:disabled) { background: color-mix(in srgb, currentColor 7%, transparent); }
+.dsh-orb-set-palette-option.is-active { border-color: var(--dsh-orb-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsh-orb-accent) 24%, transparent); }
+.dsh-orb-set-palette-option:disabled { opacity: 0.55; cursor: default; }
+.dsh-orb-set-palette-swatch { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); }
+.dsh-orb-set-palette-check { color: var(--dsh-orb-accent); font-weight: 700; }
+.dsh-orb-set-ball-style-field { display: flex; flex-direction: column; gap: 5px; }
+.dsh-orb-set-ball-style-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; }
+.dsh-orb-set-ball-style-value { font-variant-numeric: tabular-nums; color: color-mix(in srgb, currentColor 68%, transparent); }
+.dsh-orb-set-ball-range { width: 100%; margin: 0; accent-color: var(--dsh-orb-accent); cursor: pointer; }
+.dsh-orb-set-ball-range:disabled { cursor: default; opacity: 0.55; }
+.dsh-orb-set-ball-style-status { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 24px; font-size: 12px; color: color-mix(in srgb, currentColor 58%, transparent); }
+.dsh-orb-set-ball-style-status.is-error { color: #b45309; }
+.dsh-orb-set-ball-retry { flex: none; padding: 3px 10px; font-size: 12px; }
 @media (max-width: 620px) {
   .dsh-orb-set-head { flex-wrap: wrap; }
   .dsh-orb-set-head-control { margin-left: 0; padding-left: 50px; }

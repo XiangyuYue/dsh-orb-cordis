@@ -17,7 +17,8 @@
     "lib"
   ],
   "scripts": {
-    "build": "tsdown"
+    "build": "tsdown",
+    "build:relay": "node relay/build.mjs"
   },
   "license": "MIT",
   "dependencies": {

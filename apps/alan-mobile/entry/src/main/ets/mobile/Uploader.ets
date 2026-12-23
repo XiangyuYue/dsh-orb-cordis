@@ -1,5 +1,7 @@
 import { http } from '@kit.NetworkKit'
+import { common } from '@kit.AbilityKit'
 import { baseUrlOf } from './Diagnose'
+import { caPathFor } from './CloudTls'
 
 /** One accepted upload as the host reports it: the prompt names this id, not the bytes. */
 export interface UploadedAttachment {
@@ -24,6 +26,7 @@ interface UploadBody {
  * file, so no encoding step is needed on either side and the host can enforce its own size cap.
  */
 export async function uploadAttachment(
+  context: common.UIAbilityContext,
   endpoint: string,
   token: string,
   data: ArrayBuffer,
@@ -32,20 +35,21 @@ export async function uploadAttachment(
 ): Promise<UploadedAttachment> {
   const request = http.createHttp()
   try {
-    const response = await request.request(
-      `${baseUrlOf(endpoint)}/upload?name=${encodeURIComponent(name)}`,
-      {
-        method: http.RequestMethod.POST,
-        header: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': mediaType
-        },
-        extraData: data,
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 15000,
-        readTimeout: 120000
-      }
-    )
+    const url = `${baseUrlOf(endpoint)}/upload?name=${encodeURIComponent(name)}`
+    const options: http.HttpRequestOptions = {
+      method: http.RequestMethod.POST,
+      header: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': mediaType
+      },
+      extraData: data,
+      expectDataType: http.HttpDataType.STRING,
+      connectTimeout: 15000,
+      readTimeout: 120000
+    }
+    const cp = caPathFor(context, url)
+    if (cp !== '') options.caPath = cp
+    const response = await request.request(url, options)
     const text = response.result as string
     const body = JSON.parse(text === '' ? '{}' : text) as UploadBody
     if (response.responseCode !== 200 || body.id === undefined) {
