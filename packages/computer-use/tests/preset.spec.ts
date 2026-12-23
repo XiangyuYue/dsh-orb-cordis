@@ -21,7 +21,7 @@ import * as PresetRoot from '../src/preset-root.ts'
 import { apply, name, PRESET_ROOT } from '../src/preset-root.ts'
 
 const GUI_TOOLS = [
-  'click', 'drag', 'hotkey', 'input_text', 'list_apps', 'long_press', 'long_wait',
+  'act_batch', 'click', 'drag', 'hotkey', 'input_text', 'list_apps', 'long_press', 'long_wait',
   'open_app', 'open_in_browser', 'open_in_finder', 'screenshot', 'scroll', 'ui_act', 'ui_tree', 'wait',
 ]
 

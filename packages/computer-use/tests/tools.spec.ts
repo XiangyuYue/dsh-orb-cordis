@@ -850,7 +850,7 @@ describe('computer-use tools', () => {
     )
     const fiber = await ctx.plugin(computerUse)
     expect(ctx.tools.getAll().map(schema => schema.name).sort()).toEqual([
-      'click', 'drag', 'hotkey', 'input_text', 'long_press',
+      'act_batch', 'click', 'drag', 'hotkey', 'input_text', 'long_press',
       'open_app', 'screenshot', 'scroll', 'ui_act', 'ui_tree', 'wait',
     ])
     expect(ctx.tools.getAll().map(schema => schema.name)).not.toContain('code_agent')
@@ -887,7 +887,7 @@ describe('computer-use tools', () => {
     ]))
     apply(host, { postActionWaitMs: 0 })
     expect(host.tools.getAll().map(schema => schema.name).sort()).toEqual([
-      'click', 'drag', 'hotkey', 'input_text', 'long_press',
+      'act_batch', 'click', 'drag', 'hotkey', 'input_text', 'long_press',
       'open_app', 'screenshot', 'scroll', 'ui_act', 'ui_tree', 'wait',
     ])
     expect(host.tools.getAll().map(schema => schema.name)).not.toContain('code_agent')

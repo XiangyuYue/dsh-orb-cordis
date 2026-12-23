@@ -423,6 +423,19 @@ function main() {
     document.body.style.setProperty('--ball-font-scale', String(ballStyle.fontScale))
   }
 
+  /** Brief box-shadow breath when 阿岚 says a watch-along line; never moves or resizes the ball. */
+  let ballRemarkTimer
+  function pulseBallForRemark(remark) {
+    if (remark === null || typeof remark !== 'object' || typeof remark.text !== 'string' || remark.text.trim() === '') return
+    if (ball === null) return
+    ball.classList.remove('ball-remark-active')
+    // Restart the CSS animation when a second line arrives during the first breath.
+    void ball.offsetWidth
+    ball.classList.add('ball-remark-active')
+    clearTimeout(ballRemarkTimer)
+    ballRemarkTimer = setTimeout(() => { ball.classList.remove('ball-remark-active') }, 1600)
+  }
+
   /**
    * Re-apply every static label. Called at startup and on locale changes;
    * dynamic regions (permission, history, question, TCC gate, transcript) are
@@ -3453,6 +3466,8 @@ function main() {
     })
   }
   api.onBallStyle?.((next) => { applyBallStyle(next) })
+  api.onWatchRemark?.((remark) => { pulseBallForRemark(remark) })
+  api.onOpenChat?.(() => { void setExpanded(true) })
   transcript.addEventListener('click', (event) => {
     const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null
     if (anchor === null) return

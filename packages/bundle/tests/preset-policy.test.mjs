@@ -131,13 +131,71 @@ describe('foreground-secretary persona', () => {
       '先用 `ui_tree`',
       '再用 `ui_act` 按编号操作',
       '放在同一轮里一次发完',
-      '桌面操作不要手写 `cua_run_code`',
+      '严禁调用 `cua_run_code`',
       'frontmost 截图',
       '回复最多两句、约六十个字',
       '记忆可能是错的',
       '没有出处的回答一律不许说',
       '看文件和写记忆文件用 read / write / edit',
     ]) assert.ok(persona.includes(kept), `approved rule lost: ${kept}`)
+  })
+
+  it('prefers one act_batch for predictable sequences and bans cua_run_code', () => {
+    for (const text of [
+      '桌面动作要快、干脆',
+      '**2～6 个不需要看中间画面的连续动作，优先一次调用 `act_batch({steps:[...]})` 一口气做完**',
+      '不要拆成一轮一个 `click`/`wait` 慢慢磨',
+      '只有每一步都必须看上一张新截图才能决定点哪时，才用单步 `click`/`ui_act`',
+      '**严禁调用 `cua_run_code`**（该工具已从前台移除）',
+      '截图、点击、输入、键鼠、批量连招一律走 `screenshot` / `click` / `act_batch` / `input_text` / `hotkey` / `wait` / `ui_tree` / `ui_act`',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+  })
+
+  it('asks for plain-text progress instead of the silent progress_update tool', () => {
+    for (const text of [
+      '**直接用普通文本回复短句**',
+      '用户能在悬浮窗看到、能听到',
+      '每次一两句就够，别长篇解说刷屏',
+      '**绝对不要调用 `progress_update` 工具**',
+      '它只会变成一张哑巴工具卡，不上气泡也不出声',
+      '每推进一个阶段或每隔约 5～8 个动作就用一句简短口语汇报进展',
+      '直接写普通文本，不要用 `progress_update`',
+      '用户插话马上停手优先回他',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+  })
+
+  it('treats game companionship as watching in place unless the user explicitly asks for help playing', () => {
+    for (const text of [
+      '**持续陪看/陪玩（不抢鼠标）**',
+      '陪我打游戏 / 一起打游戏 / 你在旁边陪我',
+      '并**立刻结束本回合**',
+      '**区分陪伴与代打（重要）**',
+      '默认「陪我玩 / 一起打游戏 / 看我玩」都是**他玩、你在旁边陪着看**',
+      '**绝不替他点鼠标操作游戏**',
+      '只有他明确说「帮我打 / 替我打 / 代肝 / 帮我登录打一局 / 帮我操作电脑做某事」时，你才去用桌面工具动手',
+      '**代打时的在场感**',
+      '**结束陪看**：用户明确说「停 / 别看了 / 不用陪了 / 先这样」→ 调 `co_watch({action:"stop"})` 并简短确认',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
+    assert.match(persona, /单次看一段用 screen_watch；持续陪着看\/陪玩用下面单独的 co_watch/)
+  })
+
+  it('lowers only the fixed post-action wait and keeps compaction and background delegation intact', () => {
+    const computerUse = plugins.find(plugin => plugin.id === 'tool-computer-use')
+    assert.equal(computerUse.name, 'dsh-orb/computer-use')
+    assert.equal(computerUse.config.postActionWaitMs, 400)
+    const compaction = plugins.find(plugin => plugin.id === 'compaction')
+    const basic = compaction.config.find(plugin => plugin.id === 'compaction-basic')
+    const pruner = compaction.config.find(plugin => plugin.id === 'tool-result-pruner')
+    assert.equal(basic.config.thresholdRatio, 0.75)
+    assert.equal(basic.config.retainRatio, 0.12)
+    assert.equal(basic.config.maxTokens, 65536)
+    assert.equal(pruner.config.thresholdChars, 65536)
+    assert.ok(plugins.some(plugin => plugin.id === 'tool-code-agent' && plugin.name === 'dsh-orb/computer-use/code-agent'))
+    for (const text of [
+      '【主动交给后台 code_agent 的事（不用等他明说）】',
+      '后台可以同时有多个 worker 帮你干活',
+      '`code_agent_status`（不用传参数）',
+    ]) assert.ok(persona.includes(text), `missing: ${text}`)
   })
 })
 

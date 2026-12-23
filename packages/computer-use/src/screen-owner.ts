@@ -48,6 +48,7 @@ interface ScreenOwnerState {
 const DESKTOP_TOOLS: ReadonlySet<string> = new Set([
   // Preset GUI tools (see applyComputerUse).
   'click',
+  'act_batch',
   'input_text',
   'scroll',
   'hotkey',

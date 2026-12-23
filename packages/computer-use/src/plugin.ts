@@ -18,7 +18,7 @@ declare module '@deepseek-ai/dsh-llm' {
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type { Session } from '@deepseek-ai/dsh-session'
-import type { CapturedScreen, ClickButton, DesktopBackend, DesktopForeground } from './backend.ts'
+import type { CapturedScreen, ClickButton, DesktopBackend, DesktopForeground, ScreenInfo } from './backend.ts'
 import type { ResolvedComputerUseConfig } from './config.ts'
 import {
   boundsStillMatch,
@@ -64,7 +64,8 @@ import { pairScreenshotFiles, writeDesktopScreenshots } from './screenshot.ts'
 import { delay } from './wait.ts'
 import { LONG_WAIT_SECONDS, WAIT_SECONDS, requireLongWaitSeconds } from './wait-args.ts'
 import { registerUiaTools } from './uia-tools.ts'
-import { installToolAllowlist } from './tool-allowlist.ts'
+import { installToolAllowlist, isRestrictedOrbPreset } from './tool-allowlist.ts'
+import { parseBatchSteps, type BatchStep } from './batch-actions.ts'
 
 import type {} from './overlay-guard.ts'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -268,6 +269,94 @@ function clickResultText(value: {
     ? ''
     : `, modifiers ${value.modifiers.join(', ')}`
   return `Clicked screen ${String(value.screenIndex)} at [${value.position.join(', ')}] (${value.button}, count ${String(value.count)}${mods}). ${coordinatesRemain(value)}`
+}
+
+function foregroundIdentity(foreground: DesktopForeground): string {
+  return [foreground.appName, foreground.windowTitle ?? '', foreground.finderFolder ?? ''].join('\u0000')
+}
+
+function describeForeground(foreground: DesktopForeground | undefined): string {
+  if (foreground === undefined) return 'unknown'
+  const title = foreground.windowTitle === undefined || foreground.windowTitle === '' ? '' : ` — ${foreground.windowTitle}`
+  return `${foreground.appName}${title}`
+}
+
+/**
+ * Execute one already-validated batch sub-step against the desktop backend. Mirrors the exact
+ * input mapping of the matching single-step tool (same coordinate conversion via hidPosition).
+ */
+async function runBatchStep(
+  backend: DesktopBackend,
+  exec: ToolExecution,
+  screens: readonly ScreenInfo[],
+  step: BatchStep,
+): Promise<string> {
+  switch (step.action) {
+    case 'click': {
+      const screen = requireScreen(screens, step.screenIndex!)
+      const position = validatedPosition(exec, step.position!)
+      const button: ClickButton = step.button ?? 'left'
+      const count: 1 | 2 = step.count ?? 1
+      const modifiers = requireClickModifiers(step.modifiers)
+      await backend.click({
+        screen,
+        position: hidPosition(exec, position),
+        button,
+        count,
+        ...modifiers === undefined ? {} : { modifiers },
+      }, exec.signal)
+      return `click [${position.join(', ')}] (${button}${count === 2 ? ' ×2' : ''})`
+    }
+    case 'input_text': {
+      const screen = requireScreen(screens, step.screenIndex!)
+      const position = validatedPosition(exec, step.position!)
+      await backend.typeText({
+        screen,
+        position: hidPosition(exec, position),
+        text: step.text ?? '',
+        replace: step.replace ?? false,
+        submit: step.submit ?? false,
+      }, exec.signal)
+      return `input_text [${position.join(', ')}] (${String((step.text ?? '').length)} chars)`
+    }
+    case 'hotkey': {
+      const observed = lastObservedWindow(sessionOf(exec))
+      await backend.hotkey({
+        keys: step.keys ?? [],
+        ...observed === undefined ? {} : observed,
+      }, exec.signal)
+      return `hotkey [${(step.keys ?? []).join(', ')}]`
+    }
+    case 'scroll': {
+      const screen = requireScreen(screens, step.screenIndex!)
+      const position = validatedPosition(exec, step.position!)
+      await backend.scroll({
+        screen,
+        position: hidPosition(exec, position),
+        direction: step.direction ?? 'down',
+        scrollLevel: step.scrollLevel ?? 1,
+      }, exec.signal)
+      return `scroll ${step.direction ?? 'down'} [${position.join(', ')}] (level ${String(step.scrollLevel ?? 1)})`
+    }
+    case 'drag': {
+      const startScreen = requireScreen(screens, step.startScreenIndex!)
+      const endScreen = requireScreen(screens, step.endScreenIndex!)
+      const startPosition = validatedPosition(exec, step.startPosition!)
+      const endPosition = validatedPosition(exec, step.endPosition!)
+      await backend.drag({
+        startScreen,
+        startPosition: hidPosition(exec, startPosition),
+        endScreen,
+        endPosition: hidPosition(exec, endPosition),
+      }, exec.signal)
+      return `drag [${startPosition.join(', ')}] → [${endPosition.join(', ')}]`
+    }
+    case 'wait': {
+      const seconds = step.waitSeconds ?? 1
+      await delay(seconds * 1000, exec.signal)
+      return `wait ${String(seconds)}s`
+    }
+  }
 }
 
 /**
@@ -1251,5 +1340,168 @@ export function applyComputerUse(
   // The ball's request was carrying every globally registered tool (~195 entries, ~55k tokens:
   // MCP reverse-engineering, image/video providers, connectors, …). Restrict ball agents to the
   // preset's own tools plus the handful of host tools the persona actually uses.
+
+  ctx.tools.register(defineTool({
+    name: 'act_batch',
+    description:
+      '一次连续执行 1–10 个可预判的桌面动作（click/input_text/hotkey/scroll/drag/wait），中间不拍截图、只在全部做完后返回一张最新截图和前台窗口信息。'
+      + '适合连招、连续点击、填表、确认跳转；需要看中间结果再决定的步骤请拆到下一批。'
+      + '子步骤字段沿用单步工具名（click: screen_index/position/button/count/modifiers；input_text: screen_index/position/text/replace/submit；hotkey: keys；scroll: screen_index/position/direction/scroll_level；drag: start_screen_index/start_position/end_screen_index/end_position；wait: wait_seconds，默认 1 秒、最多 30 秒）。'
+      + '每步之后默认停 120ms，可用 delay_ms 覆盖（0–2000）；verify_foreground 默认 true，发现前台窗口变成别的应用/标题就立刻刹车；settle_ms 是最后截图前的等待，默认 postActionWaitMs。',
+    parameters: {
+      steps: {
+        type: 'array',
+        required: true,
+        description: '1–10 个按顺序执行的子步骤；每个子步骤必有 action，其余字段按 action 取用。',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            action: { type: 'string', required: true, enum: ['click', 'input_text', 'hotkey', 'scroll', 'drag', 'wait'], description: '子步骤动作。' },
+            screen_index: { type: 'integer', description: 'click/input_text/scroll 的目标屏幕索引，0 为当前截图。' },
+            position: { type: 'array', items: { type: 'number' }, description: 'click/input_text/scroll 的 [x, y]，坐标约定与单步工具一致（0–1000 或像素模式）。' },
+            button: { type: 'string', enum: ['left', 'right'], description: 'click 的鼠标键，默认 left。' },
+            count: { type: 'integer', enum: [1, 2], description: 'click 次数，1 或 2，默认 1。' },
+            modifiers: { type: 'array', items: { type: 'string' }, description: 'click 时按住的修饰键，如 ["shift"]。' },
+            text: { type: 'string', description: 'input_text 要输入的文字。' },
+            replace: { type: 'boolean', description: 'input_text 是否先全选替换，默认 false。' },
+            submit: { type: 'boolean', description: 'input_text 后是否回车，默认 false。' },
+            keys: { type: 'array', items: { type: 'string' }, description: 'hotkey 的按键序列，如 ["ctrl", "a"]。' },
+            direction: { type: 'string', enum: ['up', 'down'], description: 'scroll 方向。' },
+            scroll_level: { type: 'integer', description: 'scroll 幅度，1–10。' },
+            start_screen_index: { type: 'integer', description: 'drag 起点屏幕索引。' },
+            start_position: { type: 'array', items: { type: 'number' }, description: 'drag 起点 [x, y]。' },
+            end_screen_index: { type: 'integer', description: 'drag 终点屏幕索引。' },
+            end_position: { type: 'array', items: { type: 'number' }, description: 'drag 终点 [x, y]。' },
+            wait_seconds: { type: 'number', description: 'wait 子步骤的秒数，0–30，默认 1。' },
+            duration_seconds: { type: 'number', description: 'wait 子步骤的秒数别名（同 wait_seconds）。' },
+            delay_ms: { type: 'integer', description: '该子步骤后到下一步之间的停顿毫秒，0–2000，默认 120。' },
+          },
+        },
+      },
+      settle_ms: { type: 'integer', description: '最后截图前的等待毫秒，默认 config.postActionWaitMs。' },
+      verify_foreground: { type: 'boolean', default: true, description: '子步骤之间轻量检查前台应用/窗口标题是否仍与批前一致，默认 true。' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          executed: { type: 'integer', required: true },
+          total: { type: 'integer', required: true },
+          elapsedMs: { type: 'integer', required: true },
+          ok: { type: 'boolean', required: true },
+          stoppedAtStep: { type: 'integer' },
+          stopReason: { type: 'string' },
+          stepResults: { type: 'array', required: true, items: { type: 'string' } },
+          ...COORDINATE_FIELDS,
+          screens: SCREENS_FIELD,
+          foreground: FOREGROUND_FIELD,
+        },
+      },
+      render: (_args, value) => {
+        const head = `Executed ${String(value.executed)}/${String(value.total)} steps in ${String(value.elapsedMs)}ms`
+        const stop = value.stoppedAtStep === undefined
+          ? ''
+          : `; stopped at step ${String(value.stoppedAtStep)}: ${value.stopReason ?? 'stopped'}`
+        const body = [head + stop, ...value.stepResults].join('\n')
+        return resultBlocks(
+          body.length > 1100 ? `${body.slice(0, 1100)}…` : body,
+          value.screens,
+          value.foreground,
+          value,
+        )
+      },
+    },
+    isConcurrencySafe: () => false,
+    presentCall: args => genericExecute('Batch actions', {
+      actions: (Array.isArray(args.steps) ? args.steps : []).map(step => (step as { action?: unknown } | null)?.action),
+    }),
+    async execute(args, exec) {
+      await assertImageCapableRoute(ctx, exec)
+      const steps = parseBatchSteps(args.steps)
+      // Validate every coordinate-bearing position and key chord up front, so a malformed late
+      // sub-step rejects the whole batch before the first click is posted.
+      for (const step of steps) {
+        if (step.position !== undefined) validatedPosition(exec, step.position)
+        if (step.startPosition !== undefined) validatedPosition(exec, step.startPosition)
+        if (step.endPosition !== undefined) validatedPosition(exec, step.endPosition)
+        if (step.modifiers !== undefined) requireClickModifiers(step.modifiers)
+        if (step.keys !== undefined) assertAllowedHotkey(step.keys)
+      }
+      const rawSettle: unknown = args.settle_ms
+      const settleMs = typeof rawSettle !== 'number' || !Number.isFinite(rawSettle)
+        ? config.postActionWaitMs
+        : Math.min(10_000, Math.max(0, Math.round(rawSettle)))
+      const verifyForeground = args.verify_foreground !== false
+      const session = sessionOf(exec)
+      return guiTurn(backend, exec, async () => {
+        const startedAt = Date.now()
+        const screens = await backend.listScreens(exec.signal)
+        // Lightweight identity snapshot: the foreground appName plus its window title. A popup,
+        // crash dialog, or a different app taking focus changes this and stops the blind tail.
+        const initialForeground = verifyForeground ? compactForeground(await backend.inspectForeground(exec.signal)) : undefined
+        const results: string[] = []
+        let executed = 0
+        let stoppedAtStep: number | undefined
+        let stopReason: string | undefined
+        for (let index = 0; index < steps.length; index += 1) {
+          const step = steps[index]!
+          const stepNo = index + 1
+          exec.signal.throwIfAborted()
+          let summary: string
+          try {
+            summary = await runBatchStep(backend, exec, screens, step)
+          } catch (caught: unknown) {
+            if (exec.signal.aborted || (caught instanceof Error && caught.name === 'AbortError')) throw caught
+            stoppedAtStep = stepNo
+            const message = caught instanceof Error ? caught.message : String(caught)
+            stopReason = `${step.action} failed: ${message}`
+            results.push(`${String(stepNo)}. ${step.action} failed`)
+            break
+          }
+          executed = stepNo
+          results.push(`${String(stepNo)}. ${summary}`)
+          if (verifyForeground && stepNo < steps.length) {
+            let current: DesktopForeground | undefined
+            try {
+              current = compactForeground(await backend.inspectForeground(exec.signal))
+            } catch (caught: unknown) {
+              if (exec.signal.aborted || (caught instanceof Error && caught.name === 'AbortError')) throw caught
+            }
+            if (current === undefined || foregroundIdentity(current) !== foregroundIdentity(initialForeground ?? { appName: '' })) {
+              stoppedAtStep = stepNo + 1
+              stopReason = `foreground changed after step ${String(stepNo)}: expected ${describeForeground(initialForeground)} but saw ${current === undefined ? 'unreadable foreground' : describeForeground(current)}`
+              break
+            }
+          }
+          if (stepNo < steps.length) await delay(step.delayMs, exec.signal)
+        }
+        // One final observation for the whole batch: no intermediate captures or attachments.
+        const observation = await recapture(ctx, backend, exec, settleMs)
+        return {
+          executed,
+          total: steps.length,
+          elapsedMs: Date.now() - startedAt,
+          ok: stoppedAtStep === undefined,
+          ...stoppedAtStep === undefined ? {} : { stoppedAtStep, stopReason: stopReason ?? 'stopped' },
+          stepResults: results,
+          ...observedFields(session, observation),
+        }
+      })
+    },
+  }))
+
   installToolAllowlist(ctx)
+  // Hard stop behind the presentation mask: `cua_run_code` is the official CUA program entry and
+  // is not a desktop executor in this preset. Even if a provider re-exposes it, a ball/observer
+  // call is refused instantly instead of burning a long CODE_RUN.
+  ctx.tools.guard((exec) => {
+    if (exec.name !== 'cua_run_code' && exec.name !== 'progress_update') return undefined
+    const agent = exec.agent
+    if (agent === undefined || !isRestrictedOrbPreset(presetOf(agent))) return undefined
+    return exec.name === 'cua_run_code'
+      ? 'cua_run_code is disabled for the orb foreground: use ui_tree/ui_act or click/act_batch/hotkey/input_text/screenshot instead.'
+      : 'progress_update is disabled for the orb foreground: write short progress as ordinary plain-text speech instead.'
+  })
 }

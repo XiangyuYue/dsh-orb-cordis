@@ -159,6 +159,20 @@ contextBridge.exposeInMainWorld('dshOrb', {
   onBallStyle(callback) {
     ipcRenderer.on('orb:ball-style', (_event, style) => callback(style))
   },
+  // Watch-along subtitle: invalid callbacks are ignored and subscribers can unsubscribe.
+  onWatchRemark(callback) {
+    if (typeof callback !== 'function') return () => {}
+    const listener = (_event, remark) => callback(remark)
+    ipcRenderer.on('orb:watch-remark', listener)
+    return () => { ipcRenderer.removeListener('orb:watch-remark', listener) }
+  },
+  /** The subtitle bubble asks the shell to open the chat panel without taking focus. */
+  onOpenChat(callback) {
+    if (typeof callback !== 'function') return () => {}
+    const listener = () => callback()
+    ipcRenderer.on('orb:open-chat', listener)
+    return () => { ipcRenderer.removeListener('orb:open-chat', listener) }
+  },
   onPin(callback) {
     ipcRenderer.on('orb:pin', () => callback())
   },

@@ -1,0 +1,52 @@
+:root { color-scheme: light; }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+body { font-family: 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif; user-select: none; -webkit-user-select: none; }
+
+/* Only this bubble exists in its own transparent window; the ball window geometry is never touched. */
+.remark {
+  position: fixed;
+  left: 50%;
+  bottom: 10px;
+  box-sizing: border-box;
+  max-width: 240px;
+  padding: 8px 11px;
+  border: 1px solid rgba(31, 35, 40, 0.12);
+  border-radius: 12px;
+  background: #ffffff;
+  color: #1f2328;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16), 0 1px 3px rgba(15, 23, 42, 0.10);
+  opacity: 0;
+  transform: translateX(-50%) translateY(6px) scale(0.98);
+  transform-origin: 50% 100%;
+  pointer-events: none;
+  cursor: pointer;
+  transition: opacity 180ms ease, transform 180ms ease;
+  will-change: opacity, transform;
+}
+
+.remark.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.remark-text {
+  margin: 0;
+  padding: 0;
+  max-width: 218px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remark { transition: none; }
+}

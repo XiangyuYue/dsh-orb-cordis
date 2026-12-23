@@ -1623,13 +1623,13 @@ describe('ball control socket', { concurrency: 1 }, () => {
       assert.equal(texts.get('b:1:1:0'), '嗯')
       assert.equal(texts.get('b:1:1:1'), '好了')
       assert.equal(texts.get('tool:call-x') !== undefined, true)
-      // Only the turn's last message is the final answer: a folded turn keeps just it visible.
+      // Final answers and tool-call commentary stay visible; tool cards remain collapsed.
       const lastOf = (key: string) => client.messages.filter((message) => (
         message.type === 'block' && keyOf(message) === key
       )).at(-1) as Record<string, unknown>
       assert.equal(lastOf('b:1:1:0').response, true)
       assert.equal(lastOf('b:1:1:1').response, true)
-      assert.equal(lastOf('b:1:0:1').response, undefined)
+      assert.equal(lastOf('b:1:0:1').response, true)
       assert.equal(lastOf('tool:call-x').response, undefined)
     } finally {
       harness.releasePrompt()

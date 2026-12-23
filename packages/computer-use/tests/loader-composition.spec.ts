@@ -110,7 +110,7 @@ describe('computer-use real Loader composition', () => {
     ]))
 
     expect(ctx.tools.getAll().map(schema => schema.name).sort()).toEqual([
-      'click', 'drag', 'hotkey', 'input_text', 'long_press',
+      'act_batch', 'click', 'drag', 'hotkey', 'input_text', 'long_press',
       'open_app', 'screenshot', 'scroll', 'wait',
     ])
     const owner = agent(ctx)

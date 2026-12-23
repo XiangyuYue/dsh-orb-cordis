@@ -14,6 +14,7 @@ import { AGENT_STRIP_WIDTH, FloatingPlacement, diagLog, initialWindowBounds } fr
 import { contextMenuTemplate } from './menu.ts'
 import { attachOverlays, denyWindowPermissions } from './overlays.ts'
 import { type MenuCatalog, type MenuSelection } from './model-menu.ts'
+import { readWatchRemarkText, recentWatchRemark, type WatchRemark } from './watch-remark.ts'
 
 const socketAddress = process.env.DSH_ORB_SOCKET ?? ''
 const token = process.env.DSH_ORB_TOKEN ?? ''
@@ -88,6 +89,8 @@ let tccWait: ((status: unknown) => void) | undefined
 let overlays: {
   appearance(payload: { dark: boolean; locale: 'zh' | 'en' }): void
   deliver(message: unknown): boolean
+  watchRemark(remark: WatchRemark): void
+  hideRemark(): void
   chromeWindows(): readonly (NativeHandleWindow | undefined)[]
 } | undefined
 let placement: FloatingPlacement | undefined
@@ -105,6 +108,8 @@ let lastPinned: boolean | undefined
 let lastMicState: boolean | undefined
 /** Last ball appearance from the host: replayed to a reloaded page like the mic state. */
 let lastBallStyle: BallStyle | undefined
+/** Last watch-along line, with helper receipt time; replayed to a reloaded ball page for 15s. */
+let lastWatchRemark: WatchRemark | undefined
 
 const MAX_ATTACHMENT_COUNT = 9
 const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
@@ -169,6 +174,11 @@ void app.whenReady().then(async () => {
       if (lastAgentItems.length > 0) win.webContents.send('orb:agents', lastAgentItems)
       if (lastMicState !== undefined) win.webContents.send('orb:mic-state', lastMicState)
       if (lastBallStyle !== undefined) win.webContents.send('orb:ball-style', lastBallStyle)
+      const freshRemark = recentWatchRemark(lastWatchRemark, Date.now())
+      if (freshRemark !== undefined) {
+        win.webContents.send('orb:watch-remark', freshRemark)
+        overlays?.watchRemark(freshRemark)
+      }
     }
   })
   // OS scheme flips ride through while the theme preference is `system`.
@@ -182,7 +192,10 @@ ipcMain.handle('orb:expand', (event, expanded) => {
   if (!fromBall(event) || !placement || typeof expanded !== 'boolean') {
     return { expanded: false, horizontal: 'left', vertical: 'up', docked: undefined, strip: 0 }
   }
-  return placement.setExpanded(expanded)
+  const state = placement.setExpanded(expanded)
+  // The panel's transcript carries live lines itself; do not leave the bubble floating over it.
+  if (expanded) overlays?.hideRemark()
+  return state
 })
 
 /**
@@ -822,6 +835,15 @@ function deliver(message: unknown): void {
     if (style === undefined) return
     lastBallStyle = style
     win.webContents.send('orb:ball-style', style)
+    return
+  }
+  if (record.type === 'watch-remark') {
+    const text = readWatchRemarkText((record as { text?: unknown }).text)
+    if (text === undefined) return
+    const remark: WatchRemark = { text, at: Date.now() }
+    lastWatchRemark = remark
+    win.webContents.send('orb:watch-remark', remark)
+    overlays?.watchRemark(remark)
     return
   }
   if (record.type === 'chrome') {

@@ -98,11 +98,24 @@ function fixture(overrides: {
 }
 
 describe('co-watch observation parser', () => {
-  it('requires a real screen_watch call and a strict final marker', () => {
+  it('requires a real screen_watch call, tolerates presentation wrappers, and truncates long SAY', () => {
     assert.deepEqual(parseCoWatchObservation(output('SAY: 这一幕有点意思')), { kind: 'say', text: '这一幕有点意思' })
     assert.deepEqual(parseCoWatchObservation(output('SILENT')), { kind: 'silent' })
     assert.deepEqual(parseCoWatchObservation(output('SAY: 没有看屏', false)), { kind: 'invalid' })
-    assert.deepEqual(parseCoWatchObservation(output('普通回复')), { kind: 'invalid' })
+    // A short plain spoken line without the marker is accepted when the watch happened.
+    assert.deepEqual(parseCoWatchObservation(output('普通回复')), { kind: 'say', text: '普通回复' })
+    // Presentation noise around SILENT must not cost a whole inspection.
+    for (const variant of ['**SILENT**', '"silent."', '「SILENT」', '\u0060\u0060\u0060\nSILENT\n\u0060\u0060\u0060']) {
+      assert.deepEqual(parseCoWatchObservation(output(variant)), { kind: 'silent' })
+    }
+    // SAY is unwrapped and an overlong line is truncated instead of discarded.
+    const long = '哈'.repeat(160)
+    const parsed = parseCoWatchObservation(output('**SAY:** ' + long))
+    assert.equal(parsed.kind, 'say')
+    assert.ok(parsed.kind === 'say' && parsed.text.length > 0 && parsed.text.length <= 140)
+    // A malformed marker or prose longer than a remark is invalid.
+    assert.deepEqual(parseCoWatchObservation(output('SAY:')), { kind: 'invalid' })
+    assert.deepEqual(parseCoWatchObservation(output('这是一段超过四十五个字的普通描述'.repeat(3))), { kind: 'invalid' })
   })
 })
 

@@ -9,6 +9,12 @@ import { fileURLToPath } from 'node:url'
 import type { NativeHandleWindow } from './chrome-windows.ts'
 import { createAgentCloak, scheduleCloakAck } from './cloak.ts'
 import {
+  recentWatchRemark,
+  WATCH_REMARK_WINDOW,
+  watchRemarkWindowBounds,
+  type WatchRemark,
+} from './watch-remark.ts'
+import {
   observationFrameCssScript,
   observationFramePlacement,
   pointInRect,
@@ -38,17 +44,29 @@ export function denyWindowPermissions(created: BrowserWindow): void {
 export async function attachOverlays(deps: OverlayDeps): Promise<{
   appearance(payload: OverlayAppearance): void
   deliver(message: unknown): boolean
-  /** Toolbar and observation frame, for the host's capture exclusion list. */
+  /** Ball-side watch-along subtitle window (never changes the ball window's bounds). */
+  watchRemark(remark: WatchRemark): void
+  hideRemark(): void
+  /** Toolbar, observation frame and remark bubble, for the host's capture exclusion list. */
   chromeWindows(): readonly (NativeHandleWindow | undefined)[]
 }> {
   const preload = fileURLToPath(new URL('../selection-preload.cjs', import.meta.url))
   const toolbar = openToolbar(preload)
   const frame = openFrame()
+  const remark = openRemark()
   let barOrigin = { x: 0, y: 0 }
   let language: 'zh' | 'en' = 'zh'
+  let lastRemark: WatchRemark | undefined
 
   toolbar.webContents.on('did-finish-load', () => {
     toolbar.webContents.send('orb:selection-state', { language })
+  })
+
+  // A reloaded bubble page still gets the last line while it is fresh; the main
+  // window's did-finish-load replay is separate so both windows recover independently.
+  remark.webContents.on('did-finish-load', () => {
+    const fresh = recentWatchRemark(lastRemark, Date.now())
+    if (fresh !== undefined && !remark.isDestroyed()) remark.webContents.send('orb:watch-remark', fresh)
   })
 
   ipcMain.handle('orb:selection-size', (event, size) => {
@@ -77,6 +95,7 @@ export async function attachOverlays(deps: OverlayDeps): Promise<{
   await Promise.all([
     toolbar.loadFile(fileURLToPath(new URL('../assets/selection-toolbar.html', import.meta.url))),
     frame.loadFile(fileURLToPath(new URL('../assets/observation-frame.html', import.meta.url))),
+    remark.loadFile(fileURLToPath(new URL('../assets/watch-remark.html', import.meta.url))),
   ])
 
   function ack(id: unknown): void {
@@ -86,6 +105,65 @@ export async function attachOverlays(deps: OverlayDeps): Promise<{
   function hideToolbar(): void {
     if (!toolbar.isDestroyed() && toolbar.isVisible()) toolbar.hide()
   }
+
+  function hideRemark(): void {
+    if (remark.isDestroyed()) return
+    remark.webContents.send('orb:watch-remark-hide')
+    if (remark.isVisible()) remark.hide()
+    remark.setIgnoreMouseEvents(true, { forward: true })
+  }
+
+  function showRemark(next: WatchRemark): void {
+    lastRemark = next
+    if (remark.isDestroyed()) return
+    const ball = deps.ball()
+    if (!ball || ball.isDestroyed()) return
+    const bounds = ball.getBounds()
+    // The collapsed ball window is 96x96 and must keep that geometry. When the
+    // panel is expanded (344x444+) the transcript already carries the line, and
+    // a bubble above the ball would sit on top of the panel: only show it beside
+    // the bare ball.
+    if (bounds.width > COLLAPSED_BALL_MAX || bounds.height > COLLAPSED_BALL_MAX) {
+      hideRemark()
+      return
+    }
+    const display = screen.getDisplayNearestPoint({
+      x: Math.round(bounds.x + bounds.width / 2),
+      y: Math.round(bounds.y + bounds.height / 2),
+    })
+    remark.setBounds(watchRemarkWindowBounds(bounds, {
+      x: display.workArea.x,
+      y: display.workArea.y,
+      width: display.workArea.width,
+      height: display.workArea.height,
+    }))
+    remark.setAlwaysOnTop(true, 'screen-saver')
+    remark.webContents.send('orb:watch-remark', next)
+    remark.showInactive()
+  }
+
+  ipcMain.on('orb:remark-hover', (event, active) => {
+    if (!fromRemark(event, remark)) return
+    // Click-through by default so games and video keep every click. Only while
+    // the pointer rests on the visible bubble does this tiny window take input.
+    remark.setIgnoreMouseEvents(active !== true, { forward: true })
+  })
+
+  ipcMain.on('orb:remark-dismiss', (event) => {
+    if (!fromRemark(event, remark)) return
+    hideRemark()
+  })
+
+  ipcMain.on('orb:remark-open', (event) => {
+    if (!fromRemark(event, remark)) return
+    hideRemark()
+    const ball = deps.ball()
+    if (!ball || ball.isDestroyed()) return
+    // Same as clicking the ball without a focus grab: shell.js expands the panel
+    // through orb:expand, which keeps/changes only the existing ball geometry.
+    ball.webContents.send('orb:open-chat')
+    ball.showInactive()
+  })
 
   /**
    * The refcounted cloak from ./cloak.ts. Chrome windows rest captureable; each
@@ -97,6 +175,7 @@ export async function attachOverlays(deps: OverlayDeps): Promise<{
     [
       { window: () => deps.ball(), resting: false },
       { window: () => toolbar, resting: false },
+      { window: () => remark, resting: false },
       { window: () => frame, resting: process.platform === 'win32' },
     ],
     () => deps.ball(),
@@ -114,8 +193,14 @@ export async function attachOverlays(deps: OverlayDeps): Promise<{
     appearance(payload: OverlayAppearance): void {
       if (!toolbar.isDestroyed()) toolbar.webContents.send('orb:appearance', payload)
     },
+    watchRemark(next: WatchRemark): void {
+      showRemark(next)
+    },
+    hideRemark(): void {
+      hideRemark()
+    },
     chromeWindows(): readonly (NativeHandleWindow | undefined)[] {
-      return [toolbar, frame]
+      return [toolbar, frame, remark]
     },
     deliver(message: unknown): boolean {
       if (typeof message !== 'object' || message === null) return false
@@ -259,6 +344,12 @@ function readRect(value: unknown): OverlayRect | undefined {
   return { x: record.x, y: record.y, width: record.width, height: record.height }
 }
 
+function fromRemark(event: unknown, remark: BrowserWindow): boolean {
+  if (remark.isDestroyed()) return false
+  const sender = (event as { sender?: BrowserWindow['webContents'] }).sender
+  return sender === remark.webContents
+}
+
 function fromToolbar(event: unknown, toolbar: BrowserWindow): boolean {
   if (toolbar.isDestroyed()) return false
   const sender = (event as { sender?: BrowserWindow['webContents'] }).sender
@@ -301,6 +392,41 @@ function openToolbar(preload: string): BrowserWindow {
   })
   protect(created, 'screen-saver')
   denyWindowPermissions(created)
+  return created
+}
+
+/** Largest window the ball's collapsed geometry may have (96 plus DPI read-back slop). */
+const COLLAPSED_BALL_MAX = 104
+
+function openRemark(): BrowserWindow {
+  const created = new BrowserWindow({
+    width: WATCH_REMARK_WINDOW.width,
+    height: WATCH_REMARK_WINDOW.height,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    roundedCorners: false,
+    ...process.platform === 'darwin' ? { type: 'panel' as const } : {},
+    webPreferences: {
+      preload: fileURLToPath(new URL('../assets/watch-remark-preload.cjs', import.meta.url)),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  })
+  protect(created, 'screen-saver')
+  denyWindowPermissions(created)
+  created.setIgnoreMouseEvents(true, { forward: true })
   return created
 }
 

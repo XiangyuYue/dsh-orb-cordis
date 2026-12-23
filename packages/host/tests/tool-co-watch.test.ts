@@ -13,7 +13,9 @@ describe('co_watch tool', () => {
       coWatchStatus: () => { calls.push('status'); return status },
     }) as unknown as { name: string, execute(args: { action: string }): Promise<Record<string, unknown>> }
     assert.equal(tool.name, 'co_watch')
-    assert.match(String((await tool.execute({ action: 'start' })).message), /宿主持续观察/)
+    const started = await tool.execute({ action: 'start' })
+    assert.match(String(started.message), /陪看\/陪玩已启动/)
+    assert.match(String(started.message), /不抢鼠标/)
     assert.equal((await tool.execute({ action: 'stop' })).active, false)
     assert.match(String((await tool.execute({ action: 'status' })).message), /正在陪看/)
     assert.deepEqual(calls, ['start', 'stop', 'status'])

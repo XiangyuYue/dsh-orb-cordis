@@ -1282,6 +1282,24 @@ body.pinned #ball {
   cursor: grabbing;
 }
 
+/* Watch-along remark: only box-shadow breathes, so the 72px drag target and its anchors never move. */
+#ball.ball-remark-active {
+  animation: ball-remark-pulse 1600ms ease-out 1;
+}
+
+@keyframes ball-remark-pulse {
+  0% { box-shadow: var(--ball-shadow), 0 0 0 0 rgb(126 200 255 / 55%); }
+  45% { box-shadow: var(--ball-shadow), 0 0 0 7px rgb(126 200 255 / 28%), 0 0 18px 4px rgb(126 200 255 / 45%); }
+  100% { box-shadow: var(--ball-shadow), 0 0 0 12px rgb(126 200 255 / 0%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #ball.ball-remark-active {
+    animation: none;
+    box-shadow: var(--ball-shadow), 0 0 14px 3px rgb(126 200 255 / 40%);
+  }
+}
+
 #dock-tab {
   position: absolute;
   top: 8px;

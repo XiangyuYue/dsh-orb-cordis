@@ -234,6 +234,11 @@ export interface OrbContext {
     name: 'settings/document-updated',
     listener: (ns: unknown, revision: unknown) => void,
   ): (() => void) | void
+  on(
+    name: 'agent/pre-step',
+    listener: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>,
+    options?: { readonly global?: boolean },
+  ): (() => void) | void
   on(name: string, listener: (...args: unknown[]) => void): (() => void) | void
 }
 
@@ -546,6 +551,13 @@ export class OrbRuntime {
   private orphanFrameLogged = false
   /** Keys of the newest settled assistant message: the turn's final answer so far. */
   private responseKeys: string[] = []
+  /** Mid-turn commentary that keeps its response flag so the ball never folds it away. */
+  private readonly stickyCommentaryKeys = new Set<string>()
+  private readonly stickyCommentaryOrder: string[] = []
+  /** Co-watch observer sessions whose model requests also get the noise filter. */
+  private readonly observerSessionIds = new Set<string>()
+  private detachSessionNoiseGuard: (() => void) | undefined
+  private sessionNoiseWarned = false
   private helperPid: number | undefined
   private appearance: Appearance = {}
   /** Set by the plugin entry; the settings routes and the ball menu both drive it. */
@@ -713,6 +725,18 @@ export class OrbRuntime {
           const resolved = await this.ctx.sessionController.resolveAgent(session.sessionId)
           if (!('agent' in resolved)) throw new Error('陪看观察会话无法启动')
           restrictCoWatchAgentTools(resolved.agent)
+          // The observer must see fast: the ball's overlay model may be a deep-thinking one.
+          try {
+            const sel = this.store.models().overlay
+            await selectModelKeepDefault(this.ctx, {
+              sessionId: session.sessionId,
+              provider: sel.provider,
+              model: sel.model,
+              reasoningEffort: 'low',
+            })
+          } catch (e) {
+            console.error(`dsh-orb: co-watch fast model select failed: ${e instanceof Error ? e.message : String(e)}`)
+          }
           return session.sessionId
         },
         cursor: async (sessionId) => {
@@ -735,12 +759,16 @@ export class OrbRuntime {
         },
         cancel: async (sessionId) => { await this.ctx.sessionController.cancel({ sessionId }) },
       },
-      isUserBusy: () => this.turnRunning || this.pending !== undefined || this.pendingPrompt !== undefined || this.voice.speechBusy(),
+      // Only step aside while her TTS is actually speaking; a long main turn must not starve observation.
+      isUserBusy: () => this.voice.speechBusy(),
       publish: (text) => this.publishWatchRemark(text),
       onStatus: (text) => { this.status(text) },
+      onSessionCreated: (id) => { this.observerSessionIds.add(id) },
+      onSessionClosed: (id) => { this.observerSessionIds.delete(id) },
       log: (text) => { console.error(`dsh-orb: ${text}`) },
     })
     this.listenAssistantStream()
+    this.installSessionNoiseGuard()
   }
 
   /**
@@ -753,6 +781,44 @@ export class OrbRuntime {
       this.ctx.on('agent/assistant-stream', (payload) => this.onAssistantStream(payload), { global: true })
     } catch (error) {
       console.error(`dsh-orb: assistant stream unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Register the per-session prompt-noise filter once. Community plugins inject reminder
+   * messages through `agent/pre-step`; they crowd the ball's context and steer it toward
+   * silent progress tools, so the ball's own sessions and co-watch observers drop them.
+   * Other windows' sessions must never be touched.
+   */
+  private installSessionNoiseGuard(): void {
+    if (this.detachSessionNoiseGuard !== undefined) return
+    try {
+      const dispose = this.ctx.on('agent/pre-step', (payload, next) => this.onPreStep(payload, next), { global: true })
+      this.detachSessionNoiseGuard = typeof dispose === 'function' ? dispose : () => {}
+    } catch (error) {
+      console.error(`dsh-orb: session noise guard unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private async onPreStep(payload: unknown, next: () => Promise<unknown>): Promise<unknown> {
+    // next() errors are the downstream chain's business: never swallow or alter them.
+    const decision = await next()
+    try {
+      const target = sessionIdOfPreStep(payload)
+      if (target === undefined) return decision
+      if (target !== this.sessionId && !this.observerSessionIds.has(target)) return decision
+      const record = asRecord(decision)
+      if (!record || record.kind !== 'enter' || !Array.isArray(record.messages)) return decision
+      const messages: readonly unknown[] = record.messages
+      const filtered = messages.filter((message) => !isSessionNoiseMessage(message))
+      if (filtered.length === messages.length) return decision
+      return { ...record, messages: filtered }
+    } catch (error) {
+      if (!this.sessionNoiseWarned) {
+        this.sessionNoiseWarned = true
+        console.error(`dsh-orb: session noise guard failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      return decision
     }
   }
 
@@ -810,6 +876,7 @@ export class OrbRuntime {
   async start(): Promise<void> {
     if (process.platform === 'linux') return
     this.subscribeBallStyle()
+    this.installSessionNoiseGuard()
     this.halted = false
     this.failures = 0
     this.helperError = undefined
@@ -905,9 +972,17 @@ export class OrbRuntime {
   }
 
   private publishWatchRemark(text: string): boolean {
-    if (this.turnRunning || this.pending !== undefined || this.pendingPrompt !== undefined) return false
+    // A co-watch remark is live commentary, not the turn's final answer: it must land while the
+    // main turn is still running. Only the speaker/panel pair is guarded against empty input.
+    const clean = normalizeWatchRemark(text)
+    if (clean === undefined) return false
     this.coWatchRemarkSerial += 1
-    this.block(`watch:${Date.now()}:${this.coWatchRemarkSerial}`, 'assistant', text, false, 'set')
+    const key = `watch:${Date.now()}:${this.coWatchRemarkSerial}`
+    // silent=true keeps block() from queueing TTS itself; speakExternal below is the single voice.
+    // forceResponse=true keeps this bubble visible while later assistant messages arrive.
+    this.block(key, 'assistant', clean, false, 'set', undefined, undefined, true, true)
+    this.voice.speakExternal(clean)
+    this.broadcast({ type: 'watch-remark', text: clean, at: Date.now() })
     return true
   }
 
@@ -1000,6 +1075,7 @@ export class OrbRuntime {
    */
   async bind(): Promise<{ port: number; token: string }> {
     this.subscribeBallStyle()
+    this.installSessionNoiseGuard()
     if (!this.server) await this.listen()
     this.startPolls()
     return { port: this.port, token: this.token }
@@ -1035,7 +1111,10 @@ export class OrbRuntime {
   halt(): void {
     this.detachBallStyle?.()
     this.detachBallStyle = undefined
+    this.detachSessionNoiseGuard?.()
+    this.detachSessionNoiseGuard = undefined
     this.coWatch.stop()
+    this.observerSessionIds.clear()
     this.generation += 1
     this.halted = true
     this.pendingStart = false
@@ -1357,10 +1436,9 @@ export class OrbRuntime {
           const source = asRecord(record?.source)?.kind
           if (source !== undefined && source !== 'user') continue
           const raw = userText(event.data)
-          // 我们拼进模型输入的记忆前缀会随用户消息一起存进会话；摘要前必须剥掉，
+          // 记忆快照会随用户消息一起存进会话；摘要前必须剥掉，
           // 否则 short.md 里会混进上一份记忆，越滚越大（曾被撑到 55 处标记）。
-          const withoutPrefix = raw.includes('[用户刚刚说]') ? (this.afterSnapshot(raw) || raw) : raw
-          const text = withoutPrefix.replace(/\s+/g, ' ').trim()
+          const text = this.stripMemoryPrefix(raw).replace(/\s+/g, ' ').trim()
           if (text !== '') lines.push(`他：${text.slice(0, 100)}`)
         } else if (event.type === 'assistant/message') {
           const text = textOf(asRecord(record?.message)?.content).replace(/\s+/g, ' ').trim()
@@ -1390,24 +1468,25 @@ export class OrbRuntime {
    * AGENTS.md 的指令链在悬浮球会话里实测不加载（预设提示词会加载），所以只能拼进模型输入；
    * 你看到的消息仍是原文，只有模型多看到这一段带标记的上下文。
    */
-  /** 去掉消息里已有的记忆前缀，避免同一句话被反复包一层。 */
+  /**
+   * 去掉消息里附着的记忆快照，只留下真正由用户说的那句话。
+   *
+   * 新格式是「用户原话在前、快照在后」，旧格式（≤dsh.168）是快照在前、
+   * `[用户刚刚说]` 标记后跟用户原话；两种都交给纯函数 stripMemorySnapshot 处理。
+   */
   private stripMemoryPrefix(text: string): string {
-    if (!text.startsWith('[dsh-orb 记忆快照')) return text
-    return this.afterSnapshot(text)
+    return stripMemorySnapshot(text)
   }
 
   /**
-   * 取出 `[用户刚刚说]` 之后那句真正由用户说的话。
+   * 取出真正由用户说的话（新旧格式都兼容）。
    *
-   * 标记必须**从快照结尾往后**找：记忆正文本身也可能出现这几个字
+   * 旧格式的 `[用户刚刚说]` 标记必须**从快照结尾往后**找：记忆正文本身也可能出现这几个字
    * （`MEMORY.md` 里就写过一条讲这件事的笔记），用 `indexOf` 会切在记忆正文中间，
    * 把半段记忆当成用户说的话记进 `short.md`。
    */
   private afterSnapshot(text: string): string {
-    const mark = '[用户刚刚说]'
-    const end = text.indexOf('<!-- dsh-orb-memory:end -->')
-    const at = text.indexOf(mark, end >= 0 ? end : 0)
-    return at < 0 ? '' : text.slice(at + mark.length).replace(/^\s+/, '')
+    return stripMemorySnapshot(text)
   }
 
   /** 记下这一轮她说的原话，只留最近一小段：口头禅是**短期内**的重复，不是长期习惯。 */
@@ -1452,9 +1531,9 @@ export class OrbRuntime {
       const stamp = `${this.sessionId ?? ''}|${createHash('sha1').update(fingerprint).digest('hex')}`
       if (stamp !== this.lastMemoryInjected || this.memoryTurns % 8 === 0) {
         this.lastMemoryInjected = stamp
-        return `[dsh-orb 记忆快照 · 插件注入，不是用户刚说的话]\n${header}${block}\n\n${tail}[用户刚刚说]\n`
+        return `[dsh-orb 记忆快照 · 插件注入，不是用户刚说的话]\n${header}${block}\n\n${tail}`
       }
-      return `[dsh-orb 记忆快照 · 本次对话前面已经给过，内容没变]\n${header}\n${tail}[用户刚刚说]\n`
+      return `[dsh-orb 记忆快照 · 本次对话前面已经给过，内容没变]\n${header}\n${tail}`
     } catch {
       return ''
     }
@@ -1523,7 +1602,8 @@ export class OrbRuntime {
         sessionId,
         mode: 'queue',
         content: [
-          { type: 'text', text: this.pendingMemoryPrefix + trimmed },
+          // The user's real words always lead the message; the memory snapshot trails as context.
+          { type: 'text', text: joinUserAndMemory(trimmed, this.pendingMemoryPrefix) },
           ...parts,
         ],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -1656,6 +1736,10 @@ export class OrbRuntime {
       } catch (error) {
         this.voiceTrace.mark('cancel-return', { speechId, turn: epoch, outcome: 'error' })
         throw error
+      } finally {
+        // A cancelled/interrupted turn is over for co-watch too; resume() is a no-op unless
+        // observation is active and was paused by yieldForUser.
+        this.coWatch.resume()
       }
     })()
     this.turnCancel = { epoch, promise }
@@ -2592,6 +2676,30 @@ export class OrbRuntime {
       : Array.isArray(content) ? content : []
     const transient = this.stepBlocks.get(`${turn}:${step}`) ?? []
     this.stepBlocks.delete(`${turn}:${step}`)
+    // Mid-turn commentary (text parts next to a tool call) must stay visible: the next
+    // assistant message demotes the previous answer, which used to fold these away. Register
+    // the text keys *before* writing so their very first block frame already carries
+    // response:true (no duplicate publish, replay included). Only the newest
+    // STICKY_COMMENTARY_LIMIT keys stay sticky; older ones are refreshed and collapse naturally.
+    if (isStickyCommentaryMessage(parts)) {
+      let probe = 0
+      for (const [index, part] of parts.entries()) {
+        const wanted = partKind(asRecord(part))
+        let key: string | undefined
+        if (wanted !== undefined) {
+          while (probe < transient.length) {
+            const candidate = transient[probe]
+            probe += 1
+            if (this.blocks.get(candidate)?.kind === wanted) {
+              key = candidate
+              break
+            }
+          }
+        }
+        key ??= `b:${turn}:${step}:${index}`
+        if (wanted === 'assistant') this.rememberStickyCommentary(key)
+      }
+    }
     const writtenKeys: string[] = []
     let cursor = 0
     for (const [index, part] of parts.entries()) {
@@ -2624,6 +2732,18 @@ export class OrbRuntime {
       const settled = last === undefined ? undefined : this.blocks.get(last)
       if (last !== undefined && settled) this.block(last, settled.kind, settled.text, false, 'set', undefined, usage)
     }
+  }
+
+  /** Mark one commentary key sticky; returns true when it was newly added. */
+  private rememberStickyCommentary(key: string): boolean {
+    if (this.stickyCommentaryKeys.has(key)) return false
+    this.stickyCommentaryKeys.add(key)
+    this.stickyCommentaryOrder.push(key)
+    for (const oldest of trimStickyKeys(this.stickyCommentaryOrder, this.stickyCommentaryKeys)) {
+      const item = this.blocks.get(oldest)
+      if (item !== undefined) this.block(oldest, item.kind, item.text, false, 'set', undefined, undefined, true)
+    }
+    return true
   }
 
   /** Remove one block everywhere: map, order, and the ball's DOM. */
@@ -2868,6 +2988,8 @@ export class OrbRuntime {
     usage?: BlockUsage,
     /** 只为占位而写的文本（比如附件标签）不送语音，别让她把「[图片] a.png」念出来。 */
     silent = false,
+    /** 强制给这条块 response 标记（陪看字幕等需要持久可见的块），不改 responseKeys。 */
+    forceResponse = false,
   ): void {
     const previous = this.blocks.get(key)
     const previousText = previous?.text ?? ''
@@ -2900,7 +3022,7 @@ export class OrbRuntime {
     const message: BlockMessage = {
       type: 'block', key, kind, text: next, running,
       ...(this.turnInterrupted && kind === 'assistant' && !running ? { interrupted: true } : {}),
-      ...(this.responseKeys.includes(key) ? { response: true as const } : {}),
+      ...(shouldMarkResponse(key, this.responseKeys, this.stickyCommentaryKeys, forceResponse) ? { response: true as const } : {}),
       ...(merged === undefined ? {} : { detail: merged }),
       ...(mergedUsage === undefined ? {} : { usage: mergedUsage }),
     }
@@ -3775,6 +3897,9 @@ export class OrbRuntime {
     this.stepBlocks.clear()
     this.liveStep = undefined
     this.responseKeys = []
+    this.stickyCommentaryKeys.clear()
+    this.stickyCommentaryOrder.length = 0
+    this.observerSessionIds.clear()
     this.clearDirty()
     this.selection.setSessionRunning(false)
     // The transcript poll outlives a session switch: keep it running.
@@ -4547,6 +4672,118 @@ function textOf(content: unknown): string {
     if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
   }
   return parts.join('\n')
+}
+
+/**
+ * Source kinds of reminder/context messages that community plugins inject through
+ * `agent/pre-step`. They are only noise for the ball's own sessions and co-watch observers.
+ */
+export const SESSION_NOISE_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  'progress-updates-nudge',
+  'runtime-meter',
+  'deepseek-v41-flash-anchor',
+  'deepseek-v41-flash-runaway',
+  'repeat-tool-reminder',
+  'kimi-repeat-breaker',
+])
+
+/** True when one pre-step message carries a noisy injected `source.kind`. */
+export function isSessionNoiseMessage(value: unknown): boolean {
+  const record = asRecord(value)
+  const source = asRecord(record?.source)
+  const kind = source?.kind
+  return typeof kind === 'string' && SESSION_NOISE_SOURCE_KINDS.has(kind)
+}
+
+/** Session id of an `agent/pre-step` payload, across host versions and tests. */
+export function sessionIdOfPreStep(payload: unknown): string | undefined {
+  const record = asRecord(payload)
+  if (!record) return undefined
+  if (typeof record.sessionId === 'string' && record.sessionId !== '') return record.sessionId
+  const agent = asRecord(record.agent)
+  const agentSession = asRecord(agent?.session)
+  if (typeof agentSession?.id === 'string' && agentSession.id !== '') return agentSession.id
+  if (typeof agent?.id === 'string' && agent.id !== '') return agent.id
+  const session = asRecord(record.session)
+  if (typeof session?.id === 'string' && session.id !== '') return session.id
+  return undefined
+}
+
+/** Header placed between the user's real words and the background memory snapshot. */
+export const MEMORY_SNAPSHOT_SEPARATOR = '\n\n---\n[以下为 dsh-orb 背景记忆，供参考，不是用户刚说的话]\n'
+const LEGACY_MEMORY_HEADER = '[dsh-orb 记忆快照'
+const LEGACY_USER_MARK = '[用户刚刚说]'
+const MEMORY_END_MARK = '<!-- dsh-orb-memory:end -->'
+
+/** Build the model-facing user message: real user words first, memory snapshot last. */
+export function joinUserAndMemory(userText: string, snapshotBlock: string): string {
+  if (snapshotBlock === '') return userText
+  return `${userText}${MEMORY_SNAPSHOT_SEPARATOR}${snapshotBlock}`
+}
+
+/**
+ * Strip an attached memory snapshot and return only the user's real words.
+ * Handles the new (user first, snapshot trailing) layout and the legacy ≤dsh.168
+ * layout (snapshot first, `[用户刚刚说]` followed by the user's words).
+ */
+export function stripMemorySnapshot(text: string): string {
+  const at = text.indexOf(MEMORY_SNAPSHOT_SEPARATOR)
+  if (at >= 0) return text.slice(0, at).trimEnd()
+  if (text.startsWith(LEGACY_MEMORY_HEADER)) {
+    // The marker must be searched after the snapshot end: memory prose can contain it too.
+    const end = text.indexOf(MEMORY_END_MARK)
+    const markAt = text.indexOf(LEGACY_USER_MARK, end >= 0 ? end : 0)
+    if (markAt < 0) return ''
+    return text.slice(markAt + LEGACY_USER_MARK.length).replace(/^\s+/, '')
+  }
+  return text
+}
+
+export const WATCH_REMARK_MAX_CHARS = 200
+
+/** One-line, length-capped co-watch remark text; undefined when nothing speakable remains. */
+export function normalizeWatchRemark(text: string): string | undefined {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (clean === '') return undefined
+  const clipped = clip(clean, WATCH_REMARK_MAX_CHARS).trim()
+  return clipped === '' ? undefined : clipped
+}
+
+/** How many mid-turn commentary blocks may stay visible at once. */
+export const STICKY_COMMENTARY_LIMIT = 40
+
+/** True for an assistant message that talks while calling tools (text + tool-call parts). */
+export function isStickyCommentaryMessage(parts: readonly unknown[]): boolean {
+  let hasText = false
+  let hasTool = false
+  for (const part of parts) {
+    const record = asRecord(part)
+    if (!record) continue
+    if (record.type === 'text' && typeof record.text === 'string' && record.text.trim() !== '') hasText = true
+    if (record.type === 'tool-call' || record.type === 'tool_use') hasTool = true
+  }
+  return hasText && hasTool
+}
+
+/** Whether one block carries the persistent `response` flag. */
+export function shouldMarkResponse(
+  key: string,
+  responseKeys: readonly string[],
+  stickyKeys: ReadonlySet<string>,
+  forceResponse = false,
+): boolean {
+  return forceResponse || stickyKeys.has(key) || responseKeys.includes(key)
+}
+
+/** Trim the sticky order to `limit`, returning keys evicted from the set (oldest first). */
+export function trimStickyKeys(order: string[], keys: Set<string>, limit: number = STICKY_COMMENTARY_LIMIT): string[] {
+  const evicted: string[] = []
+  while (order.length > limit) {
+    const oldest = order.shift()
+    if (oldest === undefined) break
+    if (keys.delete(oldest)) evicted.push(oldest)
+  }
+  return evicted
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

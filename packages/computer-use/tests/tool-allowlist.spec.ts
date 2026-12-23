@@ -8,7 +8,7 @@ import {
 import { BALL_PRESET } from '../src/screen-owner.ts'
 
 const VISIBLE = [
-  'click', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep',
+  'click', 'act_batch', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep',
   'code_agent', 'code_agent_status', 'code_agent_stop',
   'mcp__rea__inspect_firmware_mmio', 'mcp__rea__record_unknown', 'minimax_generate_video', 'cua_run_code',
   'connector_subagent', 'grok_imagine_image', 'load_workspace_dependencies', 'apply_patch', 'web_search',
@@ -52,9 +52,11 @@ describe('orb ball tool allowlist', () => {
     const allow = fake.calls[0]!.allow!
     expect(allow).toContain('ui_tree')
     expect(allow).toContain('ui_act')
-    expect(allow).toContain('progress_update')
+    expect(allow).toContain('act_batch')
     expect(allow).toContain('send_to_phone')
     expect(allow).toContain('click')
+    // The persona forbids progress_update: the mute tool card must not be offered to the ball.
+    expect(allow).not.toContain('progress_update')
     // Secretary delegation stays visible: one foreground ball, many background workers.
     expect(allow).toEqual(expect.arrayContaining(['code_agent', 'code_agent_status', 'code_agent_stop']))
     expect(fake.visibleNow()).toEqual(expect.arrayContaining(['code_agent', 'code_agent_status', 'code_agent_stop']))
@@ -102,7 +104,7 @@ describe('orb ball tool allowlist', () => {
     expect(deny).toContain('mcp__rea__inspect_firmware_mmio')
     expect(deny).not.toContain('ui_tree')
     expect(fake.visibleNow()).toEqual([
-      'click', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep',
+      'click', 'act_batch', 'ui_tree', 'ui_act', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep',
       'code_agent', 'code_agent_status', 'code_agent_stop', 'web_search',
     ])
     // The deny fallback still never strips the secretary's background workers.
@@ -141,12 +143,12 @@ describe('installToolAllowlist wiring', () => {
   })
 
   it('allowlist contains the tools the ball persona references', () => {
-    for (const name of ['ui_tree', 'ui_act', 'click', 'hotkey', 'screen_watch', 'co_watch', 'web_search', 'web_fetch', 'progress_update', 'read', 'write', 'edit', 'grep', 'glob', 'code_agent', 'code_agent_status', 'code_agent_stop']) {
+    for (const name of ['ui_tree', 'ui_act', 'click', 'act_batch', 'hotkey', 'screen_watch', 'co_watch', 'web_search', 'web_fetch', 'read', 'write', 'edit', 'grep', 'glob', 'code_agent', 'code_agent_status', 'code_agent_stop']) {
       expect(ORB_INHERITED_TOOL_ALLOWLIST.has(name)).toBe(true)
     }
-    // 23 pre-existing entries plus the three secretary delegation tools; nothing else grows back.
+    // 26 entries: the old 26 minus the mute progress_update plus the native act_batch.
     expect(ORB_INHERITED_TOOL_ALLOWLIST.size).toBe(26)
-    for (const name of ['long_wait', 'apply_patch', 'read_feed', 'cua_run_code']) {
+    for (const name of ['long_wait', 'apply_patch', 'read_feed', 'progress_update', 'cua_run_code']) {
       expect(ORB_INHERITED_TOOL_ALLOWLIST.has(name)).toBe(false)
     }
   })

@@ -25,8 +25,8 @@ import { BALL_PRESET, presetOf } from './screen-owner.ts'
  * `tools.getAll(agent)`.
  */
 export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
-  // Harness / orb host tools that live at the profile level.
-  'progress_update',
+  // Orb host tools that live at the profile level. `progress_update` is deliberately absent:
+  // the ball persona forbids it (a mute tool card instead of speech), and it is guarded below.
   'send_to_phone',
   // File and image readers occasionally useful to the ball (memory files, attachments).
   'read',
@@ -37,6 +37,7 @@ export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'read_image',
   // Preset tools, listed so the allow mask survives a change of where they are registered.
   'click',
+  'act_batch',
   'input_text',
   'scroll',
   'hotkey',
@@ -58,6 +59,11 @@ export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
 ])
 
 export const CO_WATCH_PRESET = 'co-watch'
+
+/** Whether this agent preset is one of the orb's own restricted foreground/observer presets. */
+export function isRestrictedOrbPreset(preset: string | undefined): boolean {
+  return preset === BALL_PRESET || preset === CO_WATCH_PRESET
+}
 export const CO_WATCH_TOOL_ALLOWLIST: ReadonlySet<string> = new Set(['screen_watch'])
 
 /** Minimal structural types so the helper works against the real ctx and test fakes alike. */

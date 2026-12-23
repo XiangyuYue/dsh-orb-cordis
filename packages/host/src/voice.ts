@@ -232,6 +232,8 @@ export class VoiceController {
   private seen = new Map<string, string>()
   /** The assistant block currently streaming; a new key starts a new block. */
   private assistantKey: string | undefined
+  /** Monotonic suffix that keeps host-initiated remarks out of the assistant block history. */
+  private extSerial = 0
   /** Keys that belonged to a previous turn; late updates must not reach the new queue. */
   private staleKeys = new Set<string>()
   /** Queue ids restart at v1, so audio metadata is replaced on every play and cleared on stop. */
@@ -576,6 +578,34 @@ export class VoiceController {
       debug(`rewrite common=${common} speak=${delta.length}`)
     }
     if (delta && this.live) this.apply({ type: 'text', text: delta })
+  }
+
+  /**
+   * Speak one host-authored line outside the assistant turn (for example a co-watch remark).
+   * Uses the normal sentence queue, but an isolated block key so the surrounding assistant
+   * text neither replays nor loses its streaming state. A running turn keeps its mute latch;
+   * an idle controller clears a stale mute before enqueueing. Returns whether the line was
+   * accepted by a live, unmuted voice link.
+   */
+  speakExternal(text: string): boolean {
+    const trimmed = text.trim()
+    if (!trimmed || !this.live) return false
+    if (this.muted) {
+      if (this.agentBusy) return false
+      this.muted = false
+    }
+    if (!this.queue.enabled) return false
+    const previousKey = this.assistantKey
+    const extKey = `ext:${Date.now()}:${++this.extSerial}`
+    this.apply({ type: 'block' })
+    try {
+      this.noteAssistant(extKey, trimmed)
+    } finally {
+      // The synthetic block must leave no trace in normal assistant delta/order tracking.
+      this.seen.delete(extKey)
+      this.assistantKey = previousKey
+    }
+    return true
   }
 
   tool(): void {
