@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ScreenWatchDeadlineError, withWatchDeadline } from '../src/screen-watch.ts'
+import { apply as applyScreenWatch, ScreenWatchDeadlineError, withWatchDeadline } from '../src/screen-watch.ts'
 
 afterEach(() => { vi.useRealTimers() })
 
@@ -48,4 +48,28 @@ describe('screen_watch total deadline', () => {
     await vi.advanceTimersByTimeAsync(1000)
     expect(stop).not.toHaveBeenCalled()
   })
+
+  it('rechecks password regions after the total deadline and returns the privacy reason without saving', async () => {
+    let calls = 0
+    let saves = 0
+    const tools: any[] = []
+    const ctx = {
+      effect: () => () => undefined,
+      tools: { register: (tool: any) => { tools.push(tool) } },
+      attachments: { saveImage: async () => { saves += 1 } },
+    }
+    // The first privacy scan stalls past the watch budget; the independent late recheck confirms a
+    // password field. Privacy must win over the timeout reason even though no raster was captured.
+    applyScreenWatch(ctx as any, async () => {
+      calls += 1
+      if (calls === 1) return await new Promise<never>(() => {})
+      return [{ x: 10, y: 20, width: 100, height: 24 }]
+    })
+    const result = await tools[0].execute({ seconds: 1 }, { signal: new AbortController().signal })
+    expect(calls).toBe(2)
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('密码输入框')
+    expect(result.image).toBeUndefined()
+    expect(saves).toBe(0)
+  }, 8_000)
 })

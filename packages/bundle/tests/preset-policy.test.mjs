@@ -216,11 +216,26 @@ describe('standalone computer-use preset mirror', () => {
     }
   })
 
-  it('carries the same secretary delegation goal for standalone use', () => {
+  it('mirrors the shipped bundle persona verbatim and uses the same post-action wait', () => {
     const standalonePersona = standalone.find(entry => entry.id === 'persona').config.prefix
-    for (const text of ['前台秘书', '后台可以同时有多个 worker', 'code_agent', 'task', 'cwd', 'session_id', '桌面操作不要手写 `cua_run_code`', 'ui_tree']) {
+    assert.equal(standalonePersona, persona, 'standalone persona drifted from the shipped bundle preset')
+    for (const text of [
+      '前台秘书',
+      '后台可以同时有多个 worker',
+      'code_agent',
+      'task',
+      'cwd',
+      'session_id',
+      '**严禁调用 `cua_run_code`**',
+      '**绝对不要调用 `progress_update` 工具**',
+      'act_batch({steps:[...]})',
+      '**持续陪看/陪玩（不抢鼠标）**',
+      '**绝不替他点鼠标操作游戏**',
+      'ui_tree',
+    ]) {
       assert.ok(standalonePersona.includes(text), `standalone persona missing: ${text}`)
     }
+    assert.equal(standalone.find(entry => entry.id === 'tool-computer-use').config.postActionWaitMs, 400)
     assert.equal(standalone.some(entry => entry.id === 'tool-code-agent'), true)
   })
 })

@@ -99,17 +99,20 @@ describe('computer-use overlay and extra root', () => {
         '说「做完了」之前要有证据：控件树里的新状态、截图或文件内容。',
       ],
       [COMPOSITION]: [
-        // Reply in one normal sentence before acting, delegate heavy work, and verify before reporting done.
-        '需要工具时，先用一句普通回复告诉用户你要做什么，再在同一轮发起工具调用。',
-        '就派后台。',
-        '先核实产物真实存在',
-        '报完成前必须有截图、控件树或文件证据。',
+        // The standalone mirror carries the same current persona as the shipped bundle preset.
+        '【你是谁】',
+        '主动交给后台 code_agent 的事',
+        '严禁调用 `cua_run_code`',
+        '**绝对不要调用 `progress_update` 工具**',
+        '**持续陪看/陪玩（不抢鼠标）**',
+        '**绝不替他点鼠标操作游戏**',
+        '桌面动作要快、干脆',
       ],
     }
     for (const [file, phrases] of Object.entries(perFile)) {
       const text = await readFile(file, 'utf8')
       for (const phrase of phrases) expect(text, file).toContain(phrase)
-      for (const common of ['code_agent_status', 'code_agent_stop', 'session_id', 'cwd']) {
+      for (const common of ['code_agent_status', 'code_agent_stop', 'session_id', 'cwd', 'act_batch']) {
         expect(text, file).toContain(common)
       }
     }
@@ -118,7 +121,7 @@ describe('computer-use overlay and extra root', () => {
   it('keeps the slim Computer Use composition beside the preset patch', async () => {
     const composition = await readFile(COMPOSITION, 'utf8')
     expect(composition).toContain('name: \'../../src/index.ts\'')
-    expect(composition).toContain('postActionWaitMs: 600')
+    expect(composition).toContain('postActionWaitMs: 400')
     expect(composition).toContain('name: \'../../src/code-agent.ts\'')
     expect(composition).toContain('@deepseek-ai/dsh-tool-bash')
     expect(composition).toContain('@deepseek-ai/dsh-tool-web')

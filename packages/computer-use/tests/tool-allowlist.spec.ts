@@ -10,7 +10,7 @@ import { BALL_PRESET } from '../src/screen-owner.ts'
 const VISIBLE = [
   'click', 'act_batch', 'ui_tree', 'ui_act', 'progress_update', 'send_to_phone', 'read', 'write', 'edit', 'glob', 'grep',
   'code_agent', 'code_agent_status', 'code_agent_stop',
-  'mcp__rea__inspect_firmware_mmio', 'mcp__rea__record_unknown', 'minimax_generate_video', 'cua_run_code',
+  'mcp__rea__inspect_firmware_mmio', 'mcp__rea__record_unknown', 'minimax_generate_video', 'cua_run_code', 'cua',
   'connector_subagent', 'grok_imagine_image', 'load_workspace_dependencies', 'apply_patch', 'web_search',
 ]
 
@@ -26,7 +26,7 @@ function fakeAgent(preset: string, visible: string[] = VISIBLE, options: { failA
       tools: {
         // Mirrors DSH 0.3.0-rc.2 at `agent/created`: the unscoped view exposes only the
         // PTC entry and global host tools; the agent-scoped view is the full model list.
-        getAll: (scope) => (scope === agentRef ? current : current.filter(name => ['progress_update', 'send_to_phone', 'cua_run_code'].includes(name))).map(name => ({ name })),
+        getAll: (scope) => (scope === agentRef ? current : current.filter(name => ['progress_update', 'send_to_phone', 'cua_run_code', 'cua'].includes(name))).map(name => ({ name })),
         restrict: (filter) => {
           calls.push(filter)
           if (filter.allow !== undefined && options.failAllow === true) throw new Error('unknown inherited tool')
@@ -45,7 +45,7 @@ describe('orb ball tool allowlist', () => {
   it('keeps only the ball tools and drops MCP / media / connector noise', () => {
     const fake = fakeAgent(BALL_PRESET)
     // The trap that broke dsh.144: unscoped getAll() sees only these three.
-    expect(fake.agent.ctx!.tools!.getAll().map(entry => entry.name)).toEqual(['progress_update', 'send_to_phone', 'cua_run_code'])
+    expect(fake.agent.ctx!.tools!.getAll().map(entry => entry.name)).toEqual(['progress_update', 'send_to_phone', 'cua_run_code', 'cua'])
     const dispose = restrictBallAgentTools(fake.agent)
     expect(dispose).toBeTypeOf('function')
     expect(fake.calls).toHaveLength(1)
@@ -63,7 +63,12 @@ describe('orb ball tool allowlist', () => {
     expect(allow).not.toContain('mcp__rea__inspect_firmware_mmio')
     expect(allow).not.toContain('minimax_generate_video')
     expect(allow).not.toContain('cua_run_code')
+    // The native global `cua` tool exposed by ui-cua with agentPreset:false is not a ball tool.
+    expect(allow).not.toContain('cua')
     expect(allow).not.toContain('connector_subagent')
+    expect(fake.visibleNow()).not.toContain('cua')
+    expect(fake.visibleNow()).not.toContain('cua_run_code')
+    expect(fake.visibleNow()).not.toContain('progress_update')
     expect(fake.visibleNow()).not.toContain('mcp__rea__record_unknown')
     expect(fake.visibleNow()).not.toContain('minimax_generate_video')
     expect(fake.visibleNow()).toContain('click')
@@ -148,7 +153,7 @@ describe('installToolAllowlist wiring', () => {
     }
     // 26 entries: the old 26 minus the mute progress_update plus the native act_batch.
     expect(ORB_INHERITED_TOOL_ALLOWLIST.size).toBe(26)
-    for (const name of ['long_wait', 'apply_patch', 'read_feed', 'progress_update', 'cua_run_code']) {
+    for (const name of ['long_wait', 'apply_patch', 'read_feed', 'progress_update', 'cua_run_code', 'cua']) {
       expect(ORB_INHERITED_TOOL_ALLOWLIST.has(name)).toBe(false)
     }
   })

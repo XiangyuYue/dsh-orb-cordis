@@ -1494,14 +1494,15 @@ export function applyComputerUse(
 
   installToolAllowlist(ctx)
   // Hard stop behind the presentation mask: `cua_run_code` is the official CUA program entry and
-  // is not a desktop executor in this preset. Even if a provider re-exposes it, a ball/observer
-  // call is refused instantly instead of burning a long CODE_RUN.
+  // `cua` is the native JSON desktop tool exposed by ui-cua when `agentPreset: false`; neither is
+  // a desktop executor in this preset. Even if a provider re-exposes them, a ball/observer call is
+  // refused instantly instead of burning a long CODE_RUN or touching the desktop.
   ctx.tools.guard((exec) => {
-    if (exec.name !== 'cua_run_code' && exec.name !== 'progress_update') return undefined
+    if (exec.name !== 'cua_run_code' && exec.name !== 'cua' && exec.name !== 'progress_update') return undefined
     const agent = exec.agent
     if (agent === undefined || !isRestrictedOrbPreset(presetOf(agent))) return undefined
-    return exec.name === 'cua_run_code'
-      ? 'cua_run_code is disabled for the orb foreground: use ui_tree/ui_act or click/act_batch/hotkey/input_text/screenshot instead.'
-      : 'progress_update is disabled for the orb foreground: write short progress as ordinary plain-text speech instead.'
+    return exec.name === 'progress_update'
+      ? 'progress_update is disabled for the orb foreground: write short progress as ordinary plain-text speech instead.'
+      : `${exec.name} is disabled for the orb foreground: use ui_tree/ui_act or click/act_batch/hotkey/input_text/screenshot instead.`
   })
 }

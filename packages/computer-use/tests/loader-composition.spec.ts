@@ -14,7 +14,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { newTestSession, resumedTestSession } from './fixtures/test-session.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as ComputerUse from '../src/index.ts'
@@ -90,7 +92,9 @@ describe('computer-use real Loader composition', () => {
     const modules = new Map<string, unknown>([
       ['@deepseek-ai/dsh-agent', AgentRegistry],
       ['@deepseek-ai/dsh-system-prompt', SystemPrompt],
+      ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
       ['@deepseek-ai/dsh-tools', ToolRuntime],
+      ['@deepseek-ai/dsh-session-data-persisted', PersistedSessionDataService],
       ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry],
       ['@deepseek-ai/dsh-llm', LlmRuntime],
       ['@deepseek-ai/dsh-attachment-local', LocalAttachmentStore],
@@ -111,16 +115,21 @@ describe('computer-use real Loader composition', () => {
 
     expect(ctx.tools.getAll().map(schema => schema.name).sort()).toEqual([
       'act_batch', 'click', 'drag', 'hotkey', 'input_text', 'long_press',
-      'open_app', 'screenshot', 'scroll', 'wait',
+      'open_app', 'screenshot', 'scroll', 'ui_act', 'ui_tree', 'wait',
     ])
     const owner = agent(ctx)
-    const result = await ctx.tools.execute({
+    // DSH 0.3 executes a whole model step as one call batch; this probe is a one-call batch.
+    const outcome = await ctx.tools.execute({
       signal: new AbortController().signal,
-      callId: ToolCallId('loader-click'),
-      name: 'click',
-      arguments: { screen_index: 0, position: [50, 50] },
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('loader-click'),
+        name: 'click',
+        arguments: JSON.stringify({ screen_index: 0, position: [50, 50] }),
+      }],
       agent: owner,
     })
+    const result = outcome.results[0]!.result
     expect(result.isError).toBe(false)
     expect(result.content.some(block => block.type === 'image')).toBe(true)
     expect(result.content.some(block => block.type === 'text' && 'text' in block && block.text.includes('<path>'))).toBe(false)

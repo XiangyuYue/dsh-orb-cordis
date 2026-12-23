@@ -72,6 +72,9 @@ const FIRST_FRAME_GRACE_MS = 2_000
 /** 轮询间隔。库没有「出图了」的回调，40 ms 的代价可以忽略。 */
 const POLL_MS = 40
 
+/** 总时限到点后补查密码框的独立预算；只读 UIA，不保存任何画面。UIA 在并行负载下可能数秒才回。 */
+const SECURE_RECHECK_MS = 10_000
+
 /** 画面尺寸变了要重启采集，代价约 0.4 秒。 */
 const RESTART_MS = 0
 
@@ -429,8 +432,8 @@ export class ScreenWatchDeadlineError extends Error {
 /**
  * Bound the whole tool call, not only the frame wait. Password inspection and attachment saving
  * must share the same budget as ffmpeg startup/capture; a stalled stage stops the owned capture
- * instead of leaving the model waiting for minutes. The original seconds clock starts before the
- * serial queue, so a queued call also spends its own budget rather than getting a fresh timeout.
+ * instead of leaving the model waiting for minutes. Callers compute the deadline when the call
+ * actually starts its work (after the serial queue), so queue wait does not consume the budget.
  */
 export async function withWatchDeadline<T>(
   deadline: number,
@@ -572,8 +575,12 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
     async execute(args: WatchArgs, exec: ToolRunContext): Promise<WatchValue> {
       const seconds = normalizeSeconds(args.seconds)
       const quality = normalizeQuality(args.quality)
-      const deadline = Date.now() + seconds * 1000
-      return serialize(async (): Promise<WatchValue> => withWatchDeadline(deadline, exec.signal, async (): Promise<WatchValue> => {
+      return serialize(async (): Promise<WatchValue> => {
+        // Start this call's budget only when it owns the serial queue. Time spent waiting behind an
+        // earlier watch (or draining its old frames) must not eat into capture/privacy inspection.
+        const deadline = Date.now() + seconds * 1000
+        let expired = false
+        return withWatchDeadline(deadline, exec.signal, async (): Promise<WatchValue> => {
         disarmIdleStop()
         try {
           // This path produces a full-desktop contact sheet, not a masked window
@@ -590,6 +597,8 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
           }
           const secureAfter = await secureRegions(undefined, exec.signal)
           if (secureAfter.length > 0) throw new Error('看屏期间出现密码输入框，这次画面已丢弃，未保存附件。')
+          // The outer deadline already won: never let this abandoned capture save a late raster.
+          if (expired) throw new ScreenWatchDeadlineError()
           const saved = await ctx.attachments.saveImage({
             data: sheet.png,
             mediaType: 'image/png',
@@ -621,7 +630,29 @@ export function apply(ctx: Context, secureRegions: SecureRegionProvider = queryU
           // 这一次看完了，重新开始计空闲。
           if (capture !== null) armIdleStop()
         }
-      }).catch((error: unknown): WatchValue => ({ ok: false, error: describe(error) })))
+        }).catch(async (error: unknown): Promise<WatchValue> => {
+          if (!(error instanceof ScreenWatchDeadlineError)) return { ok: false, error: describe(error) }
+          expired = true
+          // Privacy outranks the timeout reason: a late capture may be stopped because the desktop
+          // is a slow password screen. Recheck password regions with their own short budget, and
+          // never save anything while doing so.
+          const late = new AbortController()
+          const timer = setTimeout(() => { late.abort(new Error('密码区域补查超时')) }, SECURE_RECHECK_MS)
+          timer.unref?.()
+          try {
+            const lateSecure = await secureRegions(undefined, late.signal)
+            if (lateSecure.length > 0) {
+              return { ok: false, error: '检测到密码输入框，已停止看屏，未生成图片。' }
+            }
+          } catch {
+            // Verification unavailable within the short budget: still withhold the raster and keep
+            // the original timeout reason. Failure to confirm a password is never permission to save.
+          } finally {
+            clearTimeout(timer)
+          }
+          return { ok: false, error: describe(error) }
+        })
+      })
     },
   }))
 }

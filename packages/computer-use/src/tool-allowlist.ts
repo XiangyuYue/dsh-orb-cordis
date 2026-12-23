@@ -23,6 +23,11 @@ import { BALL_PRESET, presetOf } from './screen-owner.ts'
  * desktop or the next user message. They are listed here explicitly so the mask survives a change
  * of where they are registered; the allowlist itself is still applied only to tools visible in
  * `tools.getAll(agent)`.
+ *
+ * Neither official CUA entry is listed: `cua_run_code` is avoided at the source by ui-cua's
+ * `agentPreset: false` profile switch (it would otherwise live in the agent's own layer, which
+ * `restrict` cannot mask), and the native global `cua` tool is both filtered out here and
+ * refused by the execution guard in plugin.ts.
  */
 export const ORB_INHERITED_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   // Orb host tools that live at the profile level. `progress_update` is deliberately absent:
