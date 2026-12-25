@@ -541,6 +541,10 @@ class GuardedExecutor:
         self.guard_rejections = 0
         self.whitelist_checks_passed = 0
         self.secure_hold = False
+        self.secure_hold_blocks = 0
+        self._last_secure_hold_event = 0.0
+        self._secure_lock = threading.Lock()
+        self._secure_waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         self.dry_calls: list[tuple[float, str, str]] = []
         self.real_input_events = 0
 
@@ -550,6 +554,47 @@ class GuardedExecutor:
 
     def clear_stop(self) -> None:
         self._stop_event.clear()
+
+    def handle_secure_regions_reply(self, msg: dict[str, Any]) -> None:
+        req_id = str(msg.get('req_id') or msg.get('reqId') or '')
+        with self._secure_lock:
+            pair = self._secure_waiters.get(req_id)
+        if pair is None:
+            return
+        ev, box = pair
+        box['msg'] = msg
+        ev.set()
+
+    def _request_secure_regions_sync(self, hwnd: int, timeout_s: float = 0.8) -> list[dict[str, Any]] | None:
+        req_id = uuid.uuid4().hex
+        ev = threading.Event()
+        box: dict[str, Any] = {}
+        with self._secure_lock:
+            self._secure_waiters[req_id] = (ev, box)
+        try:
+            send_json({'type': 'secure_regions', 'req_id': req_id, 'hwnd': int(hwnd)}, sanitize=False)
+            if not ev.wait(timeout=timeout_s):
+                return None
+            m = box.get('msg') or {}
+            if m.get('error') or not isinstance(m.get('regions'), list):
+                return None
+            out: list[dict[str, Any]] = []
+            for r in m['regions'][:200]:
+                if not isinstance(r, dict):
+                    continue
+                try:
+                    x = float(r.get('x', 0))
+                    y = float(r.get('y', 0))
+                    w = float(r.get('width', 0))
+                    h = float(r.get('height', 0))
+                except Exception:
+                    continue
+                if w > 0 and h > 0:
+                    out.append({'x': x, 'y': y, 'width': w, 'height': h})
+            return out
+        finally:
+            with self._secure_lock:
+                self._secure_waiters.pop(req_id, None)
 
     def _check_foreground_allowed(self, verb: str) -> tuple[bool, str]:
         titles = self.allowed_window_titles
@@ -591,12 +636,50 @@ class GuardedExecutor:
             release_all_inputs()
             return ActionResult(command=cmd, ok=False, error='stopped by user', elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
-        # Gate 2.5: secure-region mask hold (never click blind when password-mask verification failed).
+        # Gate 2.5: secure-region mask hold (zero blind input under unconfirmed mask — NEVER fatal).
+        # A cold-start UIA timeout is transient, so re-verify the real foreground hwnd live first:
+        # - Confirmed (even []): clear secure_hold and fall through to Gate 3 whitelist + normal execution.
+        # - Still unconfirmed: release inputs, count secure_hold_blocks (NOT guard_rejections, so it is never
+        #   misreported as a whitelist stop), emit a throttled progress event, and return ok=False
+        #   ('secure_mask_hold_pending_retry') WITHOUT raising SecurityBlockedError. Runtime records a failed
+        #   action and continues to the next frame instead of aborting the whole task with status='error'.
         if self.secure_hold:
-            self.guard_rejections += 1
-            release_all_inputs()
-            emit_event('security_blocked', text='密码框安全遮罩尚未确认，已拒绝盲操作并停止', summary='安全遮罩未确认，真实输入保持锁定', verb=verb, reason='secure_hold')
-            raise SecurityBlockedError('secure_regions mask not confirmed (secure_hold=True); real input withheld')
+            fg_hwnd = 0
+            try:
+                fg_hwnd = int(foreground_hwnd_and_title()[0] or 0)
+            except Exception:
+                fg_hwnd = 0
+            regions = None
+            if fg_hwnd > 0:
+                try:
+                    regions = await asyncio.to_thread(
+                        lambda: self._request_secure_regions_sync(fg_hwnd, timeout_s=1.2)
+                    )
+                except Exception:
+                    regions = None
+            if regions is not None:
+                self.secure_hold = False
+            else:
+                release_all_inputs()
+                self.secure_hold_blocks += 1
+                now_mono = time.monotonic()
+                if now_mono - self._last_secure_hold_event >= 4.0:
+                    self._last_secure_hold_event = now_mono
+                    emit_event(
+                        'progress',
+                        text='密码遮罩暂未确认，本次输入已安全挂起，下一帧自动重试',
+                        summary='遮罩确认中，已暂停盲操作',
+                        verb=verb,
+                        reason='secure_hold',
+                        secureHoldBlocks=self.secure_hold_blocks,
+                    )
+                return ActionResult(
+                    command=cmd,
+                    ok=False,
+                    error='secure_mask_hold_pending_retry',
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    simulated=False,
+                )
 
         # Gate 3: foreground-window whitelist (fail hard, raise SecurityBlockedError, zero input sent).
         ok_fg, fg_title = self._check_foreground_allowed(verb)
@@ -634,6 +717,7 @@ class GuardedExecutor:
             'allowedWindowTitles': self.allowed_window_titles,
             'actionsDone': self.actions_done,
             'guardRejections': self.guard_rejections,
+            'secureHoldBlocks': self.secure_hold_blocks,
             'realInputEvents': self.real_input_events,
         }
 
@@ -672,6 +756,7 @@ def build_reflex_system_prompt() -> str:
    - Windows tips: use `open_app "Notepad"` / `open_app "记事本"` to launch apps when needed; use `ctrl+a`, `ctrl+v`, `enter`, `tab`, `esc` via `hotkey`/`press`.
    - Do NOT use `run_bash` (shell tool is disabled in this embedded engine), do NOT draw pen/marker/overlay graphics.
    - If the screenshot is a solid dark placeholder saying SCREEN WITHHELD (secure privacy mask timeout), do NOT guess or click anything: emit `say "隐私保护暂时无法确认屏幕安全，已暂停操作"` and `done "隐私保护暂停"`.
+   - If an action returns error='secure_mask_hold_pending_retry' (privacy mask briefly unconfirmed, task still running, zero input sent), do NOT spam clicks in place: output `wait 800` (or a short wait) and observe the next frame before continuing.
 
 2. `[MODE: LOW_THINK_REFLECT]` (low-effort verification planner):
    - Verify strictly from the latest post-action screenshot whether EVERY part of the user's goal is genuinely achieved (text actually visible in target app, correct window, etc.). Never rubber-stamp incomplete work.
@@ -722,8 +807,8 @@ class ReflexBridge:
         self.executor = GuardedExecutor(dry_run=self.default_dry_run)
         self.grabber = FastScreenGrabber()
 
-        self._secure_lock = threading.Lock()
-        self._secure_waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._secure_lock = self.executor._secure_lock
+        self._secure_waiters = self.executor._secure_waiters
         self._secure_fail_count = 0
         self._last_secure_fail_event = 0.0
 
@@ -768,45 +853,56 @@ class ReflexBridge:
 
     # ---------- secure regions (thread-safe, fail closed) ----------
     def handle_secure_regions_reply_thread(self, msg: dict[str, Any]) -> None:
-        req_id = str(msg.get('req_id') or msg.get('reqId') or '')
-        with self._secure_lock:
-            pair = self._secure_waiters.get(req_id)
-        if pair is None:
-            return
-        ev, box = pair
-        box['msg'] = msg
-        ev.set()
+        self.executor.handle_secure_regions_reply(msg)
 
     def _request_secure_regions_sync(self, hwnd: int, timeout_s: float = 0.8) -> list[dict[str, Any]] | None:
-        req_id = uuid.uuid4().hex
-        ev = threading.Event()
-        box: dict[str, Any] = {}
-        with self._secure_lock:
-            self._secure_waiters[req_id] = (ev, box)
+        return self.executor._request_secure_regions_sync(hwnd, timeout_s=timeout_s)
+
+    def _preflight_secure_mask(self) -> bool:
+        """Bounded warm-up of password-mask verification before submit_text captures frame 1.
+
+        Runs inside asyncio.to_thread so it NEVER delays the 'start' accepted ack (~1ms).
+        Only queries the real foreground window hwnd (never hwnd=0 desktop-wide FindAll, which
+        takes 1.6~3.9s cold and monopolizes the host's strictly serial UIA queue). Foreground-hwnd
+        UIA scans take ~35ms warm (~634ms first time). When a live host still runs .173 JS, its
+        warmSecureRegionsProvider() enqueues provider(0) first and its 750ms per-request timer
+        fails our early queued retries; once that desktop scan finishes (~3.9s) and stale hwnd
+        scans drain (~35ms each), the next retry succeeds within tens of ms. Total budget: 6.5s.
+        Gate 2.5 still provides a non-fatal safety net if warm-up cannot confirm within budget.
+        """
+        t_start = time.monotonic()
+        budget_s = 6.5
+        attempts = 0
         try:
-            send_json({'type': 'secure_regions', 'req_id': req_id, 'hwnd': int(hwnd)}, sanitize=False)
-            if not ev.wait(timeout=timeout_s):
-                return None
-            m = box.get('msg') or {}
-            if m.get('error') or not isinstance(m.get('regions'), list):
-                return None
-            out: list[dict[str, Any]] = []
-            for r in m['regions'][:200]:
-                if not isinstance(r, dict):
-                    continue
-                try:
-                    x = float(r.get('x', 0))
-                    y = float(r.get('y', 0))
-                    w = float(r.get('width', 0))
-                    h = float(r.get('height', 0))
-                except Exception:
-                    continue
-                if w > 0 and h > 0:
-                    out.append({'x': x, 'y': y, 'width': w, 'height': h})
-            return out
-        finally:
-            with self._secure_lock:
-                self._secure_waiters.pop(req_id, None)
+            hwnd = int(foreground_hwnd_and_title()[0] or 0)
+        except Exception:
+            hwnd = 0
+        if hwnd <= 0:
+            return False
+        while (time.monotonic() - t_start) < budget_s:
+            if getattr(self, '_shutting_down', False):
+                return False
+            attempts += 1
+            try:
+                regions = self._request_secure_regions_sync(hwnd, timeout_s=0.9)
+            except Exception:
+                regions = None
+            if regions is not None:
+                self.executor.secure_hold = False
+                elapsed_ms = (time.monotonic() - t_start) * 1000.0
+                print(
+                    f'[bridge] secure mask preflight confirmed in {elapsed_ms:.0f}ms after {attempts} attempt(s)',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return True
+            time.sleep(0.12)
+        print(
+            f'[bridge] secure mask preflight budget {budget_s}s exhausted after {attempts} attempt(s); non-fatal hold armed',
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
 
     def _frame_provider_sync(self, seq: int) -> ScreenFrame:
         return self._capture_masked_frame_sync(seq)
@@ -821,7 +917,7 @@ class ReflexBridge:
             rgb_arr, phys_w, phys_h = self.grabber.capture_rgb_resized(self.cfg.agent.watch_max_edge)
             out_h, out_w = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
             hwnd, _title = foreground_hwnd_and_title()
-            regions = self._request_secure_regions_sync(hwnd, timeout_s=0.8)
+            regions = self._request_secure_regions_sync(hwnd, timeout_s=1.8)
             if regions is None:
                 # FAIL CLOSED: never encode or transmit unverified pixels.
                 self.executor.secure_hold = True
@@ -949,6 +1045,7 @@ class ReflexBridge:
             payload['firstActionMs'] = self._first_action_ms
         if self.executor.guard_rejections:
             payload['guardRejections'] = self.executor.guard_rejections
+        payload['secureHoldBlocks'] = int(getattr(self.executor, 'secure_hold_blocks', 0) or 0)
         if extra:
             payload.update(extra)
         emit_event('task_finished', text=payload['summary'], summary=payload['summary'], **{k: v for k, v in payload.items() if k not in ('summary',)})
@@ -972,6 +1069,13 @@ class ReflexBridge:
         wd: asyncio.Task[Any] | None = None
         try:
             wd = asyncio.create_task(self._watchdog(epoch, max_ms))
+            # Pre-warm secure mask on the real foreground hwnd BEFORE frame 1 capture in submit_text.
+            # start was already acked before _run_and_track was scheduled, so this never delays ack.
+            # Failure here is non-fatal: Gate 2.5 still re-verifies live and suspends per action safely.
+            try:
+                await asyncio.to_thread(self._preflight_secure_mask)
+            except Exception as pre_exc:
+                print('[bridge] secure mask preflight error (non-fatal): ' + _clean_text(pre_exc, 200), file=sys.stderr, flush=True)
             res = await self.runtime.submit_text(composed_goal, source=source, wait=True)
         except asyncio.CancelledError:
             # Cancelled either by explicit lifecycle epoch change (silence) or by partial speech preemption.
@@ -1157,7 +1261,7 @@ class ReflexBridge:
 
             if cmd == 'status':
                 st = _sanitize_data(self.runtime.status())
-                self._reply(cmd_id, True, status=st, taskActive=self._task_active, paused=self._paused, actionsDone=self.executor.actions_done, lastTtftMs=self.llm.last_ttft_ms, guard=self.executor.status_dict(), state=('running' if self._task_active and not self._paused else ('paused' if self._paused and self._task_active else 'idle')))
+                self._reply(cmd_id, True, status=st, taskActive=self._task_active, paused=self._paused, actionsDone=self.executor.actions_done, lastTtftMs=self.llm.last_ttft_ms, guard=self.executor.status_dict(), secureHoldBlocks=self.executor.secure_hold_blocks, state=('running' if self._task_active and not self._paused else ('paused' if self._paused and self._task_active else 'idle')))
                 return
 
             if cmd == 'shutdown':

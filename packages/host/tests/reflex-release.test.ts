@@ -95,8 +95,10 @@ describe('release .173 reflex seam checks', () => {
 
   it('secure_regions reuses global shared UIA hook when no explicit provider, explicit provider wins, failures fail closed', async (t) => {
     let hookCalls = 0
+    const hookHwnds: number[] = []
     ;(globalThis as Record<string, unknown>)[globalKey] = async (hwnd: number) => {
       hookCalls += 1
+      hookHwnds.push(hwnd)
       assert.equal(typeof hwnd, 'number')
       return [
         { x: 10.4, y: 20, width: 100, height: 40 },
@@ -122,8 +124,11 @@ describe('release .173 reflex seam checks', () => {
     })
 
     i1.warmSecureRegionsProvider()
-    await new Promise((r) => setTimeout(r, 20))
+    for (let i = 0; i < 50 && hookCalls < 2; i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
     assert.ok(hookCalls >= 2, 'warmSecureRegionsProvider should pre-invoke the shared hook')
+    assert.ok(hookHwnds.every((h) => h > 0), 'warmSecureRegionsProvider must only query real foreground hwnd (> 0), never hwnd=0: ' + JSON.stringify(hookHwnds))
 
     // Explicit provider takes precedence over global hook; thrown error fails closed.
     const m2 = new ReflexManager({

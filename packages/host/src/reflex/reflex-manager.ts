@@ -9,6 +9,7 @@ import { dirname, basename, join, delimiter, resolve as resolvePath } from 'node
 import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { requireKoffi } from '../native-images.ts'
 import {
   createDpapiTokenProvider,
   createHttpStreamLLM,
@@ -37,7 +38,7 @@ export interface ReflexManagerOptions {
   bridgePath?: string
   venvPython?: string
   dryRunDefault?: boolean
-  secureRegionsProvider?: (hwnd: number) => Promise<SecureRegionRect[]>
+  secureRegionsProvider?: (hwnd: number, signal?: AbortSignal) => Promise<SecureRegionRect[]>
   onEvent?: (event: ReflexOrbEvent) => void
   tokenProvider?: KimiTokenProvider
   // Optional transport overrides (used by tests with a local fake server; defaults to Kimi).
@@ -66,6 +67,22 @@ export function isReflexDrivingMouse(): boolean {
 
 function sanitizeStderrLine(line: string): string {
   return sanitizeLlmErrorMessage(line)
+}
+
+/** Read the current foreground window handle via user32!GetForegroundWindow (never 0 unless none). */
+function queryForegroundHwnd(): number {
+  if (process.platform !== 'win32') return 0
+  const koffi = requireKoffi<{ load(path: string): { func(signature: string): (...args: unknown[]) => unknown } }>(import.meta.url)
+  const user32 = koffi.load('user32.dll')
+  const getForeground = user32.func('void * __stdcall GetForegroundWindow()')
+  const raw = getForeground()
+  let n = 0
+  if (typeof raw === 'bigint') n = Number(raw)
+  else if (typeof raw === 'number') n = raw
+  else if (raw !== null && raw !== undefined) {
+    try { n = Number((raw as { valueOf?: () => unknown }).valueOf?.() ?? raw) } catch { n = 0 }
+  }
+  return Number.isSafeInteger(n) && n > 0 ? n : 0
 }
 
 /**
@@ -143,7 +160,7 @@ interface PendingCommand {
 export class ReflexManager {
   private readonly opts: ReflexManagerOptions
   private readonly dryRunDefault: boolean
-  private readonly secureRegionsProvider?: (hwnd: number) => Promise<SecureRegionRect[]>
+  private readonly secureRegionsProvider?: (hwnd: number, signal?: AbortSignal) => Promise<SecureRegionRect[]>
   private readonly tokenProvider: KimiTokenProvider
 
   private child: ChildProcessWithoutNullStreams | null = null
@@ -198,12 +215,15 @@ export class ReflexManager {
     return this.llmClient
   }
 
-  private resolveSecureRegionsProvider(): ((hwnd: number) => Promise<SecureRegionRect[]>) | undefined {
-    if (this.secureRegionsProvider) return this.secureRegionsProvider
+  private resolveSecureRegionsProvider(): ((hwnd: number, signal?: AbortSignal) => Promise<SecureRegionRect[]>) | undefined {
+    if (this.secureRegionsProvider) {
+      const custom = this.secureRegionsProvider
+      return (hwnd: number, signal?: AbortSignal): Promise<SecureRegionRect[]> => custom(hwnd, signal)
+    }
     const shared = (globalThis as unknown as Record<string, unknown>)[GLOBAL_SECURE_REGIONS_HOOK]
     if (typeof shared !== 'function') return undefined
-    return async (hwnd: number): Promise<SecureRegionRect[]> => {
-      const rects = await (shared as (h: number) => Promise<readonly SecureRegionRect[]>)(hwnd)
+    return async (hwnd: number, signal?: AbortSignal): Promise<SecureRegionRect[]> => {
+      const rects = await (shared as (h: number, s?: AbortSignal) => Promise<readonly SecureRegionRect[]>)(hwnd, signal)
       return Array.isArray(rects)
         ? rects.map((r) => ({ x: r.x, y: r.y, width: r.width, height: r.height }))
         : []
@@ -213,8 +233,30 @@ export class ReflexManager {
   private warmSecureRegionsProvider(): void {
     const provider = this.resolveSecureRegionsProvider()
     if (!provider) return
-    // Pre-start/pre-load the shared UIA PowerShell helper before frame 1 so cold start never trips the 750ms mask budget.
-    void Promise.resolve().then(() => provider(0)).catch(() => { /* per-frame timeout enforces fail-closed */ })
+    // Never call provider(0): a desktop-wide UIA FindAll takes 1.6~3.9s cold and monopolizes the serial UIA queue.
+    // Warm ONLY the current foreground window subtree (~35ms warm) with a 1200ms AbortSignal budget so stale
+    // requests never linger in the UIA queue. Best-effort, fire-and-forget, never blocks start.
+    void Promise.resolve().then(async () => {
+      let fgHwnd = 0
+      try {
+        fgHwnd = queryForegroundHwnd()
+      } catch {
+        return
+      }
+      if (fgHwnd <= 0) return
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => {
+        try { ctrl.abort() } catch { /* ignore */ }
+      }, 1200)
+      if (typeof timer.unref === 'function') timer.unref()
+      try {
+        await provider(fgHwnd, ctrl.signal)
+      } catch {
+        // Best-effort warm-up: per-frame secure_regions requests and bridge Gate 2.5 handle verification.
+      } finally {
+        clearTimeout(timer)
+      }
+    }).catch(() => { /* never reject */ })
   }
 
   private isChildAlive(c: ChildProcessWithoutNullStreams | null = this.child): c is ChildProcessWithoutNullStreams {
@@ -562,16 +604,21 @@ export class ReflexManager {
       }
       return
     }
+    const ctrl = new AbortController()
     try {
-      const providerPromise = provider(hwnd)
       let timer: ReturnType<typeof setTimeout> | undefined
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('secureRegionsProvider timeout')), 750)
+        // 1500ms stays strictly below bridge.py's 1800ms frame mask timeout, and aborts the UIA request
+        // so queued items are skipped (signal.aborted) or running ones cancelled instead of piling up.
+        timer = setTimeout(() => {
+          try { ctrl.abort() } catch { /* ignore */ }
+          reject(new Error('secureRegionsProvider timeout'))
+        }, 1500)
         if (typeof timer.unref === 'function') timer.unref()
       })
       let rects: SecureRegionRect[]
       try {
-        rects = await Promise.race([providerPromise, timeoutPromise])
+        rects = await Promise.race([provider(hwnd, ctrl.signal), timeoutPromise])
       } finally {
         if (timer) clearTimeout(timer)
       }
