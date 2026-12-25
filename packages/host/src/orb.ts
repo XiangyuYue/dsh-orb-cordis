@@ -484,7 +484,7 @@ export class OrbRuntime {
   /** One cancellation per epoch. An early keyword and its final ASR reuse this promise. */
   private turnCancel: { epoch: number, promise: Promise<void> } | undefined
   /** The old turn is being stopped; send this text as a new task after its turn/end. */
-  private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[]; speechId?: string; source: TurnSource } | undefined
+  private pendingPrompt: { text: string; key: string; sessionId?: string; parts: readonly PromptPart[]; speechId?: string; source: TurnSource; alreadyRotated?: boolean } | undefined
   /** Steps whose first tool-call delta already told voice that the preceding text was mid-turn. */
   private readonly toolVoiceSteps = new Set<string>()
   private child: ChildProcess | undefined
@@ -1288,6 +1288,9 @@ export class OrbRuntime {
     // Store the attachments first: the durable ids are what let the phone redraw the message as a
     // photo instead of the `[图片] 文件名` line, and they survive a reconnect.
     const prepared = await this.prepareAttachments(attachments)
+    // Rotate before publishing the user bubble: newSession/resetTranscript clears blocks and
+    // resets the session id, which would otherwise orphan or wipe the just-sent bubble.
+    await this.maybeRotateSession()
     // A typed send (or the page's command-mode voice prompt) is the newest intent. It
     // preempts a running turn, or a previous voice command still waiting for its turn/end.
     const key = `user:${randomUUID()}`
@@ -1297,7 +1300,7 @@ export class OrbRuntime {
     // The bubble is what the phone reads back after a reconnect, so an image or a document
     // must leave a trace even when the sender typed nothing.
     this.block(key, 'user', attachmentBubble(trimmed, attachments), false, 'set')
-    return await this.preempt(trimmed, key, prepared.parts, undefined, undefined, source)
+    return await this.preempt(trimmed, key, prepared.parts, undefined, undefined, source, true)
   }
 
   /**
@@ -1551,7 +1554,7 @@ export class OrbRuntime {
   }
 
   /** Start one new turn on the current session. The caller owns the user bubble. */
-  private async submitPrompt(rawTrimmed: string, parts: readonly PromptPart[] = [], speechId?: string, source: TurnSource = 'ball', key?: string): Promise<PromptOutcome> {
+  private async submitPrompt(rawTrimmed: string, parts: readonly PromptPart[] = [], speechId?: string, source: TurnSource = 'ball', key?: string, alreadyRotated = false): Promise<PromptOutcome> {
     // 幂等：同一句话被重复提交时，不要把记忆前缀再叠一层。
     const trimmed = this.stripMemoryPrefix(rawTrimmed)
     this.lastPromptText = trimmed
@@ -1569,7 +1572,7 @@ export class OrbRuntime {
     this.voice.activity()
     this.turnInterrupted = false
     // 聊得太久就先归档再换会话：这一步必须在 beginTurn 之前，否则新会话拿到的是上一轮的状态。
-    await this.maybeRotateSession()
+    if (!alreadyRotated) await this.maybeRotateSession()
     // 不再换会话：前台留在原地，重活交给 code_agent 派出去的 Worker（文章第 2 节）。
     this.beginTurn(speechId, source)
     // 记忆必须先落进 AGENTS.md 再发这条消息：模型的指令是在回合开始时读的。
@@ -1626,7 +1629,7 @@ export class OrbRuntime {
    * 一句最新的用户命令：停掉旧轮和旧语音，等旧轮真正结束后，把这句话当成新消息另起一轮。
    * 打字、语音命令和插话都走这里；旧轮还在跑时不能立刻开始下一轮（官方要求同一会话只有一轮）。
    */
-  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = [], speechId?: string, speechTurn?: number, source: TurnSource = 'ball'): Promise<PromptOutcome> {
+  private async preempt(trimmed: string, key: string, parts: readonly PromptPart[] = [], speechId?: string, speechTurn?: number, source: TurnSource = 'ball', alreadyRotated = false): Promise<PromptOutcome> {
     if (speechTurn !== undefined && speechTurn !== this.turnEpoch) {
       this.voiceTrace.mark('stale-interject', { speechId, turn: speechTurn, outcome: 'dropped' })
       return { ok: false, message: '这条语音指令已经过期。' }
@@ -1636,10 +1639,10 @@ export class OrbRuntime {
     this.voice.activity()
 
     if (!this.turnRunning || this.sessionId === undefined) {
-      return await this.submitPrompt(trimmed, parts, speechId, source, key)
+      return await this.submitPrompt(trimmed, parts, speechId, source, key, alreadyRotated)
     }
 
-    const pending = { text: trimmed, key, sessionId: this.sessionId, parts, speechId, source }
+    const pending = { text: trimmed, key, sessionId: this.sessionId, parts, speechId, source, alreadyRotated }
     this.pendingPrompt = pending
     // Stop the old speaker immediately, before cancel() and the eventual turn/end. The
     // remaining old-turn text stays muted until beginTurn rebuilds the queue.
@@ -1693,10 +1696,11 @@ export class OrbRuntime {
     }
     this.coWatch.yieldForUser()
     const prepared = await this.prepareAttachments(attachments)
+    await this.maybeRotateSession()
     const key = `user:${randomUUID()}`
     if (prepared.view.length > 0) this.blockAttachments.set(key, prepared.view)
     this.block(key, 'user', attachmentBubble(trimmed, attachments), false, 'set')
-    return await this.preempt(trimmed, key, prepared.parts, context.speechId, context.turn, source)
+    return await this.preempt(trimmed, key, prepared.parts, context.speechId, context.turn, source, true)
   }
 
   /** Only an acoustic keyword cancels before the final utterance; ordinary speech just ducks TTS. */
@@ -1755,7 +1759,7 @@ export class OrbRuntime {
       this.dropBlock(pending.key)
       return
     }
-    void this.submitPrompt(pending.text, pending.parts, pending.speechId, pending.source, pending.key)
+    void this.submitPrompt(pending.text, pending.parts, pending.speechId, pending.source, pending.key, pending.alreadyRotated ?? false)
   }
 
   /** Drop a waiting command because a newer input or a stop replaced it. */
@@ -2748,12 +2752,13 @@ export class OrbRuntime {
 
   /** Remove one block everywhere: map, order, and the ball's DOM. */
   private dropBlock(key: string): void {
+    const removedKind = this.blocks.get(key)?.kind
     this.blockAttachments.delete(key)
     if (!this.blocks.delete(key)) return
     const at = this.blockOrder.indexOf(key)
     if (at >= 0) this.blockOrder.splice(at, 1)
     this.dirty.delete(key)
-    this.publish({ type: 'block-drop', key })
+    this.publish({ type: 'block-drop', key, ...(removedKind !== undefined ? { kind: removedKind } : {}) })
   }
 
   /** Write one content part. Returns the key it landed on, or `undefined` when the part is skipped. */

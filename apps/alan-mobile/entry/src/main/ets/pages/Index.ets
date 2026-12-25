@@ -16,6 +16,23 @@ import { uploadAttachment } from '../mobile/Uploader'
 import { AvatarStore, AvatarView, AVATAR_PRESET_IDS } from '../mobile/AvatarStore'
 import { ChatLook, ChatLookStore } from '../mobile/ChatLookStore'
 import { VoiceInputController } from '../mobile/VoiceInputController'
+import {
+  BlockDropInput,
+  MergeSnapshotHooks,
+  MergeSnapshotResult,
+  MAX_DROPPED_CLIENTS,
+  SENDING_TIMEOUT_MS,
+  collectInflightBlocks,
+  decideBlockDropAction,
+  formatFailureNotice,
+  mergeInflightIntoBase,
+  mergeSnapshotBlocks,
+  noticeTone,
+  planDisconnectConvergence,
+  shouldClearNoticeOnHello,
+  shouldIgnoreDraftEcho,
+  shouldPreserveRecentDraft
+} from '../mobile/ChatMergeLogic'
 import { CLOUD_HTTP_BASE, caPathFor } from '../mobile/CloudTls'
 import { publishWidgetData, refreshAllForms } from '../entryformability/EntryFormAbility'
 import {
@@ -185,6 +202,16 @@ struct Index {
   /** Outcomes already applied once, so late error/block-drop frames cannot restore twice. */
   private readonly handledFailureClients: Set<string> = new Set()
   private readonly handledDropKeys: Set<string> = new Set()
+  /** Ids/keys whose block-drop already restored or failed-marked the bubble; next error is swallowed once. */
+  private readonly droppedRestoredClients: Set<string> = new Set()
+  private droppedRestoredOrder: string[] = []
+  private lastDraftProgrammaticAt: number = 0
+  private lastDraftBeforeProgrammatic: string = ''
+  private draftDirtyAt: number = 0
+  private lastImportantNoticeAt: number = 0
+  private voiceGen: number = 0
+  private voiceSentGen: number = -1
+  private lastVoiceTextAt: number = 0
   /** clientId -> server user keys known BEFORE its socket send. Never persisted across restart. */
   private readonly sendBaselines: Map<string, string[]> = new Map()
   private saveMessagesTimer: number = -1
@@ -218,7 +245,7 @@ struct Index {
     const lastSession = this.cacheStore.getLastSessionId()
     this.sessionId = lastSession
     this.messages = this.withOutboxBlocks(this.cacheStore.loadMessages(lastSession), lastSession)
-    this.draft = this.cacheStore.loadDraft(lastSession)
+    this.setDraftProgrammatic(this.cacheStore.loadDraft(lastSession), false)
     const first = saved.endpoint.trim() !== '' ? saved.endpoint : saved.fallback
     this.voicePlayer = new VoicePlayer(context, first, saved.token, {
       onPlaying: (playing: boolean) => { this.voicePlaying = playing },
@@ -392,6 +419,7 @@ struct Index {
         this.connectionDetail = detail
         this.lastFailure = detail
       }
+      this.handleDisconnectInflight()
       // The HTTP probe explains a bare socket failure asynchronously; it never blocks the race.
       void this.diagnose()
       return
@@ -535,17 +563,21 @@ struct Index {
   }
 
   private setDraftFromVoice(value: string): void {
-    this.draft = value.length > MAX_DRAFT_CHARS ? value.substring(0, MAX_DRAFT_CHARS) : value
-    this.schedulePersistDraft()
+    this.setDraftProgrammatic(value, false)
   }
 
   private onVoiceText(text: string, finalText: boolean): void {
+    // Once this voice segment has been sent, late partial/final callbacks must never overwrite draft.
+    if (this.voiceSentGen === this.voiceGen) return
     const joined = joinVoiceText(this.preVoiceDraft, text)
     if (joined === '') return
+    this.lastVoiceTextAt = Date.now()
     this.setDraftFromVoice(joined)
     if (finalText && this.voiceDirect && joined.trim() !== '') {
       const mode = this.running && this.pcOnline !== false ? 'interject' : 'prompt'
-      void this.sendDraft(mode)
+      void this.sendDraft(mode, true)
+    } else if (finalText) {
+      this.notice = '语音已识别填入输入框，确认后点发送'
     }
   }
 
@@ -553,6 +585,7 @@ struct Index {
     const voice = this.voice
     if (voice === null) return
     if (voice.isActive()) { voice.finish(); return }
+    this.voiceGen += 1
     this.preVoiceDraft = this.draft
     this.voiceDetail = ''
     if (this.voiceDetailTimer >= 0) { clearTimeout(this.voiceDetailTimer); this.voiceDetailTimer = -1 }
@@ -571,6 +604,8 @@ struct Index {
   }
 
   private cancelVoice(): void {
+    // Invalidate any late callbacks of the cancelled segment until the next toggleMic starts a new gen.
+    this.voiceSentGen = this.voiceGen
     this.voice?.cancel()
     this.voiceActive = false
     this.voiceState = 'idle'
@@ -795,13 +830,43 @@ struct Index {
     this.cacheStore?.saveOutbox(this.outbox)
   }
 
+  private setDraftProgrammatic(v: string, syncPersist: boolean = false): void {
+    const old = this.draft
+    const bounded = v.length > MAX_DRAFT_CHARS ? v.substring(0, MAX_DRAFT_CHARS) : v
+    this.draft = bounded
+    this.lastDraftBeforeProgrammatic = old
+    this.lastDraftProgrammaticAt = Date.now()
+    if (bounded.trim() !== '') this.draftDirtyAt = Date.now()
+    if (syncPersist) {
+      if (this.saveDraftTimer >= 0) { clearTimeout(this.saveDraftTimer); this.saveDraftTimer = -1 }
+      this.cacheStore?.saveDraft(this.sessionId, bounded)
+    } else {
+      this.schedulePersistDraft()
+    }
+  }
+
+  private setImportantNotice(text: string): void {
+    this.notice = text
+    this.lastImportantNoticeAt = Date.now()
+  }
+
+  private noticeColor(): string {
+    const tone = noticeTone(this.notice)
+    if (tone === 'danger') return DANGER
+    if (tone === 'warning') return '#B8510C'
+    return this.textSecondary()
+  }
+
   private onDraftChange(value: string): void {
+    if (value === this.draft) return
+    if (shouldIgnoreDraftEcho(value, this.draft, this.lastDraftBeforeProgrammatic, Date.now() - this.lastDraftProgrammaticAt)) return
     if (value.length > MAX_DRAFT_CHARS) {
       this.draft = value.substring(0, MAX_DRAFT_CHARS)
       this.notice = `单条草稿最多保留 ${MAX_DRAFT_CHARS} 字，超出部分已截断。`
     } else {
       this.draft = value
     }
+    if (this.draft.trim() !== '') this.draftDirtyAt = Date.now()
     this.schedulePersistDraft()
   }
 
@@ -1013,69 +1078,44 @@ struct Index {
     return false
   }
 
-  /** Snapshot merge: queued/failed are never matched; only a NEW user key may confirm sending. */
+  /** Snapshot merge delegates to pure mergeSnapshotBlocks (30s sending timeout, baseline-protected). */
   private mergeSnapshot(server: MobileBlock[], base: MobileBlock[]): MobileBlock[] {
-    const serverBlocks: MobileBlock[] = []
-    for (const item of server) serverBlocks.push(copyBlock(item))
-    const localOptimistic: MobileBlock[] = []
-    const seen: Set<string> = new Set()
-    for (const item of base) {
-      if (item.localState === undefined || seen.has(item.key)) continue
-      seen.add(item.key)
-      if (item.localState === 'queued' && !this.outbox.some((entry: OutboxItem) => entry.key === item.key)) continue
-      localOptimistic.push(item)
-    }
-    for (const item of this.outbox) {
-      if (item.sessionId !== '' && item.sessionId !== this.sessionId) continue
-      if (seen.has(item.key)) continue
-      seen.add(item.key)
-      localOptimistic.push(this.outboxBlock(item))
-    }
-    const kept: MobileBlock[] = []
-    const used: Set<string> = new Set()
-    for (const local of localOptimistic) {
-      if (local.localState !== 'sending' && local.localState !== 'accepted') {
-        // queued was never on a socket; failed needs explicit retry. Neither may be swallowed by history.
-        kept.push(local)
-        continue
-      }
-      let matchKey = ''
-      for (let i = 0; i < serverBlocks.length; i++) {
-        const candidate = serverBlocks[i]
-        if (candidate.kind !== 'user' || used.has(candidate.key)) continue
-        if (this.wasKnownBeforeSend(local.key, candidate.key)) continue
-        if (this.matchesOutgoing(local, candidate.text)) {
-          matchKey = candidate.key
-          break
+    const hooks: MergeSnapshotHooks<MobileBlock, OutboxItem> = {
+      copyServer: (item: MobileBlock): MobileBlock => copyBlock(item),
+      copyWithState: (item: MobileBlock, state: string, at: number): MobileBlock => copyBlockWithState(item, state, at),
+      fromOutbox: (item: OutboxItem): MobileBlock => this.outboxBlock(item),
+      hasOutboxKey: (key: string): boolean => this.outbox.some((entry: OutboxItem) => entry.key === key),
+      wasKnownBeforeSend: (localKey: string, serverKey: string): boolean => this.wasKnownBeforeSend(localKey, serverKey),
+      matchesOutgoing: (local: MobileBlock, serverText: string): boolean => this.matchesOutgoing(local, serverText),
+      onMatched: (local: MobileBlock, matchKey: string): void => {
+        const record = this.outgoing.get(local.key)
+        if (record === undefined) return
+        record.serverKey = matchKey
+        this.removeOutboxByClient(record.clientId)
+        if (local.localState === 'accepted') {
+          this.sendBaselines.delete(record.clientId)
+          this.outgoing.delete(record.key)
+        } else {
+          this.serverOutgoing.set(matchKey, local.key)
         }
-      }
-      const record = this.outgoing.get(local.key)
-      if (matchKey !== '') {
-        used.add(matchKey)
-        if (record !== undefined) {
-          record.serverKey = matchKey
-          this.removeOutboxByClient(record.clientId)
-          if (local.localState === 'accepted') {
-            // Acked and now replaced by its durable block: no pending state remains.
-            this.sendBaselines.delete(record.clientId)
-            this.outgoing.delete(record.key)
-          } else {
-            this.serverOutgoing.set(matchKey, local.key)
-          }
-        }
-        continue
-      }
-      let next = local
-      if (local.localState === 'sending' && local.localAt !== undefined && Date.now() - local.localAt > 300000) {
-        next = copyBlockWithState(local, 'failed', local.localAt)
+      },
+      onTimeout: (local: MobileBlock): void => {
+        const record = this.outgoing.get(local.key)
         if (record !== undefined) {
           this.markOutboxFailed(record.clientId)
           this.sendBaselines.delete(record.clientId)
         }
+        for (const item of this.outbox) {
+          if (item.key === local.key) this.markOutboxFailed(item.clientId)
+        }
       }
-      kept.push(next)
     }
-    return serverBlocks.concat(kept)
+    const merged: MergeSnapshotResult<MobileBlock> = mergeSnapshotBlocks<MobileBlock, OutboxItem>(
+      server, base, this.outbox, this.sessionId, Date.now(), SENDING_TIMEOUT_MS, hooks)
+    if (merged.timedOutCount > 0) {
+      this.setImportantNotice('有消息长时间未收到电脑回执，已标为未发出，点按气泡可重试')
+    }
+    return merged.blocks
   }
 
   private handleEvent(event: ServerEvent): void {
@@ -1142,6 +1182,8 @@ struct Index {
       this.sendBaselines.clear()
       this.handledFailureClients.clear()
       this.handledDropKeys.clear()
+      this.droppedRestoredClients.clear()
+      this.droppedRestoredOrder = []
       this.failOutboxSending()
       this.running = false
       this.updateMessages(this.withOutboxBlocks([], this.sessionId))
@@ -1171,21 +1213,15 @@ struct Index {
     const nextSession = event.sessionId ?? ''
     let merged: MobileBlock[]
     if (nextSession !== this.sessionId) {
-      // Never mix two sessions in one list: save the old draft/transcript, then load the new one.
+      // Never mix two sessions in one list, but keep local in-flight bubbles and fresh restored drafts.
       this.cacheStore?.saveMessages(this.sessionId, this.messages)
       this.cacheStore?.saveDraft(this.sessionId, this.draft)
-      this.outgoing.clear()
-      this.serverOutgoing.clear()
-      this.pendingInterjects.clear()
-      this.sendBaselines.clear()
-      this.handledFailureClients.clear()
-      this.handledDropKeys.clear()
-      this.failOutboxSending()
+      const inflight = this.retainInflightOnSessionChange()
       this.sessionId = nextSession
       this.cacheStore?.setLastSessionId(nextSession)
       const cached = this.cacheStore === null ? [] : this.cacheStore.loadMessages(nextSession)
-      const base = this.withOutboxBlocks(cached, nextSession)
-      this.draft = this.cacheStore === null ? '' : this.cacheStore.loadDraft(nextSession)
+      const base = mergeInflightIntoBase(this.withOutboxBlocks(cached, nextSession), inflight)
+      this.loadSessionDraftPreservingRecent(nextSession)
       merged = this.mergeSnapshot(event.messages ?? [], base)
     } else {
       this.cacheStore?.setLastSessionId(nextSession)
@@ -1194,7 +1230,7 @@ struct Index {
     this.updateMessages(merged)
     this.running = event.running === true
     this.voicePlayer?.sync(event.audio ?? [])
-    this.notice = ''
+    if (shouldClearNoticeOnHello(this.notice, this.lastImportantNoticeAt, Date.now())) this.notice = ''
     if (!this.initialHelloHandled) {
       this.initialHelloHandled = true
       this.stickToBottom = true
@@ -1206,23 +1242,107 @@ struct Index {
     void this.flushOutbox()
   }
 
+  private retainInflightOnSessionChange(): MobileBlock[] {
+    const inflight = collectInflightBlocks(this.messages)
+    const keepLocalKeys: Set<string> = new Set()
+    const keepClientIds: Set<string> = new Set()
+    for (const b of inflight) {
+      keepLocalKeys.add(b.key)
+      keepClientIds.add(b.key)
+      const rec = this.outgoing.get(b.key)
+      if (rec !== undefined) {
+        keepLocalKeys.add(rec.key)
+        keepClientIds.add(rec.clientId)
+      }
+    }
+    for (const item of this.outbox) {
+      if (item.localState !== 'sending') continue
+      keepLocalKeys.add(item.key)
+      keepClientIds.add(item.clientId)
+      const rec = this.outgoing.get(item.key)
+      if (rec !== undefined) {
+        keepLocalKeys.add(rec.key)
+        keepClientIds.add(rec.clientId)
+      }
+    }
+    const dropOut: string[] = []
+    this.outgoing.forEach((rec: OutgoingDraft, k: string) => {
+      if (!keepLocalKeys.has(k) && !keepClientIds.has(rec.clientId)) dropOut.push(k)
+    })
+    for (const k of dropOut) this.outgoing.delete(k)
+    const dropServer: string[] = []
+    this.serverOutgoing.forEach((localKey: string, serverKey: string) => {
+      if (!keepLocalKeys.has(localKey)) dropServer.push(serverKey)
+    })
+    for (const sk of dropServer) this.serverOutgoing.delete(sk)
+    const dropBase: string[] = []
+    this.sendBaselines.forEach((_: string[], cid: string) => {
+      if (!keepClientIds.has(cid)) dropBase.push(cid)
+    })
+    for (const cid of dropBase) this.sendBaselines.delete(cid)
+    this.pendingInterjects.clear()
+    this.handledFailureClients.clear()
+    this.handledDropKeys.clear()
+    this.droppedRestoredClients.clear()
+    this.droppedRestoredOrder = []
+    return inflight
+  }
+
+  private loadSessionDraftPreservingRecent(nextSession: string): void {
+    const loaded = this.cacheStore === null ? '' : this.cacheStore.loadDraft(nextSession)
+    const lastActivity = Math.max(this.lastDraftProgrammaticAt, this.draftDirtyAt)
+    if (shouldPreserveRecentDraft(this.draft, loaded, Date.now() - lastActivity)) {
+      this.setDraftProgrammatic(this.draft, true)
+      this.cacheStore?.saveDraft(nextSession, this.draft)
+    } else {
+      this.setDraftProgrammatic(loaded, true)
+    }
+  }
+
+  private handleDisconnectInflight(): void {
+    const plan = planDisconnectConvergence(this.outbox, this.messages)
+    if (!plan.hadSending) return
+    this.failOutboxSending()
+    const failedKeys: Set<string> = new Set(plan.failedBubbleKeys)
+    const list: MobileBlock[] = []
+    let changed = false
+    for (const item of this.messages) {
+      if (item.kind === 'user' && item.localState === 'sending' && failedKeys.has(item.key)) {
+        list.push(copyBlockWithState(item, 'failed', item.localAt === undefined ? Date.now() : item.localAt))
+        changed = true
+      } else {
+        list.push(item)
+      }
+    }
+    if (changed) this.updateMessages(list)
+    const orphanKeys: string[] = []
+    const orphanClients: string[] = []
+    this.outgoing.forEach((rec: OutgoingDraft, k: string) => {
+      if (rec.serverKey === '') {
+        orphanKeys.push(k)
+        orphanClients.push(rec.clientId)
+      }
+    })
+    for (const k of orphanKeys) this.outgoing.delete(k)
+    for (const cid of orphanClients) {
+      this.sendBaselines.delete(cid)
+      this.pendingInterjects.delete(cid)
+    }
+    this.setImportantNotice('连接已断开：未确认发出的消息已标为「未发出」，点气泡可重试')
+  }
+
   private switchSession(nextSession: string): void {
     if (nextSession === this.sessionId) return
     this.cacheStore?.saveMessages(this.sessionId, this.messages)
     this.cacheStore?.saveDraft(this.sessionId, this.draft)
+    const inflight = this.retainInflightOnSessionChange()
     this.sessionId = nextSession
     this.cacheStore?.setLastSessionId(nextSession)
-    this.outgoing.clear()
-    this.serverOutgoing.clear()
-    this.pendingInterjects.clear()
-    this.sendBaselines.clear()
-    this.handledFailureClients.clear()
-    this.handledDropKeys.clear()
-    this.failOutboxSending()
     this.running = false
-    this.draft = this.cacheStore === null ? '' : this.cacheStore.loadDraft(nextSession)
     const cached = this.cacheStore === null ? [] : this.cacheStore.loadMessages(nextSession)
-    this.updateMessages(this.withOutboxBlocks(cached, nextSession))
+    const base = mergeInflightIntoBase(this.withOutboxBlocks(cached, nextSession), inflight)
+    this.loadSessionDraftPreservingRecent(nextSession)
+    this.updateMessages(this.mergeSnapshot([], base))
     this.scrollToBottom(false)
     // Pull the new session's snapshot once; if the throttle blocks it, retry once after 2.1s.
     if (!(this.client?.sync() ?? false)) {
@@ -1358,12 +1478,76 @@ struct Index {
    * and clientId) and move the text exactly once: into an EMPTY draft, or keep ONE failed bubble
    * when the user has typed new content. Accepted/error never clear the new draft.
    */
+  private rememberDroppedRestored(clientId: string, localKey: string, key: string): void {
+    const ids: string[] = []
+    if (clientId !== '') ids.push(clientId)
+    if (localKey !== '' && !ids.includes(localKey)) ids.push(localKey)
+    if (key !== '' && !ids.includes(key)) ids.push(key)
+    for (const id of ids) {
+      if (!this.droppedRestoredClients.has(id)) {
+        this.droppedRestoredClients.add(id)
+        this.droppedRestoredOrder.push(id)
+      }
+    }
+    while (this.droppedRestoredOrder.length > MAX_DROPPED_CLIENTS) {
+      const oldest = this.droppedRestoredOrder.shift()
+      if (oldest !== undefined) this.droppedRestoredClients.delete(oldest)
+    }
+  }
+
+  private consumeDroppedRestored(candidates: string[]): boolean {
+    let hit = false
+    for (const id of candidates) {
+      if (id !== '' && this.droppedRestoredClients.has(id)) {
+        this.droppedRestoredClients.delete(id)
+        const at = this.droppedRestoredOrder.indexOf(id)
+        if (at >= 0) this.droppedRestoredOrder.splice(at, 1)
+        hit = true
+      }
+    }
+    return hit
+  }
+
+  private cleanupDroppedTracking(clientId: string, localKey: string, key: string, record: OutgoingDraft | undefined, removeBubble: boolean): void {
+    this.handledFailureClients.add(clientId)
+    if (localKey !== '') this.handledFailureClients.add(localKey)
+    if (key !== '') this.handledFailureClients.add(key)
+    if (record !== undefined) {
+      this.handledFailureClients.add(record.clientId)
+      this.sendBaselines.delete(record.clientId)
+      this.pendingInterjects.delete(record.clientId)
+      if (record.serverKey !== '') this.serverOutgoing.delete(record.serverKey)
+      if (removeBubble) this.outgoing.delete(record.key)
+      else record.serverKey = ''
+    }
+    this.serverOutgoing.delete(key)
+    this.pendingInterjects.delete(clientId)
+    const stalePending: string[] = []
+    this.pendingInterjects.forEach((value: string, client: string) => {
+      if (value === localKey || client === clientId) stalePending.push(client)
+    })
+    for (const client of stalePending) this.pendingInterjects.delete(client)
+    if (removeBubble) {
+      const keptOutbox = this.outbox.filter((item: OutboxItem) =>
+        !(item.clientId === clientId || (localKey !== '' && item.key === localKey) || (record !== undefined && item.clientId === record.clientId)))
+      if (keptOutbox.length !== this.outbox.length) {
+        this.outbox = keptOutbox
+        this.persistOutbox()
+      }
+    }
+  }
+
+  /**
+   * Only locally tracked pending user sends are failures. Streaming assistant/reasoning block-drop
+   * housekeeping removes that exact key only and never touches draft, notice or failure sets.
+   */
   private handleBlockDrop(key: string): void {
-    if (this.handledDropKeys.has(key)) return
+    if (key === '' || this.handledDropKeys.has(key)) return
     this.handledDropKeys.add(key)
+    let localKey = key
     const mapped = this.serverOutgoing.get(key)
-    let localKey = mapped === undefined ? key : mapped
-    let record = this.outgoing.get(localKey)
+    if (mapped !== undefined && mapped !== '') localKey = mapped
+    let record: OutgoingDraft | undefined = this.outgoing.get(localKey)
     if (record === undefined) {
       const pending = this.pendingInterjects.get(key)
       if (pending !== undefined) {
@@ -1376,69 +1560,109 @@ struct Index {
         if (record === undefined && candidate.serverKey === key) record = candidate
       })
     }
-    if (record !== undefined) {
-      localKey = record.key
-      this.handledFailureClients.add(record.clientId)
-      this.pendingInterjects.delete(record.clientId)
-      this.handledFailureClients.add(localKey)
-    } else {
-      this.handledFailureClients.add(localKey)
-    }
+    if (record !== undefined) localKey = record.key
+
     const list = this.messages.slice()
     let index = list.findIndex((item: MobileBlock) => item.key === key)
     if (index < 0) {
       index = list.findIndex((item: MobileBlock) => item.key === localKey && item.localState !== undefined)
     }
-    let removed: MobileBlock | null = null
-    if (index >= 0) removed = list[index]
-    if (removed === null && record === undefined) return
-    let restoreText = ''
-    if (record !== undefined) restoreText = record.text
-    else if (removed !== null && removed.kind === 'user') restoreText = visibleText(removed.text)
-    const hasNewDraft = this.draft.trim() !== ''
-    if (!hasNewDraft) {
-      // The empty composer receives the only copy; remove both the durable/server block and any
-      // optimistic placeholder carrying the same local key.
+    const removed: MobileBlock | undefined = index >= 0 ? list[index] : undefined
+    let localBubbleIndex = list.findIndex((item: MobileBlock) => item.key === localKey && item.localState !== undefined)
+    if (localBubbleIndex < 0) localBubbleIndex = list.findIndex((item: MobileBlock) => item.key === key && item.localState !== undefined)
+
+    let clientId = record !== undefined ? record.clientId : ''
+    if (clientId === '') {
+      for (const item of this.outbox) {
+        if (item.key === localKey || item.key === key) { clientId = item.clientId; break }
+      }
+    }
+    if (clientId === '') {
+      let foundClient = ''
+      this.pendingInterjects.forEach((value: string, client: string) => {
+        if (foundClient === '' && (value === localKey || client === key)) foundClient = client
+      })
+      clientId = foundClient
+    }
+    if (clientId === '') clientId = localKey !== '' ? localKey : key
+
+    const blockLocalState = removed !== undefined && removed.localState !== undefined ? removed.localState : ''
+    const input: BlockDropInput = {
+      key: key,
+      localKey: localKey,
+      clientId: clientId,
+      hasRecord: record !== undefined,
+      recordText: record !== undefined ? record.text : '',
+      recordTrayCount: record !== undefined ? record.tray.length : 0,
+      blockFound: removed !== undefined,
+      blockKind: removed !== undefined ? removed.kind : '',
+      blockLocalState: blockLocalState,
+      blockVisibleText: removed !== undefined && removed.kind === 'user' ? visibleText(removed.text) : '',
+      draft: this.draft
+    }
+    const action = decideBlockDropAction(input)
+
+    if (action.kind === 'housekeeping-remove') {
+      const kept: MobileBlock[] = []
       let changed = false
-      for (let i = list.length - 1; i >= 0; i--) {
-        const item = list[i]
-        if (item.key === key || (item.key === localKey && item.localState !== undefined)) {
-          list.splice(i, 1)
-          changed = true
-        }
+      for (const item of list) {
+        if (item.key === key) { changed = true; continue }
+        kept.push(item)
       }
-      if (changed) this.updateMessages(list)
-      if (restoreText !== '') {
-        this.draft = restoreText
-        this.schedulePersistDraft()
-      }
-      if (record !== undefined && record.tray.length > 0 && this.tray.length === 0) this.tray = record.tray.slice()
-      this.notice = restoreText !== '' ? '发送未成功，文字已退回输入框。' : '发送未成功，附件已退回输入框。'
-      const stalePending: string[] = []
-      this.pendingInterjects.forEach((value: string, client: string) => { if (value === localKey) stalePending.push(client) })
-      for (const client of stalePending) this.pendingInterjects.delete(client)
-      if (record !== undefined) {
-        this.serverOutgoing.delete(key)
-        this.sendBaselines.delete(record.clientId)
-        this.outgoing.delete(localKey)
-        this.removeOutboxByClient(record.clientId, localKey)
-      } else {
-        this.outgoing.delete(localKey)
-        this.removeOutboxByClient(localKey, localKey)
-      }
+      if (changed) this.updateMessages(kept)
       return
     }
-    // There is already a new draft in the composer. Keep it untouched and turn the failed copy
-    // into a retryable bubble; both texts are distinct user content, neither is duplicated.
-    if (index >= 0 && removed !== null) {
-      const at = removed.localAt === undefined ? Date.now() : removed.localAt
-      list[index] = copyBlockWithState(removed, 'failed', at)
-      this.updateMessages(list)
-    } else if (record !== undefined) {
-      this.failBubble(record.key)
+
+    if (action.markClientDropped) this.rememberDroppedRestored(clientId, localKey, key)
+
+    if (action.kind === 'restore-draft') {
+      const kept: MobileBlock[] = []
+      let changed = false
+      for (const item of list) {
+        if (item.key === key || (item.key === localKey && item.localState !== undefined)) {
+          changed = true
+          continue
+        }
+        kept.push(item)
+      }
+      if (changed) this.updateMessages(kept)
+      this.setDraftProgrammatic(action.restoreText, true)
+      if (record !== undefined && action.restoreTray && this.tray.length === 0) this.tray = record.tray.slice()
+      this.cleanupDroppedTracking(clientId, localKey, key, record, true)
+      this.setImportantNotice(action.notice)
+      return
     }
+
+    // keep-failed-bubble: keep user's draft untouched and leave ONE retryable failed bubble.
+    const now = Date.now()
+    if (localBubbleIndex >= 0) {
+      const target = list[localBubbleIndex]
+      const nextList = list.slice()
+      nextList[localBubbleIndex] = copyBlockWithState(target, 'failed', target.localAt === undefined ? now : target.localAt)
+      this.updateMessages(nextList)
+    } else {
+      const text = record !== undefined ? record.text : (removed !== undefined ? removed.text : '')
+      if (text !== '') {
+        const fallback: MobileBlock = {
+          key: localKey !== '' ? localKey : key, kind: 'user', text: text, running: false, localState: 'failed', localAt: now
+        }
+        if (removed !== undefined && removed.attachments !== undefined) fallback.attachments = removed.attachments
+        const nextList = list.slice()
+        nextList.push(fallback)
+        this.updateMessages(nextList)
+      } else if (record !== undefined) {
+        this.failBubble(record.key)
+      }
+    }
+    this.cleanupDroppedTracking(clientId, localKey, key, record, false)
+    this.markOutboxFailed(clientId)
     if (record !== undefined) this.markOutboxFailed(record.clientId)
-    this.notice = '发送未成功，现有草稿已保留；失败消息可单独重试。'
+    const failedOutIds: string[] = []
+    for (const item of this.outbox) {
+      if ((item.key === localKey || item.key === key) && item.localState !== 'failed') failedOutIds.push(item.clientId)
+    }
+    for (const cid of failedOutIds) this.markOutboxFailed(cid)
+    this.setImportantNotice(action.notice)
   }
 
   private failBubble(key: string): boolean {
@@ -1462,6 +1686,20 @@ struct Index {
    * empty draft, but never twice (drop keys have their own handled set).
    */
   private markOneSendingFailed(clientId: string, detail: string): void {
+    if (clientId !== '') {
+      const recEarly = this.findOutgoingByClient(clientId)
+      if (this.droppedRestoredClients.has(clientId) || (recEarly !== undefined && this.droppedRestoredClients.has(recEarly.key))) {
+        const pendingEarly = this.pendingInterjects.get(clientId)
+        const candidates: string[] = [clientId]
+        if (pendingEarly !== undefined) candidates.push(pendingEarly)
+        if (recEarly !== undefined) {
+          candidates.push(recEarly.key)
+          candidates.push(recEarly.clientId)
+        }
+        this.consumeDroppedRestored(candidates)
+        return
+      }
+    }
     const pendingLocal = this.pendingInterjects.get(clientId)
     let record = this.findOutgoingByClient(clientId)
     if (record === undefined && pendingLocal !== undefined) record = this.outgoing.get(pendingLocal)
@@ -1476,7 +1714,9 @@ struct Index {
     if (pendingLocal !== undefined) this.pendingInterjects.delete(clientId)
     const handled = record !== undefined ? record.clientId : clientId
     if (this.handledFailureClients.has(handled)) {
-      this.notice = detail
+      if (this.notice === '' || Date.now() - this.lastImportantNoticeAt >= 8000) {
+        this.setImportantNotice(formatFailureNotice(detail))
+      }
       return
     }
     this.handledFailureClients.add(handled)
@@ -1485,11 +1725,12 @@ struct Index {
     else if (outSending) localKey = this.outbox[outIndex].key
     const targetKey = record !== undefined && record.serverKey !== '' ? record.serverKey : localKey
     this.failBubble(targetKey)
+    this.markOutboxFailed(clientId)
     if (record !== undefined) {
       this.handledFailureClients.add(record.clientId)
       this.sendBaselines.delete(record.clientId)
     }
-    this.notice = detail
+    this.setImportantNotice(formatFailureNotice(detail))
   }
 
   /** Errors without a matching local clientId never mutate bubbles, outbox or the composer. */
@@ -1498,7 +1739,7 @@ struct Index {
       this.markOneSendingFailed(clientId, detail)
       return
     }
-    this.notice = detail
+    this.setImportantNotice(formatFailureNotice(detail))
   }
 
   private showStatus(text: string): void {
@@ -1533,7 +1774,8 @@ struct Index {
   }
 
   /** One send path for both prompt and interject; interject is never queued offline. */
-  private async sendDraft(mode: string): Promise<void> {
+  private async sendDraft(mode: string, voiceAuto: boolean = false): Promise<void> {
+    this.voiceSentGen = this.voiceGen
     if (this.uploading) return
     const text = this.draft.trim()
     const tray = this.tray.slice()
@@ -1557,8 +1799,7 @@ struct Index {
         return
       }
       if (!this.enqueueOutbox(text)) return
-      this.draft = ''
-      this.schedulePersistDraft()
+      this.setDraftProgrammatic('', false)
       if (pcOffline) {
         this.notice = '电脑离线，已存待发（电脑上线后自动发送）'
         this.showStatus('电脑离线，已存待发（电脑上线后自动发送）')
@@ -1584,9 +1825,8 @@ struct Index {
       key: key, clientId: key, text: text, tray: tray, mode: mode, serverKey: ''
     }
     this.outgoing.set(key, record)
-    this.draft = ''
+    this.setDraftProgrammatic('', false)
     this.tray = []
-    this.schedulePersistDraft()
     this.stickToBottom = true
     this.scrollToBottom(true)
     const ids: string[] = []
@@ -1642,6 +1882,7 @@ struct Index {
     this.sendBaselines.set(key, this.captureServerUserKeys())
     const ok = mode === 'interject' ? live.sendInterject(text, ids, key) : live.sendPrompt(text, ids, key)
     if (!ok) this.markSendingFailed('发送失败：消息未发出。', key)
+    else if (voiceAuto) this.setImportantNotice('语音已发送')
   }
 
   private stopTurn(): void {
@@ -1726,12 +1967,11 @@ struct Index {
       this.notice = '输入框里有新内容，先处理再重试。'
       return
     }
-    this.draft = text
+    this.setDraftProgrammatic(text, false)
     if (tray.length > 0) this.tray = tray
     this.removeMessage(item.key)
     this.outgoing.delete(recordKey)
     if (this.serverOutgoing.get(item.key) !== undefined) this.serverOutgoing.delete(item.key)
-    this.schedulePersistDraft()
     // sendDraft allocates a fresh bubble key / clientId, so a late failure of the previous try
     // cannot mark this retry failed. Failed interjects also come back here and are never auto-sent.
     await this.sendDraft(mode)
@@ -3129,7 +3369,7 @@ struct Index {
           .maxLines(3)
           .fontSize(11)
           .lineHeight(17)
-          .fontColor(this.notice.startsWith('已保存') || this.notice.startsWith('已复制') || this.notice.startsWith('离线') || this.notice.startsWith('正在同步') ? this.textSecondary() : DANGER)
+          .fontColor(this.noticeColor())
           .padding({ left: 20, right: 20, top: 4, bottom: 6 })
       }
       this.Composer()

@@ -648,7 +648,12 @@ function publicEvent(message: unknown): Record<string, unknown> | undefined {
       ...(attachments === undefined ? {} : { attachments }),
     }
   }
-  if (record.type === 'block-drop' && typeof record.key === 'string') return { type: 'block-drop', key: record.key }
+  if (record.type === 'block-drop' && typeof record.key === 'string') {
+    // 只有用户块撤回对手机有恢复草稿的意义；assistant/reasoning/tool 的流式清理撤回会把
+    // 旧版手机端误判成「发送失败退回输入框」。helper 仍收全量 block-drop 清理 DOM。
+    if (record.kind !== 'user' && record.kind !== undefined) return undefined
+    return { type: 'block-drop', key: record.key }
+  }
   if (record.type === 'turn') {
     return {
       type: 'turn', running: record.running === true,

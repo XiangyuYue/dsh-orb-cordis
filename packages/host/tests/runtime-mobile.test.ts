@@ -313,13 +313,20 @@ describe('host orb + mobile gateway', { concurrency: 1 }, () => {
       await waitFor(() => helper.messages.slice(helperMark).some((message) => message.type === 'status' && message.text === '手机回合的状态'))
       await waitFor(() => phone.frames.some((frame) => frame.type === 'status' && frame.text === '手机回合的状态'))
 
-      // block-drop is mirrored too.
+      // User block-drop is mirrored to the phone; non-user (assistant/tool/reasoning)
+      // housekeeping block-drop still goes to the helper DOM but never to the phone.
       const internals = h.runtime as unknown as { block: (...args: unknown[]) => void; dropBlock: (key: string) => void }
       internals.block('temp:drop', 'assistant', '马上删掉', false, 'set')
       await waitFor(() => helper.messages.some((message) => message.type === 'block' && message.key === 'temp:drop'))
       internals.dropBlock('temp:drop')
       await waitFor(() => helper.messages.slice(helperMark).some((message) => message.type === 'block-drop' && message.key === 'temp:drop'))
-      await waitFor(() => phone.frames.some((frame) => frame.type === 'block-drop' && frame.key === 'temp:drop'))
+      const userDropKey = 'user:drop-check'
+      internals.block(userDropKey, 'user', '待撤回的用户消息', false, 'set')
+      await waitFor(() => phone.frames.some((frame) => frame.type === 'block' && frame.key === userDropKey))
+      internals.dropBlock(userDropKey)
+      await waitFor(() => phone.frames.some((frame) => frame.type === 'block-drop' && frame.key === userDropKey))
+      await settle(120)
+      assert.equal(phone.frames.some((frame) => frame.type === 'block-drop' && frame.key === 'temp:drop'), false)
 
       // A completion notice is a desktop-only card: helper yes, phone never.
       h.inject(sessionId, {
@@ -726,6 +733,63 @@ describe('host orb + mobile gateway', { concurrency: 1 }, () => {
       assert.equal(phone.frames.slice(phoneMark).some((frame) => frame.type === 'accepted'), false,
         'a prompt the session refused is never acknowledged as accepted')
       assert.equal(internals.turnRunning, false, 'the failed turn is closed again')
+    } finally {
+      await phone.close()
+      helper.close()
+      h.runtime.stopMobile()
+      h.runtime.halt()
+    }
+  })
+
+  it('rotates before publishing the user bubble so prompts and interjections land in the new session', async () => {
+    const h = boot()
+    const helper = await connectHelper(h.runtime)
+    const port = await startPhone(h.runtime, h.profile)
+    const phone = await connectPhone(port)
+    const internals = h.runtime as unknown as {
+      contextTokens: number
+      sessionId?: string
+      blockOrder: string[]
+      blocks: Map<string, { kind: string; text: string }>
+      onPrompt(text: string, attachments?: readonly unknown[], source?: string): Promise<{ ok: boolean }>
+      interjectCommand(text: string, attachments: readonly unknown[], source: string, context: Record<string, never>): Promise<{ ok: boolean }>
+    }
+    try {
+      // sessionFile lives in shared DSH_HOME across tests in this file: remove it so the
+      // first prompt mints a fresh session instead of adopting an earlier test's saved id.
+      rmSync(dshHomePath('dsh-orb', 'floating-session.json'), { force: true })
+      h.store.setChatMode({ ...h.store.chatMode(), enabled: true, memory: true, workspace: h.workspace })
+      const first = await internals.onPrompt('第一句铺垫', [], 'mobile')
+      assert.equal(first.ok, true)
+      await waitFor(() => h.calls.prompt.length === 1)
+      const oldSessionId = h.calls.prompt[0].sessionId
+      assert.ok(oldSessionId)
+      const createsBefore = h.calls.create.length
+
+      // Over ROTATE_TOKENS (128_000): rotation must complete BEFORE this.block('user').
+      internals.contextTokens = 130_000
+      phone.send({ type: 'prompt', text: '轮换时发的用户消息', clientId: 'rot-user-1' })
+      await waitFor(() => h.calls.prompt.length === 2)
+      assert.equal(h.calls.create.length, createsBefore + 1, 'a user message rotates at most once')
+      const newSessionId = h.calls.prompt[1].sessionId
+      assert.ok(newSessionId && newSessionId !== oldSessionId, 'prompt is admitted to the rotated session')
+
+      const userBlock = [...internals.blocks.entries()].find(([, b]) => b.kind === 'user' && b.text.includes('轮换时发的用户消息'))
+      assert.ok(userBlock, 'user bubble survives rotation in current blocks')
+      assert.ok(internals.blockOrder.includes(userBlock[0]), 'user bubble key is in rotated session blockOrder')
+
+      await waitFor(() => phone.frames.some((f) => f.type === 'block' && f.key === userBlock?.[0]))
+      await settle(150)
+      assert.equal(phone.frames.some((f) => f.type === 'block-drop' && f.key === userBlock?.[0]), false, 'rotated user bubble is never dropped')
+
+      internals.contextTokens = 130_000
+      const createsBeforeInterject = h.calls.create.length
+      const ij = await internals.interjectCommand('轮换时的插话', [], 'ball', {})
+      assert.equal(ij.ok, true)
+      assert.equal(h.calls.create.length, createsBeforeInterject + 1, 'interjection rotates at most once')
+      const ijBlock = [...internals.blocks.entries()].find(([, b]) => b.kind === 'user' && b.text.includes('轮换时的插话'))
+      assert.ok(ijBlock && internals.blockOrder.includes(ijBlock[0]), 'interjection bubble survives in new session blockOrder')
+      assert.ok(internals.sessionId && internals.sessionId !== newSessionId && h.calls.prompt.at(-1)?.sessionId === internals.sessionId, 'interjection lands on its own rotated session')
     } finally {
       await phone.close()
       helper.close()
