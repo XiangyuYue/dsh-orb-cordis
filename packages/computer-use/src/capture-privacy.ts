@@ -44,6 +44,19 @@ export async function queryUiaSecureRegions(hwnd: number | undefined, signal?: A
 }
 
 /**
+ * Share this query on `globalThis` so dsh-orb's host reflex bridge (same Node process, separate bundle
+ * module) reuses the single lazy UIA helper instead of spawning a second PowerShell process.
+ */
+export function registerGlobalSecureRegionsHook(): void {
+  const g = globalThis as unknown as { __dshOrbQuerySecureRegions?: SecureRegionProvider }
+  if (typeof g.__dshOrbQuerySecureRegions !== 'function') {
+    g.__dshOrbQuerySecureRegions = queryUiaSecureRegions
+  }
+}
+
+registerGlobalSecureRegionsHook()
+
+/**
  * Black out physical-screen rectangles in a scaled top-down BGRA raster.
  * Two output pixels of padding cover rounding and resampling at the mask edge.
  */

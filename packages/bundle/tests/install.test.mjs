@@ -73,6 +73,11 @@ function checkInstalled(profile, root) {
     'dist/native-selection/src/index.js',
     'dist/native-selection/prebuilds/darwin-universal/libmacos-selection.dylib',
     'dist/computer-use/macos-sck-capture',
+    'dist/reflex-engine/bridge.py',
+    'dist/reflex-engine/requirements-lock.txt',
+    'dist/reflex-engine/vendor/LICENSE-Apache-2.0.txt',
+    'dist/reflex-engine/vendor/NOTICE.md',
+    'dist/reflex-engine/vendor/skydive_agent/agent/runtime.py',
     // The voice child spawns this beside itself. Without it capture falls back to
     // node-cpal (aec:false) and the host stops listening during TTS, so interjection dies.
     'dist/voice/prebuilds/darwin-universal/dsh-orb-voice-capture',

@@ -58,6 +58,7 @@ import { isUsableObservationRaster } from './raster.ts'
 import { policyFor, backgroundPolicyFor } from './policy.ts'
 import { assertImageCapableRoute, routeAcceptsImages } from './route.ts'
 import { withScreenLock } from './gui-lock.ts'
+import { registerGlobalSecureRegionsHook } from './capture-privacy.ts'
 import { BALL_PRESET, presetOf, screenOwnerId } from './screen-owner.ts'
 import { isDesktopSelectionTurn } from './selection-turn.ts'
 import { pairScreenshotFiles, writeDesktopScreenshots } from './screenshot.ts'
@@ -371,11 +372,21 @@ async function runBatchStep(
  * @param backend - desktop capture and input.
  * @param config - resolved tunables.
  */
+/** Tool-visible rejection when the real-time reflex engine currently owns physical mouse/keyboard. */
+export const REFLEX_MOUSE_BUSY_MESSAGE = '实时反射手正在控制鼠标键盘，请先停止实时操作任务'
+
+function assertReflexNotDrivingMouse(): void {
+  if ((globalThis as { __dshOrbReflexMouseActive?: boolean }).__dshOrbReflexMouseActive === true) {
+    throw new Error(REFLEX_MOUSE_BUSY_MESSAGE)
+  }
+}
+
 export function applyComputerUse(
   ctx: Context,
   backend: DesktopBackend,
   config: ResolvedComputerUseConfig,
 ): void {
+  registerGlobalSecureRegionsHook()
   installCoordinateMode(ctx)
   ctx.systemPrompt.section({
     name: 'tool:computer-use',
@@ -482,6 +493,7 @@ export function applyComputerUse(
       ...args.modifiers !== undefined && args.modifiers.length > 0 ? { modifiers: args.modifiers } : {},
     }),
     async execute(args, exec) {
+      assertReflexNotDrivingMouse()
       await assertImageCapableRoute(ctx, exec)
       const position = validatedPosition(exec, args.position)
       const button: ClickButton = args.button === 'right' ? 'right' : 'left'
@@ -575,6 +587,7 @@ export function applyComputerUse(
     isConcurrencySafe: () => false,
     presentCall: args => genericExecute('Type text', { screen_index: args.screen_index, text: args.text }),
     async execute(args, exec) {
+      assertReflexNotDrivingMouse()
       await assertImageCapableRoute(ctx, exec)
       const position = validatedPosition(exec, args.position)
       const replace = args.replace ?? false
@@ -669,6 +682,7 @@ export function applyComputerUse(
       scroll_level: args.scroll_level,
     }),
     async execute(args, exec) {
+      assertReflexNotDrivingMouse()
       await assertImageCapableRoute(ctx, exec)
       const position = validatedPosition(exec, args.position)
       if (!Number.isInteger(args.scroll_level) || args.scroll_level < 1 || args.scroll_level > 10) {
@@ -741,6 +755,7 @@ export function applyComputerUse(
     isConcurrencySafe: () => false,
     presentCall: args => genericExecute('Hotkey', args.keys),
     async execute(args, exec) {
+      assertReflexNotDrivingMouse()
       await assertImageCapableRoute(ctx, exec)
       if (args.keys.length === 0) throw new Error('keys must contain at least one key')
       assertAllowedHotkey(args.keys)
@@ -962,6 +977,7 @@ export function applyComputerUse(
       duration_seconds: args.duration_seconds ?? 3,
     }),
     async execute(args, exec) {
+      assertReflexNotDrivingMouse()
       await assertImageCapableRoute(ctx, exec)
       const position = validatedPosition(exec, args.position)
       const durationSeconds = requireLongPressDuration(args.duration_seconds)
@@ -1053,6 +1069,7 @@ export function applyComputerUse(
       end_screen_index: args.end_screen_index,
     }),
     async execute(args, exec) {
+      assertReflexNotDrivingMouse()
       await assertImageCapableRoute(ctx, exec)
       const startPosition = validatedPosition(exec, args.start_position)
       const endPosition = validatedPosition(exec, args.end_position)
@@ -1449,6 +1466,7 @@ export function applyComputerUse(
       actions: (Array.isArray(args.steps) ? args.steps : []).map(step => (step as { action?: unknown } | null)?.action),
     }),
     async execute(args, exec) {
+      assertReflexNotDrivingMouse()
       await assertImageCapableRoute(ctx, exec)
       const steps = parseBatchSteps(args.steps)
       const loopConfig = parseBatchLoop(args.loop)

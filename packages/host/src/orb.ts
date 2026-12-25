@@ -85,6 +85,7 @@ import {
 } from './mobile.ts'
 import { MobileAudioOutbox, type MobileAudioClip } from './mobile-audio.ts'
 import { CoWatchController, restrictCoWatchAgentTools, type CoWatchStatus } from './co-watch.ts'
+import { ReflexOrbBridge } from './reflex-bridge-orb.ts'
 
 /**
  * One piece of a prompt as the session controller admits it: text, an uploaded image
@@ -600,6 +601,8 @@ export class OrbRuntime {
   private readonly voice: VoiceController
   private readonly voiceDownloads: VoiceDownloads
   private readonly coWatch: CoWatchController
+  /** 实时反射手桥接：懒创建，构造 OrbRuntime 绝不 spawn Python。 */
+  private reflexBridge: ReflexOrbBridge | undefined
   private coWatchRemarkSerial = 0
   /**
    * Windows only. Clicking the ball makes it the system foreground window, so the window
@@ -698,6 +701,10 @@ export class OrbRuntime {
         void this.onInterject(text, context).catch((error: unknown) => {
           console.error(`dsh-orb: voice interject failed: ${error instanceof Error ? error.message : String(error)}`)
         })
+      },
+      onPartialText: (text) => {
+        // 只在桥已创建时旁路转发；bridge 内部再按 isActive/paused/长度/节流去重过滤。
+        this.reflexBridge?.onAsrPartial(text)
       },
       bargeIn: (context) => { void this.onBargeIn(context) },
       stopTurn: (context) => {
@@ -1114,6 +1121,14 @@ export class OrbRuntime {
     this.detachSessionNoiseGuard?.()
     this.detachSessionNoiseGuard = undefined
     this.coWatch.stop()
+    // 释放实时反射引擎子进程；dispose 幂等，之后若重新 start 会按需懒建新桥。
+    const reflexToClose = this.reflexBridge
+    this.reflexBridge = undefined
+    if (reflexToClose) {
+      void reflexToClose.dispose().catch((error: unknown) => {
+        console.error(`dsh-orb: reflex dispose failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
     this.observerSessionIds.clear()
     this.generation += 1
     this.halted = true
@@ -1123,6 +1138,8 @@ export class OrbRuntime {
     if (this.retry) clearTimeout(this.retry)
     this.retry = undefined
     this.stopWatch()
+    // halt 会直接把 turnRunning 置 false（不会走 finishTurn）：必须一并停掉回合看门狗定时器，否则残留 setInterval 拖住进程退出。
+    this.stopStall()
     // Halt cancels the turn too: a stale turnRunning would keep the next lifecycle's
     // voice column (and the ball's stop button) busy with a turn that no longer exists.
     this.turnRunning = false
@@ -1275,6 +1292,54 @@ export class OrbRuntime {
     this.pollAgents(true)
   }
 
+  /** 懒创建实时反射桥：只注册闭包，Python 子进程在首次 startTask 时才拉起。 */
+  private ensureReflexBridge(): ReflexOrbBridge {
+    if (this.reflexBridge) return this.reflexBridge
+    this.reflexBridge = new ReflexOrbBridge({
+      hooks: {
+        isMainTurnRunning: () => this.turnRunning,
+        cancelMainTurn: async () => {
+          this.settlePendingPrompt()
+          this.voice.haltSpeech()
+          if (this.turnRunning) await this.stopTurn(this.turnEpoch)
+        },
+        publishUser: (text) => {
+          this.block(`user:${randomUUID()}`, 'user', text, false, 'set')
+        },
+        publishAssistant: (text) => {
+          // silent=true 让 block() 不触发 noteAssistant 排队 TTS；forceResponse=true 防止进度/结果气泡被后续正文折叠。
+          this.block(`reflex:${randomUUID()}`, 'assistant', text, false, 'set', undefined, undefined, true, true)
+        },
+        updateAssistantBlock: (blockKey, text) => {
+          this.block(blockKey, 'assistant', text, false, 'set', undefined, undefined, true, true)
+        },
+        speak: (text) => {
+          // speakExternal 已校验 live、静音锁与 TTS 队列开关（queue.enabled）。
+          this.voice.speakExternal(text.slice(0, 80))
+        },
+        getMemoryDigest: () => {
+          try {
+            const mode = this.store.chatMode()
+            if (!mode.enabled || !mode.memory) return ''
+            const workspace = chatModeWorkspace(mode)
+            if (!workspace) return ''
+            return renderMemoryBlock(workspace).slice(0, 1500)
+          } catch {
+            return ''
+          }
+        },
+        isVoiceTtsEnabled: () => {
+          try {
+            return this.store.voice().ttsEnabled
+          } catch {
+            return false
+          }
+        },
+      },
+    })
+    return this.reflexBridge
+  }
+
   private async onPrompt(
     text: string,
     attachments: readonly MobileAttachment[] = [],
@@ -1282,6 +1347,16 @@ export class OrbRuntime {
   ): Promise<PromptOutcome> {
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return { ok: false, message: '消息是空的。' }
+    // 实时反射手路由：无附件文本先过 bridge。handled=true 直接返回（user 气泡已由 bridge 发过），
+    // handled=false 完全走下面原主 LLM 流程（prepareAttachments / maybeRotateSession / preempt）。
+    if (trimmed && attachments.length === 0) {
+      try {
+        const routed = await this.ensureReflexBridge().handleUserText(trimmed, source)
+        if (routed.handled) return { ok: true }
+      } catch (error) {
+        console.error(`dsh-orb: reflex onPrompt route failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     this.coWatch.yieldForUser()
     // 来源跟着这条指令走：旧回合还在跑时这里只排队（见 preempt），turnSource 要等新回合
     // 真正开始才改，否则旧回合剩下的帧会被当成新来源去路由，电脑喇叭的静音也会串。
@@ -1577,7 +1652,16 @@ export class OrbRuntime {
     this.beginTurn(speechId, source)
     // 记忆必须先落进 AGENTS.md 再发这条消息：模型的指令是在回合开始时读的。
     await this.refreshMemory()
-    this.pendingMemoryPrefix = this.memoryPrefix()
+    const memoryPrefix = this.memoryPrefix()
+    let reflexContext = ''
+    try {
+      reflexContext = this.reflexBridge?.drainModelContextNote() ?? ''
+    } catch {
+      reflexContext = ''
+    }
+    // 实时操作结果摘要只拼进发给模型的 snapshotBlock（joinUserAndMemory 尾部），
+    // stripMemorySnapshot 会从历史/气泡里剥掉它，所以用户气泡、diary、lastPromptText 全部干净。
+    this.pendingMemoryPrefix = [reflexContext, memoryPrefix].filter((part) => part !== '').join('\n\n')
     // 上一轮的时间点已经用完了，现在才更新：这一行要给的是「到他这次开口为止隔了多久」。
     // 自己醒的那一轮不算他说话，否则时间感会被她的自言自语冲掉。
     if (!this.proactiveTurn) this.lastUserTurnAt = Date.now()
@@ -1690,6 +1774,15 @@ export class OrbRuntime {
   ): Promise<PromptOutcome> {
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return { ok: false, message: '消息是空的。' }
+    // 语音插话与手机插话最终文本共用同一 reflex 路由（放在过期判断前，确保“停”一定能送到）。
+    if (trimmed && attachments.length === 0) {
+      try {
+        const routed = await this.ensureReflexBridge().handleUserText(trimmed, source)
+        if (routed.handled) return { ok: true }
+      } catch (error) {
+        console.error(`dsh-orb: reflex interject route failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     if (context.turn !== undefined && context.turn !== this.turnEpoch) {
       this.voiceTrace.mark('stale-interject', { speechId: context.speechId, turn: context.turn, outcome: 'dropped' })
       return { ok: false, message: '这条语音指令已经过期。' }

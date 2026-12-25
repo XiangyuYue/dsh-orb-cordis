@@ -78,6 +78,8 @@ export interface VoiceControllerOptions {
   open(): VoiceLink | undefined
   /** 插话原话。orb 会硬停旧轮，再把这句话当作新任务发送。 */
   interject?(text: string, context?: VoiceIntentContext): void
+  /** 流式 ASR 非 final partial 原文：只给实时反射引擎旁路转发用，不改变识别、打断与停止逻辑。 */
+  onPartialText?(text: string): void
   /** 和点「停止」相同的执行停止。没有在执行时不做事。 */
   stopTurn?(context?: VoiceIntentContext): void
   /** Acoustic barge-in arrives before ASR. Only a keyword may cancel this early. */
@@ -1042,6 +1044,11 @@ export class VoiceController {
       if (speechId) this.activeSpeechId = speechId
       this.activeSpeechTurn ??= this.voiceTurn
       this.trace.mark('partial', { speechId, turn: this.activeSpeechTurn })
+      try {
+        this.options.onPartialText?.(record.text)
+      } catch {
+        // Partial 旁路监听异常绝不能影响识别、打断与停止处理。
+      }
       if (this.vadSpeechTurns.has(speechId ?? '')) {
         if (isBackchannel(record.text)) this.cancelVadBargeTimer(speechId)
         else this.acceptVadBarge(speechId)

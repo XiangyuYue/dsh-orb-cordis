@@ -15,8 +15,8 @@
  */
 
 import { chmod, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { cpSync, existsSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const bundleRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -64,6 +64,21 @@ await rewrite(clientFile, OLD_CLIENT_ID, NEW_CLIENT_ID, 1)
 
 // Host and Computer Use are flat copies of their lib folders.
 await copyFrom('host', 'lib', join(dist, 'host'))
+// Static Python MiniSkydive reflex bridge + vendored runtime (never compiled by tsc).
+// Excludes __pycache__/.pyc so Python bytecode never ships in dist or tarballs.
+cpSync(join(packages, 'host', 'reflex-engine'), join(dist, 'reflex-engine'), {
+  recursive: true,
+  filter: (source) => {
+    const base = basename(source)
+    return base !== '__pycache__'
+      && base !== '.DS_Store'
+      && !base.endsWith('.pyc')
+      && !base.endsWith('.pyo')
+  },
+})
+if (!existsSync(join(dist, 'reflex-engine', 'bridge.py'))) {
+  throw new Error('assemble: packages/host/reflex-engine/bridge.py is required')
+}
 await copyFrom('computer-use', 'lib', join(dist, 'computer-use'))
 await chmod(join(dist, 'computer-use', 'macos-sck-capture'), 0o755)
 
