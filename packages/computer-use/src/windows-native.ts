@@ -9,6 +9,9 @@
  */
 
 import { execFileSync } from 'node:child_process'
+import { readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { selectAppWindow } from './app-match.ts'
 import koffi from './koffi.ts'
 import { compositeCursor, cursorDrawPlacement, flipRows, resolveCursorAlpha } from './cursor.ts'
@@ -16,10 +19,11 @@ import { appOwnerPid } from './windows-foreground.ts'
 import type { WindowsDesktopSnapshot, WindowsWindowFact } from './windows-foreground.ts'
 import { clipboardRestoreIncomplete, encodeBgraPng, type ClipboardSnapshot, type WindowsDesktopOps, type WindowsRect } from './windows.ts'
 import { clampedLongEdgeSize } from './raster.ts'
-import { maskBgraRegions } from './capture-privacy.ts'
+import { maskBgraRegions, type CaptureRect } from './capture-privacy.ts'
 
 const SRCCOPY = 0x00CC0020
 const HALFTONE = 4
+const COLORONCOLOR = 3
 const MOUSEEVENTF_MOVE = 0x0001
 const MOUSEEVENTF_LEFTDOWN = 0x0002
 const MOUSEEVENTF_LEFTUP = 0x0004
@@ -760,6 +764,104 @@ function cachedAppName(api: Bindings, cache: Map<number, string>, pid: number): 
   return name
 }
 
+/** GDI+ PixelFormat32bppRGB: ignores BitBlt's zero alpha byte so JPEG reads exact BGR channels. */
+const PIXEL_FORMAT_32BPP_RGB = 139273
+/** GDI+ JPEG encoder CLSID (557cf401-1a04-11d3-9a73-0000f81ef32e) in little-endian layout. */
+const JPEG_ENCODER_CLSID = Buffer.from([
+  0x01, 0xF4, 0x7C, 0x55, 0x04, 0x1A, 0xD3, 0x11,
+  0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E,
+])
+/** EncoderParameters EncoderQuality GUID (1d5be4b5-fa4a-452d-9cdd-5db35105e7eb), little-endian. */
+const JPEG_QUALITY_GUID = Buffer.from([
+  0xB5, 0xE4, 0x5B, 0x1D, 0x4A, 0xFA, 0x2D, 0x45,
+  0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB,
+])
+
+interface GdiPlusEncoder {
+  readonly createBitmap: (w: number, h: number, stride: number, format: number, scan0: Buffer, bmpSlot: Buffer) => number
+  readonly saveImageToFile: (bmp: unknown, filename: Buffer, clsid: Buffer, params: Buffer) => number
+  readonly disposeImage: (bmp: unknown) => number
+  readonly encoderParams: Buffer
+  /** Retains the backing buffer whose address encoderParams.Value points at. */
+  readonly qualityValue: Buffer
+}
+
+let gdiPlusEncoder: GdiPlusEncoder | null | undefined
+let gdiPlusTempCounter = 0
+
+function gdiPlus(): GdiPlusEncoder | undefined {
+  if (gdiPlusEncoder !== undefined) return gdiPlusEncoder ?? undefined
+  try {
+    const lib = koffi.load('gdiplus.dll')
+    const startup = lib.func('int __stdcall GdiplusStartup(uint64 *token, const void *input, void *output)')
+    const token = Buffer.alloc(8)
+    // GdiplusStartupInput is 24 bytes on x64 (4-byte version + 4 pad + 8-byte callback + 2x4-byte flags).
+    const input = Buffer.alloc(32, 0)
+    input.writeUInt32LE(1, 0)
+    if (startup(token, input, null) !== 0) {
+      gdiPlusEncoder = null
+      return undefined
+    }
+    // Process-lifetime GDI+ token: deliberately never call GdiplusShutdown between captures.
+    const qualityValue = Buffer.alloc(4)
+    qualityValue.writeUInt32LE(82, 0)
+    // EncoderParameters on x64: Count uint32 + 4 pad, then Guid(16) + NumberOfValues(4) + Type(4) + Value ptr(8).
+    const encoderParams = Buffer.alloc(48)
+    encoderParams.writeUInt32LE(1, 0)
+    JPEG_QUALITY_GUID.copy(encoderParams, 8)
+    encoderParams.writeUInt32LE(1, 24)
+    encoderParams.writeUInt32LE(4, 28) // EncoderParameterValueTypeLong = 4
+    encoderParams.writeBigUInt64LE(BigInt(koffi.address(qualityValue)), 32)
+    const encoder: GdiPlusEncoder = {
+      createBitmap: lib.func(
+        'int __stdcall GdipCreateBitmapFromScan0(int w, int h, int stride, int format, uint8 *scan0, _Out_ uint8_t *bmpSlot)',
+      ) as unknown as GdiPlusEncoder['createBitmap'],
+      saveImageToFile: lib.func(
+        'int __stdcall GdipSaveImageToFile(void *bmp, const void *filename, const void *clsid, const void *params)',
+      ) as unknown as GdiPlusEncoder['saveImageToFile'],
+      disposeImage: lib.func('int __stdcall GdipDisposeImage(void *bmp)') as unknown as GdiPlusEncoder['disposeImage'],
+      encoderParams,
+      qualityValue,
+    }
+    gdiPlusEncoder = encoder
+    return encoder
+  } catch {
+    gdiPlusEncoder = null
+    return undefined
+  }
+}
+
+/** Encode already-masked top-down BGRA pixels as JPEG via GDI+. Returns undefined on any failure. */
+function encodeBgraJpeg(width: number, height: number, pixels: Buffer): Uint8Array | undefined {
+  const encoder = gdiPlus()
+  if (encoder === undefined) return undefined
+  const outPath = join(tmpdir(), 'dsh-cu-' + String(process.pid) + '-' + String(++gdiPlusTempCounter) + '.jpg')
+  const slot = Buffer.alloc(8)
+  let bmp: unknown
+  try {
+    if (encoder.createBitmap(width, height, width * 4, PIXEL_FORMAT_32BPP_RGB, pixels, slot) !== 0) return undefined
+    bmp = koffi.decode(slot, 'void *')
+    if (isNull(bmp)) return undefined
+    const status = encoder.saveImageToFile(
+      bmp,
+      Buffer.from(outPath + '\u0000', 'utf16le'),
+      JPEG_ENCODER_CLSID,
+      encoder.encoderParams,
+    )
+    if (status !== 0) return undefined
+    const data = readFileSync(outPath)
+    if (data.length < 4 || data[0] !== 0xFF || data[1] !== 0xD8) return undefined
+    return new Uint8Array(data)
+  } catch {
+    return undefined
+  } finally {
+    if (bmp !== undefined && !isNull(bmp)) {
+      try { encoder.disposeImage(bmp) } catch { /* best-effort GDI+ cleanup */ }
+    }
+    try { rmSync(outPath, { force: true }) } catch { /* best-effort temp cleanup */ }
+  }
+}
+
 /**
  * Win32 operations for the production Windows backend.
  * @returns operations that capture and post input on this machine.
@@ -874,10 +976,11 @@ export function createProductionWindowsOps(): WindowsDesktopOps {
     }
   }
 
-  return {
-    listWindows,
-    capturePng(bounds, options) {
-      return perMonitor(() => {
+  function captureMaskedBgra(
+    bounds: WindowsRect,
+    options?: { readonly maxLongEdge?: number, readonly sensitiveRegions?: readonly CaptureRect[] },
+  ): { pixels: Buffer, width: number, height: number } {
+    return perMonitor(() => {
         const width = Math.max(1, Math.round(bounds.width))
         const height = Math.max(1, Math.round(bounds.height))
         const originX = Math.round(bounds.x)
@@ -961,7 +1064,7 @@ export function createProductionWindowsOps(): WindowsDesktopOps {
             target.width / width,
             target.height / height,
           )
-          return encodeBgraPng(target.width, target.height, pixels, false)
+          return { pixels, width: target.width, height: target.height }
         } finally {
           if (!isNull(scaledPrevious)) api.SelectObject(scaledMemory, scaledPrevious)
           if (!isNull(scaledBitmap)) api.DeleteObject(scaledBitmap)
@@ -969,6 +1072,54 @@ export function createProductionWindowsOps(): WindowsDesktopOps {
           api.SelectObject(memory, previous)
           api.DeleteObject(bitmap)
           api.DeleteDC(memory)
+          api.ReleaseDC(null, screenDc)
+        }
+      })
+  }
+
+  return {
+    listWindows,
+    capturePng(bounds, options) {
+      const shot = captureMaskedBgra(bounds, options)
+      return encodeBgraPng(shot.width, shot.height, shot.pixels, false)
+    },
+    captureRaster(bounds, options) {
+      const shot = captureMaskedBgra(bounds, options)
+      if (options?.format !== 'png') {
+        const jpeg = encodeBgraJpeg(shot.width, shot.height, shot.pixels)
+        if (jpeg !== undefined) return { data: jpeg, mediaType: 'image/jpeg' as const }
+      }
+      return { data: encodeBgraPng(shot.width, shot.height, shot.pixels, false), mediaType: 'image/png' as const }
+    },
+    captureSampleGrid(bounds, maxW, maxH) {
+      return perMonitor(() => {
+        const srcWidth = Math.max(1, Math.round(bounds.width))
+        const srcHeight = Math.max(1, Math.round(bounds.height))
+        const width = Math.max(1, Math.min(Math.max(1, Math.floor(maxW)), srcWidth))
+        const height = Math.max(1, Math.min(Math.max(1, Math.floor(maxH)), srcHeight))
+        const originX = Math.round(bounds.x)
+        const originY = Math.round(bounds.y)
+        const screenDc = api.GetDC(null)
+        if (isNull(screenDc)) throw new Error('computer-use: screen capture failed')
+        const memory = api.CreateCompatibleDC(screenDc)
+        const bitmap = api.CreateCompatibleBitmap(screenDc, width, height)
+        const previous = api.SelectObject(memory, bitmap)
+        try {
+          // COLORONCOLOR avoids HALFTONE's per-pixel color averaging (~22ms -> ~16ms for 1080p->96x64).
+          api.SetStretchBltMode(memory, COLORONCOLOR)
+          if (api.StretchBlt(
+            memory, 0, 0, width, height,
+            screenDc, originX, originY, srcWidth, srcHeight, SRCCOPY,
+          ) === 0) {
+            throw new Error('computer-use: screen capture failed')
+          }
+          const pixels = bitmapPixels(api, memory, bitmap, { width, height })
+          if (pixels === undefined) throw new Error('computer-use: screen capture failed')
+          return { width, height, data: pixels }
+        } finally {
+          if (!isNull(previous)) api.SelectObject(memory, previous)
+          if (!isNull(bitmap)) api.DeleteObject(bitmap)
+          if (!isNull(memory)) api.DeleteDC(memory)
           api.ReleaseDC(null, screenDc)
         }
       })

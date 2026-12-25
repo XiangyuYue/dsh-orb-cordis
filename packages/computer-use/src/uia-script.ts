@@ -228,28 +228,46 @@ namespace DshOrbUia
         AutomationElement root = hwnd == 0
           ? AutomationElement.RootElement
           : AutomationElement.FromHandle(new IntPtr(hwnd));
-        AutomationElementCollection fields = root.FindAll(
-          TreeScope.Descendants,
-          new PropertyCondition(AutomationElement.IsPasswordProperty, true));
-        StringBuilder arr = new StringBuilder();
-        for (int i = 0; i < fields.Count; i++)
+        CacheRequest cache = new CacheRequest();
+        cache.Add(AutomationElement.IsOffscreenProperty);
+        cache.Add(AutomationElement.BoundingRectangleProperty);
+        cache.AutomationElementMode = AutomationElementMode.Full;
+        using (cache.Activate())
         {
-          AutomationElement field = fields[i];
-          try
+          AutomationElementCollection fields = root.FindAll(
+            TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.IsPasswordProperty, true));
+          StringBuilder arr = new StringBuilder();
+          for (int i = 0; i < fields.Count; i++)
           {
-            if (field.Current.IsOffscreen) continue;
-            System.Windows.Rect rect = field.Current.BoundingRectangle;
-            if (Double.IsNaN(rect.X) || Double.IsNaN(rect.Y) || Double.IsInfinity(rect.X) || Double.IsInfinity(rect.Y)) continue;
-            if (rect.Width <= 0 || rect.Height <= 0 || Double.IsNaN(rect.Width) || Double.IsNaN(rect.Height)) continue;
-            if (arr.Length > 0) arr.Append(",");
-            arr.Append("{\"x\":").Append(Num(rect.X))
-              .Append(",\"y\":").Append(Num(rect.Y))
-              .Append(",\"width\":").Append(Num(rect.Width))
-              .Append(",\"height\":").Append(Num(rect.Height)).Append("}");
+            AutomationElement field = fields[i];
+            try
+            {
+              bool offscreen;
+              System.Windows.Rect rect;
+              try
+              {
+                offscreen = field.Cached.IsOffscreen;
+                rect = field.Cached.BoundingRectangle;
+              }
+              catch
+              {
+                offscreen = field.Current.IsOffscreen;
+                rect = field.Current.BoundingRectangle;
+              }
+              if (offscreen) continue;
+              if (Double.IsNaN(rect.X) || Double.IsNaN(rect.Y) || Double.IsInfinity(rect.X) || Double.IsInfinity(rect.Y)) continue;
+              if (rect.Width <= 0 || rect.Height <= 0 || Double.IsNaN(rect.Width) || Double.IsNaN(rect.Height)) continue;
+              if (arr.Length > 0) arr.Append(",");
+              arr.Append("{\"x\":").Append(Num(rect.X))
+                .Append(",\"y\":").Append(Num(rect.Y))
+                .Append(",\"width\":").Append(Num(rect.Width))
+                .Append(",\"height\":").Append(Num(rect.Height)).Append("}");
+            }
+            catch { }
           }
-          catch { }
+          return "{\"id\":" + id + ",\"ok\":true,\"regions\":[" + arr + "]}";
         }
-        return "{\"id\":" + id + ",\"ok\":true,\"regions\":[" + arr + "]}";
       }
       catch (Exception error)
       {

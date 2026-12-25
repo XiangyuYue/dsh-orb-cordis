@@ -151,6 +151,25 @@ describe('foreground-secretary persona', () => {
     ]) assert.ok(persona.includes(text), `missing: ${text}`)
   })
 
+  it('teaches act_batch loop and wait_until over blind waits for game loops and animations', () => {
+    for (const text of [
+      '`loop`',
+      '`times: 1..30`',
+      '`max_seconds: 1..300`',
+      '`max_seconds` 设成 60～180 秒',
+      '本地连跑多轮，中间不回模型、最后只回一张图',
+      '`action: "wait_until"`',
+      '`condition: "still"`',
+      '`condition: "change"`',
+      '`still_ms`',
+      '`timeout_seconds`',
+      '`region`',
+      '`poll_ms`',
+      '满足提前走，超时也会放行继续',
+      '普通窗口仍先 `ui_tree`/`ui_act`',
+    ]) assert.ok(persona.includes(text), `missing loop/wait_until rule: ${text}`)
+  })
+
   it('asks for plain-text progress instead of the silent progress_update tool', () => {
     for (const text of [
       '**直接用普通文本回复短句**',

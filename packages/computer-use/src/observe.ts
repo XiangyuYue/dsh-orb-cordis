@@ -207,6 +207,8 @@ export interface ObserveDesktopOptions {
    * screen, so a smaller raster changes what the model sees, not where a click lands.
    */
   readonly maxLongEdge?: number | null
+  /** Encoded raster format requested from the backend. Default: `jpeg` (falls back to PNG inside the backend). */
+  readonly format?: 'jpeg' | 'png'
   /**
    * Whether to persist one capture to the attachment store.
    * Default persists every capture. Returning false keeps bytes on {@link DesktopObservation.captures} only.
@@ -250,11 +252,10 @@ export async function observeDesktop(
     : (options.maxLongEdge ?? OBSERVATION_MAX_LONG_EDGE)
   for (const screen of selected) {
     signal.throwIfAborted()
-    const captured = await backend.capture(
-      screen,
-      signal,
-      maxLongEdge === undefined ? undefined : { maxLongEdge },
-    )
+    const captured = await backend.capture(screen, signal, {
+      ...(maxLongEdge !== undefined ? { maxLongEdge } : {}),
+      format: options.format ?? 'jpeg',
+    })
     captures.push(captured)
     if (persistCapture !== undefined && !persistCapture(captured)) continue
     const saved = await ctx.attachments.saveImage({

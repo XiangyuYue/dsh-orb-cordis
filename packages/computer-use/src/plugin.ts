@@ -64,8 +64,10 @@ import { pairScreenshotFiles, writeDesktopScreenshots } from './screenshot.ts'
 import { delay } from './wait.ts'
 import { LONG_WAIT_SECONDS, WAIT_SECONDS, requireLongWaitSeconds } from './wait-args.ts'
 import { registerUiaTools } from './uia-tools.ts'
+import { installHistoryImageFolding } from './history-images.ts'
 import { installToolAllowlist, isRestrictedOrbPreset } from './tool-allowlist.ts'
-import { parseBatchSteps, type BatchStep } from './batch-actions.ts'
+import { parseBatchSteps, parseBatchLoop, type BatchStep } from './batch-actions.ts'
+import { createSampleSource, executeBatchLoop, runWaitUntilStep } from './act-loop.ts'
 
 import type {} from './overlay-guard.ts'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -355,6 +357,10 @@ async function runBatchStep(
       const seconds = step.waitSeconds ?? 1
       await delay(seconds * 1000, exec.signal)
       return `wait ${String(seconds)}s`
+    }
+    case 'wait_until': {
+      const { sample } = createSampleSource(backend)
+      return runWaitUntilStep(step, sample, exec.signal)
     }
   }
 }
@@ -1336,6 +1342,7 @@ export function applyComputerUse(
   // controls, so the ball does not need screenshots or coordinates for ordinary windows. No app
   // authorization prompt is involved — the ball is the user's own agent on this desktop.
   registerUiaTools(ctx)
+  installHistoryImageFolding(ctx)
 
   // The ball's request was carrying every globally registered tool (~195 entries, ~55k tokens:
   // MCP reverse-engineering, image/video providers, connectors, …). Restrict ball agents to the
@@ -1344,9 +1351,11 @@ export function applyComputerUse(
   ctx.tools.register(defineTool({
     name: 'act_batch',
     description:
-      '一次连续执行 1–10 个可预判的桌面动作（click/input_text/hotkey/scroll/drag/wait），中间不拍截图、只在全部做完后返回一张最新截图和前台窗口信息。'
+      '一次连续执行 1–10 个可预判的桌面动作（click/input_text/hotkey/scroll/drag/wait/wait_until），中间不拍截图、只在全部做完后返回一张最新截图和前台窗口信息。'
       + '适合连招、连续点击、填表、确认跳转；需要看中间结果再决定的步骤请拆到下一批。'
       + '子步骤字段沿用单步工具名（click: screen_index/position/button/count/modifiers；input_text: screen_index/position/text/replace/submit；hotkey: keys；scroll: screen_index/position/direction/scroll_level；drag: start_screen_index/start_position/end_screen_index/end_position；wait: wait_seconds，默认 1 秒、最多 30 秒）。'
+      + '新增 wait_until 用内存小网格画面采样判断 condition（change 变化比例达 threshold / still 画面静止满 still_ms 毫秒，默认 still），可配 region=[x,y,w,h]（0–1000）、threshold（默认 0.02）、still_ms（100–10000，默认 800）、timeout_seconds（0.2–30，默认 10）、poll_ms（50–1000，默认 250），满足立即进入下一步、超时放行并如实记录，用条件等待代替长 wait_seconds 盲等。'
+      + '可选顶层 loop { times, max_seconds } 把 steps 在本地连续重复多轮（times 整数 1–30 默认 1，max_seconds 整数 1–300 到点安全收尾），一次连跑多轮重复动作且期间不回模型、只在最后回一张截图，适合游戏战斗/重复刷本连招；前台切换或用户打断会立即停止。'
       + '每步之后默认停 120ms，可用 delay_ms 覆盖（0–2000）；verify_foreground 默认 true，发现前台窗口变成别的应用/标题就立刻刹车；settle_ms 是最后截图前的等待，默认 postActionWaitMs。',
     parameters: {
       steps: {
@@ -1357,7 +1366,7 @@ export function applyComputerUse(
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { type: 'string', required: true, enum: ['click', 'input_text', 'hotkey', 'scroll', 'drag', 'wait'], description: '子步骤动作。' },
+            action: { type: 'string', required: true, enum: ['click', 'input_text', 'hotkey', 'scroll', 'drag', 'wait', 'wait_until'], description: '子步骤动作；wait_until 为条件等待。' },
             screen_index: { type: 'integer', description: 'click/input_text/scroll 的目标屏幕索引，0 为当前截图。' },
             position: { type: 'array', items: { type: 'number' }, description: 'click/input_text/scroll 的 [x, y]，坐标约定与单步工具一致（0–1000 或像素模式）。' },
             button: { type: 'string', enum: ['left', 'right'], description: 'click 的鼠标键，默认 left。' },
@@ -1375,12 +1384,27 @@ export function applyComputerUse(
             end_position: { type: 'array', items: { type: 'number' }, description: 'drag 终点 [x, y]。' },
             wait_seconds: { type: 'number', description: 'wait 子步骤的秒数，0–30，默认 1。' },
             duration_seconds: { type: 'number', description: 'wait 子步骤的秒数别名（同 wait_seconds）。' },
+            condition: { type: 'string', enum: ['change', 'still'], description: 'wait_until 条件：change 画面变化达到 threshold / still 画面静止持续 still_ms，默认 still。' },
+            region: { type: 'array', items: { type: 'number' }, description: 'wait_until 可选监测区域 [x, y, w, h]（0–1000，w>0、h>0 且 x+w≤1000、y+h≤1000），省略为全屏。' },
+            threshold: { type: 'number', description: 'wait_until 变化像素比例阈值 0.001–1，默认 0.02。' },
+            still_ms: { type: 'number', description: 'wait_until condition=still 所需静止毫秒数 100–10000，默认 800。' },
+            timeout_seconds: { type: 'number', description: 'wait_until 最长等待秒数 0.2–30，默认 10；超时放行继续下一步并记录。' },
+            poll_ms: { type: 'number', description: 'wait_until 采样轮询间隔毫秒 50–1000，默认 250。' },
             delay_ms: { type: 'integer', description: '该子步骤后到下一步之间的停顿毫秒，0–2000，默认 120。' },
           },
         },
       },
       settle_ms: { type: 'integer', description: '最后截图前的等待毫秒，默认 config.postActionWaitMs。' },
       verify_foreground: { type: 'boolean', default: true, description: '子步骤之间轻量检查前台应用/窗口标题是否仍与批前一致，默认 true。' },
+      loop: {
+        type: 'object',
+        additionalProperties: false,
+        description: '可选：把 steps 在本地连续重复多轮（期间不回模型、只在最后回一张截图），适合游戏战斗/重复刷本连招',
+        properties: {
+          times: { type: 'integer', description: '重复轮数 1–30，默认 1' },
+          max_seconds: { type: 'integer', description: '宏最长执行秒数 1–300，安全点收尾' },
+        },
+      },
     },
     output: {
       schema: {
@@ -1391,7 +1415,9 @@ export function applyComputerUse(
           total: { type: 'integer', required: true },
           elapsedMs: { type: 'integer', required: true },
           ok: { type: 'boolean', required: true },
+          roundsCompleted: { type: 'integer' },
           stoppedAtStep: { type: 'integer' },
+          stoppedAtRound: { type: 'integer' },
           stopReason: { type: 'string' },
           stepResults: { type: 'array', required: true, items: { type: 'string' } },
           ...COORDINATE_FIELDS,
@@ -1399,11 +1425,16 @@ export function applyComputerUse(
           foreground: FOREGROUND_FIELD,
         },
       },
-      render: (_args, value) => {
-        const head = `Executed ${String(value.executed)}/${String(value.total)} steps in ${String(value.elapsedMs)}ms`
+      render: (args, value) => {
+        const isLoop = args.loop !== undefined && value.roundsCompleted !== undefined
+        const head = isLoop
+          ? `Executed ${String(value.executed)}/${String(value.total)} steps across ${String(value.roundsCompleted)} rounds in ${String(value.elapsedMs)}ms`
+          : `Executed ${String(value.executed)}/${String(value.total)} steps in ${String(value.elapsedMs)}ms`
         const stop = value.stoppedAtStep === undefined
-          ? ''
-          : `; stopped at step ${String(value.stoppedAtStep)}: ${value.stopReason ?? 'stopped'}`
+          ? (value.stopReason === undefined ? '' : `; ${value.stopReason}`)
+          : (isLoop && value.stoppedAtRound !== undefined
+              ? `; stopped at step ${String(value.stoppedAtStep)} (round ${String(value.stoppedAtRound)}): ${value.stopReason ?? 'stopped'}`
+              : `; stopped at step ${String(value.stoppedAtStep)}: ${value.stopReason ?? 'stopped'}`)
         const body = [head + stop, ...value.stepResults].join('\n')
         return resultBlocks(
           body.length > 1100 ? `${body.slice(0, 1100)}…` : body,
@@ -1420,6 +1451,7 @@ export function applyComputerUse(
     async execute(args, exec) {
       await assertImageCapableRoute(ctx, exec)
       const steps = parseBatchSteps(args.steps)
+      const loopConfig = parseBatchLoop(args.loop)
       // Validate every coordinate-bearing position and key chord up front, so a malformed late
       // sub-step rejects the whole batch before the first click is posted.
       for (const step of steps) {
@@ -1436,56 +1468,50 @@ export function applyComputerUse(
       const verifyForeground = args.verify_foreground !== false
       const session = sessionOf(exec)
       return guiTurn(backend, exec, async () => {
-        const startedAt = Date.now()
         const screens = await backend.listScreens(exec.signal)
         // Lightweight identity snapshot: the foreground appName plus its window title. A popup,
         // crash dialog, or a different app taking focus changes this and stops the blind tail.
         const initialForeground = verifyForeground ? compactForeground(await backend.inspectForeground(exec.signal)) : undefined
-        const results: string[] = []
-        let executed = 0
-        let stoppedAtStep: number | undefined
-        let stopReason: string | undefined
-        for (let index = 0; index < steps.length; index += 1) {
-          const step = steps[index]!
-          const stepNo = index + 1
-          exec.signal.throwIfAborted()
-          let summary: string
-          try {
-            summary = await runBatchStep(backend, exec, screens, step)
-          } catch (caught: unknown) {
-            if (exec.signal.aborted || (caught instanceof Error && caught.name === 'AbortError')) throw caught
-            stoppedAtStep = stepNo
-            const message = caught instanceof Error ? caught.message : String(caught)
-            stopReason = `${step.action} failed: ${message}`
-            results.push(`${String(stepNo)}. ${step.action} failed`)
-            break
-          }
-          executed = stepNo
-          results.push(`${String(stepNo)}. ${summary}`)
-          if (verifyForeground && stepNo < steps.length) {
+        let foregroundDetail: string | undefined
+        const sampleSource = createSampleSource(backend)
+        const loopResult = await executeBatchLoop({
+          steps,
+          loop: loopConfig,
+          verifyForeground,
+          signal: exec.signal,
+          runStep: step => runBatchStep(backend, exec, screens, step),
+          checkForeground: async () => {
             let current: DesktopForeground | undefined
             try {
               current = compactForeground(await backend.inspectForeground(exec.signal))
             } catch (caught: unknown) {
               if (exec.signal.aborted || (caught instanceof Error && caught.name === 'AbortError')) throw caught
             }
-            if (current === undefined || foregroundIdentity(current) !== foregroundIdentity(initialForeground ?? { appName: '' })) {
-              stoppedAtStep = stepNo + 1
-              stopReason = `foreground changed after step ${String(stepNo)}: expected ${describeForeground(initialForeground)} but saw ${current === undefined ? 'unreadable foreground' : describeForeground(current)}`
-              break
+            const matches = current !== undefined && initialForeground !== undefined
+              && foregroundIdentity(current) === foregroundIdentity(initialForeground)
+            if (!matches) {
+              foregroundDetail = `expected ${describeForeground(initialForeground)} but saw ${current === undefined ? 'unreadable foreground' : describeForeground(current)}`
             }
-          }
-          if (stepNo < steps.length) await delay(step.delayMs, exec.signal)
-        }
-        // One final observation for the whole batch: no intermediate captures or attachments.
+            return matches
+          },
+          sample: sampleSource.sample,
+          sampleSupported: sampleSource.sampleSupported,
+        })
+        // One final observation for the whole batch/loop: no intermediate captures or attachments.
         const observation = await recapture(ctx, backend, exec, settleMs)
+        const stopReason = loopResult.stopReason !== undefined && foregroundDetail !== undefined && loopResult.stopReason.startsWith('foreground changed')
+          ? `${loopResult.stopReason}: ${foregroundDetail}`
+          : loopResult.stopReason
         return {
-          executed,
-          total: steps.length,
-          elapsedMs: Date.now() - startedAt,
-          ok: stoppedAtStep === undefined,
-          ...stoppedAtStep === undefined ? {} : { stoppedAtStep, stopReason: stopReason ?? 'stopped' },
-          stepResults: results,
+          executed: loopResult.executed,
+          total: loopResult.total,
+          elapsedMs: loopResult.elapsedMs,
+          ok: loopResult.ok,
+          ...loopConfig.times > 1 ? { roundsCompleted: loopResult.roundsCompleted } : {},
+          ...loopResult.stoppedAtStep === undefined ? {} : { stoppedAtStep: loopResult.stoppedAtStep },
+          ...loopConfig.times > 1 && loopResult.stoppedAtRound !== undefined ? { stoppedAtRound: loopResult.stoppedAtRound } : {},
+          ...stopReason === undefined ? {} : { stopReason },
+          stepResults: loopResult.stepResults,
           ...observedFields(session, observation),
         }
       })

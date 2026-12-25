@@ -54,6 +54,8 @@ export interface CaptureOptions {
    * Omit to capture at native size.
    */
   readonly maxLongEdge?: number
+  /** Encoded raster format. Windows defaults to `jpeg` (quality 82) with `png` fallback when omitted here. */
+  readonly format?: 'jpeg' | 'png'
 }
 
 /**
@@ -203,6 +205,14 @@ export interface DesktopBackend {
    * @returns encoded image bytes and media type.
    */
   capture(screen: ScreenInfo, signal?: AbortSignal, options?: CaptureOptions): Promise<CapturedScreen>
+  /**
+   * Capture a tiny in-memory downsampled BGRA grid (width ≤96, height ≤64) for local change detection.
+   * Skips UIA password queries, image encoding, cursor drawing, and attachment persistence.
+   * @param screenIndex - surface index from {@link listScreens}.
+   * @param signal - cooperative cancellation.
+   * @returns tiny BGRA pixel grid for in-memory comparison only.
+   */
+  captureSample?(screenIndex: number, signal?: AbortSignal): Promise<{ width: number; height: number; data: Uint8Array }>
   /**
    * Report the frontmost app after skipping overlay window ids, plus Finder's
    * folder when that app is Finder. Query failures return {@link FOCUS_FALLBACK_FOREGROUND}.

@@ -90,6 +90,15 @@ export interface WindowsDesktopOps {
    */
   capturePng(bounds: WindowsRect, options?: { readonly maxLongEdge?: number, readonly sensitiveRegions?: readonly CaptureRect[] }): Uint8Array
   /**
+   * Capture `bounds` and mask `sensitiveRegions` before encoding to JPEG (default) or PNG.
+   * Optional so injected test fakes implementing only `capturePng` keep working.
+   */
+  captureRaster?(bounds: WindowsRect, options?: { readonly maxLongEdge?: number, readonly sensitiveRegions?: readonly CaptureRect[], readonly format?: 'jpeg' | 'png' }): { data: Uint8Array, mediaType: 'image/png' | 'image/jpeg' }
+  /**
+   * Downsample `bounds` straight into a tiny BGRA grid (≤maxW×≤maxH) in memory: no UIA, no cursor, no encoding.
+   */
+  captureSampleGrid?(bounds: WindowsRect, maxW: number, maxH: number): { width: number, height: number, data: Uint8Array }
+  /**
    * True when the window `hwnd` is elevated above this process (UIPI), so posted input
    * would be dropped. `0` and windows that are no longer on screen are never blocked;
    * a window whose integrity level cannot be read is blocked.
@@ -286,18 +295,32 @@ function postedVk(vk: number): PostedKey {
 export function encodeBgraPng(width: number, height: number, bgra: Buffer, bottomUp: boolean): Uint8Array {
   const rowBytes = width * 4
   const raw = Buffer.alloc((rowBytes + 1) * height)
+  const outBuffer = Buffer.alloc(rowBytes)
+  const out32 = new Uint32Array(outBuffer.buffer, outBuffer.byteOffset, width)
+  const aligned = bgra.byteOffset % 4 === 0 && bgra.length >= rowBytes * height
+  const src32 = aligned ? new Uint32Array(bgra.buffer, bgra.byteOffset, width * height) : undefined
   for (let y = 0; y < height; y += 1) {
     const sourceY = bottomUp ? height - 1 - y : y
+    if (src32 !== undefined) {
+      const base = sourceY * width
+      for (let x = 0; x < width; x += 1) {
+        const word = src32[base + x]!
+        // BGRA LE word (B | G<<8 | R<<16 | A<<24) -> RGBA word (opaque alpha).
+        out32[x] = ((word & 0xFF) << 16) | (word & 0xFF00) | ((word >>> 16) & 0xFF) | 0xFF000000
+      }
+    } else {
+      const rowStart = sourceY * rowBytes
+      for (let x = 0; x < width; x += 1) {
+        const s = rowStart + x * 4
+        const r = s + 2 < bgra.length ? bgra[s + 2]! : 0
+        const g = s + 1 < bgra.length ? bgra[s + 1]! : 0
+        const b = s < bgra.length ? bgra[s]! : 0
+        out32[x] = (b << 16) | (g << 8) | r | 0xFF000000
+      }
+    }
     const dest = y * (rowBytes + 1)
     raw[dest] = 0
-    for (let x = 0; x < width; x += 1) {
-      const source = sourceY * rowBytes + x * 4
-      const pixel = dest + 1 + x * 4
-      raw[pixel] = bgra[source + 2] ?? 0
-      raw[pixel + 1] = bgra[source + 1] ?? 0
-      raw[pixel + 2] = bgra[source] ?? 0
-      raw[pixel + 3] = 255
-    }
+    raw.set(outBuffer, dest + 1)
   }
   const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
   const ihdr = Buffer.alloc(13)
@@ -308,7 +331,7 @@ export function encodeBgraPng(width: number, height: number, bgra: Buffer, botto
   return Buffer.concat([
     signature,
     pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IDAT', deflateSync(raw, { level: 1 })),
     pngChunk('IEND', Buffer.alloc(0)),
   ])
 }
@@ -494,8 +517,8 @@ async function withHeldKeys<T>(
   }
 }
 
-function observationOf(ops: WindowsDesktopOps): WindowsObservationSelection | undefined {
-  return selectWindowsObservation(ops.listWindows(), activeCaptureExcludeWindowIds())
+function observationOf(ops: WindowsDesktopOps, snapshot?: WindowsDesktopSnapshot): WindowsObservationSelection | undefined {
+  return selectWindowsObservation(snapshot ?? ops.listWindows(), activeCaptureExcludeWindowIds())
 }
 
 function screenFromObservation(selected: WindowsObservationSelection): ScreenInfo {
@@ -533,12 +556,28 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps, privacy: Wi
     return regions
   }
 
+  // One observeDesktop pass runs listScreens + inspectForeground within a few ms. A short TTL
+  // collapses them into one EnumWindows pass while never serving stale rects to later actions.
+  const LIST_WINDOWS_TTL_MS = 80
+  let cachedWindows: { readonly key: string; readonly at: number; readonly snapshot: WindowsDesktopSnapshot } | undefined
+  const listWindowsCached = (host: WindowsDesktopOps): WindowsDesktopSnapshot => {
+    const key = activeCaptureExcludeWindowIds().join(',')
+    const now = Date.now()
+    if (cachedWindows !== undefined && cachedWindows.key === key && now - cachedWindows.at < LIST_WINDOWS_TTL_MS) {
+      return cachedWindows.snapshot
+    }
+    const snapshot = host.listWindows()
+    cachedWindows = { key, at: Date.now(), snapshot }
+    return snapshot
+  }
+
   return {
     withGuiTurn: run => run(),
 
     async listScreens(signal) {
       signal?.throwIfAborted()
-      const selected = observationOf(await use())
+      const host = await use()
+      const selected = observationOf(host, listWindowsCached(host))
       if (selected === undefined) return []
       return [screenFromObservation(selected)]
     },
@@ -547,22 +586,40 @@ export function createWindowsDesktopBackend(ops?: WindowsDesktopOps, privacy: Wi
       signal?.throwIfAborted()
       try {
         const before = await secureRegions(screen, signal)
-        const data = (await use()).capturePng(screen.bounds, { ...options, sensitiveRegions: before })
+        const host = await use()
+        const encoded = host.captureRaster !== undefined
+          ? host.captureRaster(screen.bounds, { ...options, format: options?.format ?? 'jpeg', sensitiveRegions: before })
+          : { data: host.capturePng(screen.bounds, { ...options, sensitiveRegions: before }), mediaType: 'image/png' as const }
         const after = await secureRegions(screen, signal)
         if (!sameCaptureRects(before, after)) {
           throw new Error('computer-use: password fields changed during capture; screenshot withheld, please retry')
         }
-        return { data, mediaType: 'image/png' }
+        return { data: encoded.data, mediaType: encoded.mediaType }
       } catch (error: unknown) {
         if (error instanceof Error && error.message.startsWith('computer-use:')) throw error
         throw new Error(`computer-use: screen capture failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     },
 
+    async captureSample(screenIndex: number, signal?: AbortSignal): Promise<{ width: number; height: number; data: Uint8Array }> {
+      signal?.throwIfAborted()
+      const host = await use()
+      const sampleGrid = host.captureSampleGrid
+      if (sampleGrid === undefined) throw new Error('computer-use: captureSample unavailable')
+      const snapshot = listWindowsCached(host)
+      const selected = observationOf(host, snapshot)
+      const bounds = (screenIndex === 0 ? selected?.bounds : undefined)
+        ?? selected?.bounds
+        ?? snapshot.windows.find(win => win.hwnd === snapshot.foregroundHwnd)?.frame
+      if (bounds === undefined) throw new Error('computer-use: captureSample unavailable')
+      signal?.throwIfAborted()
+      return sampleGrid.call(host, bounds, 96, 64)
+    },
+
     async inspectForeground(signal) {
       signal?.throwIfAborted()
       const host = await use()
-      const selected = observationOf(host)
+      const selected = observationOf(host, listWindowsCached(host))
       if (selected === undefined) return FOCUS_FALLBACK_FOREGROUND
       const folder = selected.appName.toLowerCase() === 'explorer'
         ? host.explorerFolder(selected.windowId)
