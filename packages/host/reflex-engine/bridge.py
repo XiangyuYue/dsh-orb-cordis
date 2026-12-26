@@ -1199,6 +1199,12 @@ class ReflexBridge:
                 if not text:
                     self._reply(cmd_id, True, status='skipped')
                     return
+                # Upstream submit_partial_speech calls stop_current('superseded_by_partial_speech') when a
+                # task is active, killing a running main goal on background chatter / late ASR partials.
+                # Explicit user redirection goes through 'final' -> _start_final_background instead.
+                if self.runtime._state == 'running':
+                    self._reply(cmd_id, True, status='deferred_while_running', taskActive=True)
+                    return
                 try:
                     res = await self.runtime.submit_partial_speech(text, wait=False, allow_instant_match=True)
                     # submit_partial_speech(wait=False) is non-blocking (returns queued/early_started/early_acted).

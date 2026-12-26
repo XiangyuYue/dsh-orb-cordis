@@ -6,7 +6,8 @@
  * Reflect    (System 2): stream=false, reasoning_effort='low', response_format=json_object.
  * Credentials are read-only from DSH's DPAPI store (mtime-cached); NEVER calls refresh_token.
  */
-import { readFileSync, statSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
@@ -36,7 +37,7 @@ export function sanitizeLlmErrorMessage(input: unknown, extraSecrets: Array<stri
 }
 
 // ---------------------------------------------------------------------------
-// DPAPI decryption via koffi (0.3ms class, no PowerShell child process)
+// DPAPI decryption: koffi (fast path, verified healthy) + PowerShell DPAPI fallback
 // ---------------------------------------------------------------------------
 
 interface KoffiBlob {
@@ -48,25 +49,112 @@ interface DpapiFuncs {
   unprotect(cipher: Buffer): Buffer
 }
 
-let cachedDpapiFuncs: DpapiFuncs | null = null
+export type KoffiLoader = () => any
 
-function getKoffi(): any {
-  const req = createRequire(import.meta.url)
-  const dir = process.env.DSH_ORB_KOFFI_DIR
-  if (dir) {
+let cachedKoffi: any | null = null
+let cachedDpapiFuncs: DpapiFuncs | null = null
+let testKoffiLoader: KoffiLoader | null = null
+let preferPowerShellDpapi = false
+
+/**
+ * Verify a koffi module is actually usable (JS and native addon versions match).
+ * A broken packaged copy can `require` fine yet throw "Mismatched native Koffi modules"
+ * the moment `load`/`struct`/`func` touches native code.
+ */
+function probeKoffiUsable(k: any): boolean {
+  if (!k || typeof k.load !== 'function' || typeof k.struct !== 'function') return false
+  try {
+    k.struct('DSH_ORB_KOFFI_PROBE_' + Math.random().toString(36).slice(2, 12), { cbData: 'uint32', pbData: 'uint8 *' })
+    const crypt32 = k.load('crypt32.dll')
+    if (!crypt32) return false
+    const kernel32 = k.load('kernel32.dll')
+    const getLastError = kernel32.func('uint32 __stdcall GetLastError()')
+    getLastError()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Shared koffi loader: external `DSH_ORB_KOFFI_DIR` copy first (never locks native images inside
+ * the installed package), then local resolution, then `<DSH_HOME>/dsh-orb/native/koffi-*` copies.
+ * Returns `null` when every candidate fails (callers fall back or skip best-effort features).
+ */
+export function loadKoffi(): any {
+  if (testKoffiLoader) {
     try {
-      return req(join(dir, 'index.js'))('koffi')
+      return testKoffiLoader() ?? null
+    } catch {
+      return null
+    }
+  }
+  if (cachedKoffi) return cachedKoffi
+  if (process.platform !== 'win32') return null
+
+  const dir = process.env.DSH_ORB_KOFFI_DIR
+  if (typeof dir === 'string' && dir !== '') {
+    try {
+      const k = createRequire(join(dir, 'index.js'))('koffi')
+      if (probeKoffiUsable(k)) {
+        cachedKoffi = k
+        return k
+      }
     } catch {
       // fall through to local package resolution
     }
   }
-  return req('koffi')
+
+  try {
+    const k = createRequire(import.meta.url)('koffi')
+    if (probeKoffiUsable(k)) {
+      cachedKoffi = k
+      return k
+    }
+  } catch {
+    // fall through to dsh-home native copies
+  }
+
+  try {
+    const nativeRoot = dshHomePath('dsh-orb', 'native')
+    if (existsSync(nativeRoot)) {
+      const names = readdirSync(nativeRoot, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && e.name.startsWith('koffi-'))
+        .map((e) => e.name)
+        .sort()
+        .reverse()
+      for (const name of names) {
+        const sub = join(nativeRoot, name)
+        try {
+          if (!existsSync(join(sub, 'node_modules', 'koffi'))) continue
+          const k = createRequire(join(sub, 'index.js'))('koffi')
+          if (probeKoffiUsable(k)) {
+            cachedKoffi = k
+            return k
+          }
+        } catch {
+          // try next koffi-* directory
+        }
+      }
+    }
+  } catch {
+    // ignore directory scan errors
+  }
+
+  return null
 }
 
-function getDpapiFuncs(): DpapiFuncs {
+/** Test-only hook to simulate missing or mismatched koffi; pass null to restore production behavior. */
+export function __setKoffiLoaderForTest(fn: KoffiLoader | null): void {
+  testKoffiLoader = fn
+  cachedKoffi = null
+  cachedDpapiFuncs = null
+  preferPowerShellDpapi = false
+}
+
+function getDpapiFuncs(koffi: any): DpapiFuncs {
   if (cachedDpapiFuncs) return cachedDpapiFuncs
   if (process.platform !== 'win32') throw new Error('DPAPI credential provider is only supported on Windows')
-  const koffi = getKoffi()
   const structName = 'DSH_ORB_DPAPI_DATA_BLOB'
   koffi.struct(structName, { cbData: 'uint32', pbData: 'uint8 *' })
   const crypt32 = koffi.load('crypt32.dll')
@@ -99,6 +187,94 @@ function getDpapiFuncs(): DpapiFuncs {
   return cachedDpapiFuncs
 }
 
+// Pure ASCII script; ciphertext/plaintext travel ONLY over stdin/stdout binary streams,
+// never command-line arguments, never temp files, and outputs are never logged.
+const PS_DPAPI_SCRIPT = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $ms=New-Object System.IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($ms); $b=[Security.Cryptography.ProtectedData]::Unprotect($ms.ToArray(),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); $s=[Console]::OpenStandardOutput(); $s.Write($b,0,$b.Length); $s.Flush()"
+
+function unprotectWithPowerShell(cipher: Buffer): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', PS_DPAPI_SCRIPT], {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      reject(new Error('PowerShell DPAPI spawn failed: ' + sanitizeLlmErrorMessage(err)))
+      return
+    }
+    const outStream = child.stdout
+    const errStream = child.stderr
+    const inStream = child.stdin
+    if (!outStream || !errStream || !inStream) {
+      try { child.kill() } catch { /* ignore */ }
+      reject(new Error('PowerShell DPAPI unprotect failed (stdio unavailable)'))
+      return
+    }
+    const outChunks: Buffer[] = []
+    let errText = ''
+    let settled = false
+    const finish = (err: Error | null, buf?: Buffer): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(buf as Buffer)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* ignore */ }
+      finish(new Error('PowerShell DPAPI unprotect failed (timeout)'))
+    }, 10_000)
+    outStream.on('data', (chunk: Buffer | string) => {
+      outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    })
+    errStream.on('data', (chunk: Buffer | string) => {
+      if (errText.length < 200) errText += chunk.toString('utf8')
+    })
+    child.on('error', (err) => {
+      finish(new Error('PowerShell DPAPI unprotect failed (spawn error: ' + sanitizeLlmErrorMessage(err).slice(0, 80) + ')'))
+    })
+    child.on('close', (code) => {
+      if (code !== 0) {
+        const detail = sanitizeLlmErrorMessage(errText.trim()).slice(0, 80)
+        finish(new Error('PowerShell DPAPI unprotect failed (exit code ' + String(code) + ')' + (detail ? ': ' + detail : '')))
+        return
+      }
+      const out = Buffer.concat(outChunks)
+      for (const c of outChunks) c.fill(0)
+      if (out.length === 0) {
+        out.fill(0)
+        finish(new Error('PowerShell DPAPI unprotect failed (exit code 0, empty output)'))
+        return
+      }
+      finish(null, out)
+    })
+    inStream.on('error', () => { /* EPIPE handled via close exit code */ })
+    inStream.end(cipher)
+  })
+}
+
+async function unprotectDpapi(cipher: Buffer): Promise<Buffer> {
+  if (process.platform !== 'win32') throw new Error('DPAPI credential provider is only supported on Windows')
+  const order: Array<'koffi' | 'ps'> = preferPowerShellDpapi ? ['ps', 'koffi'] : ['koffi', 'ps']
+  let lastErr: unknown = null
+  for (const backend of order) {
+    try {
+      if (backend === 'koffi') {
+        const k = loadKoffi()
+        if (!k) throw new Error('koffi unavailable')
+        return getDpapiFuncs(k).unprotect(cipher)
+      }
+      const plain = await unprotectWithPowerShell(cipher)
+      preferPowerShellDpapi = true
+      return plain
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('DPAPI unprotect failed')
+}
+
 export function createDpapiTokenProvider(filePath?: string): KimiTokenProvider {
   const target = filePath ?? dshHomePath('storages', 'kimi-code-credentials.json.dpapi')
   let cache: { mtimeMs: number; size: number; token: string } | null = null
@@ -117,7 +293,7 @@ export function createDpapiTokenProvider(filePath?: string): KimiTokenProvider {
     let plain: Buffer | null = null
     try {
       cipher = readFileSync(target)
-      plain = getDpapiFuncs().unprotect(cipher)
+      plain = await unprotectDpapi(cipher)
       const obj = JSON.parse(plain.toString('utf8')) as Record<string, unknown>
       const raw = obj.accessToken ?? obj.access_token ?? ''
       const token = typeof raw === 'string' ? raw.trim() : ''

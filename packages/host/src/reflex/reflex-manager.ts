@@ -9,14 +9,16 @@ import { dirname, basename, join, delimiter, resolve as resolvePath } from 'node
 import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { requireKoffi } from '../native-images.ts'
 import {
   createDpapiTokenProvider,
   createHttpStreamLLM,
+  loadKoffi,
   sanitizeLlmErrorMessage,
   type HttpStreamLLM,
   type KimiTokenProvider,
 } from './reflex-llm-kimi.ts'
+
+export { createDpapiTokenProvider, loadKoffi } from './reflex-llm-kimi.ts'
 import type {
   ReflexManagerStatus,
   ReflexOrbEvent,
@@ -72,17 +74,22 @@ function sanitizeStderrLine(line: string): string {
 /** Read the current foreground window handle via user32!GetForegroundWindow (never 0 unless none). */
 function queryForegroundHwnd(): number {
   if (process.platform !== 'win32') return 0
-  const koffi = requireKoffi<{ load(path: string): { func(signature: string): (...args: unknown[]) => unknown } }>(import.meta.url)
-  const user32 = koffi.load('user32.dll')
-  const getForeground = user32.func('void * __stdcall GetForegroundWindow()')
-  const raw = getForeground()
-  let n = 0
-  if (typeof raw === 'bigint') n = Number(raw)
-  else if (typeof raw === 'number') n = raw
-  else if (raw !== null && raw !== undefined) {
-    try { n = Number((raw as { valueOf?: () => unknown }).valueOf?.() ?? raw) } catch { n = 0 }
+  try {
+    const koffi = loadKoffi() as { load(path: string): { func(signature: string): (...args: unknown[]) => unknown } } | null
+    if (!koffi) return 0
+    const user32 = koffi.load('user32.dll')
+    const getForeground = user32.func('void * __stdcall GetForegroundWindow()')
+    const raw = getForeground()
+    let n = 0
+    if (typeof raw === 'bigint') n = Number(raw)
+    else if (typeof raw === 'number') n = raw
+    else if (raw !== null && raw !== undefined) {
+      try { n = Number((raw as { valueOf?: () => unknown }).valueOf?.() ?? raw) } catch { n = 0 }
+    }
+    return Number.isSafeInteger(n) && n > 0 ? n : 0
+  } catch {
+    return 0
   }
-  return Number.isSafeInteger(n) && n > 0 ? n : 0
 }
 
 /**
@@ -196,6 +203,10 @@ export class ReflexManager {
     this.secureRegionsProvider = opts.secureRegionsProvider
     this.tokenProvider = opts.tokenProvider ?? createDpapiTokenProvider()
   }
+
+  /** Shared verified koffi loader and DPAPI factory exposed on the bundled chunk for diagnostics/tests. */
+  static readonly loadKoffi = loadKoffi
+  static readonly createDpapiTokenProvider = createDpapiTokenProvider
 
   private getLlm(): HttpStreamLLM {
     if (!this.llmClient) {
@@ -789,14 +800,19 @@ export class ReflexManager {
   }
 
   async sendPartial(text: string): Promise<void> {
-    const t = String(text ?? '').trim()
-    if (!t || this.disposed) return
     try {
-      if (!this.isBridgeReady()) return
-      await this.sendCmd({ cmd: 'partial', text: t }, 10_000)
+      await this.sendPartialWithReply(text)
     } catch (err) {
       this.lastError = sanitizeLlmErrorMessage(err)
     }
+  }
+
+  /** Send a partial command and return the bridge's structured reply (e.g. status='deferred_while_running'). */
+  async sendPartialWithReply(text: string): Promise<Record<string, unknown>> {
+    const t = String(text ?? '').trim()
+    if (!t || this.disposed) return { ok: false, status: 'skipped' }
+    if (!this.isBridgeReady()) return { ok: false, status: 'not_ready' }
+    return this.sendCmd({ cmd: 'partial', text: t }, 10_000)
   }
 
   async sendFinal(text: string): Promise<void> {

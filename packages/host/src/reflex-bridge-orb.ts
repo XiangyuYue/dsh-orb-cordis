@@ -520,13 +520,48 @@ export class ReflexOrbBridge {
         }
         case 'task_finished': {
           const summary = (event.summary || event.text || '任务已结束').trim()
+          const safeSummary = safeErrorMessage(summary)
           const steps = typeof event.actionsDone === 'number' ? event.actionsDone : this.actionsDoneCount
           const goalLabel = clipInline(this.activeTaskGoal || this.lastGoal || '桌面操作', 40)
-          const finalBubble = '✅ 操作结束：' + clipInline(summary, 240) + '（目标：' + goalLabel + '，共执行 ' + steps + ' 步）'
+          const stRaw = (event as Record<string, unknown>).status
+          const status = typeof stRaw === 'string' ? stRaw : 'completed'
           this.taskClosed = true
-          this.updateOrCreateAssistantBlock(this.ensureProgressKey(), finalBubble)
-          const resultLine = ('实时操作「' + goalLabel + '」结束：' + summary + '（共执行 ' + steps + ' 步）').slice(0, MAX_RESULT_CHARS)
-          this.recordResult(resultLine)
+          if (status === 'completed') {
+            const finalBubble = '✅ 操作完成：' + clipInline(summary, 240) + '（目标：' + goalLabel + '，共执行 ' + steps + ' 步）'
+            this.updateOrCreateAssistantBlock(this.ensureProgressKey(), finalBubble)
+            const resultLine = ('实时操作「' + goalLabel + '」结束：' + summary + '（共执行 ' + steps + ' 步）').slice(0, MAX_RESULT_CHARS)
+            this.recordResult(resultLine)
+            if (this.voiceEnabled()) {
+              const now = this.now()
+              const speakText = clipInline(summary, 60)
+              const isDup = speakText === this.lastSpokenText && now - this.lastSpeechAt < SAME_SPEECH_DEDUPE_MS
+              if (speakText && !isDup && (now - this.lastSpeechAt >= SPEECH_TTS_INTERVAL_MS || summary !== this.lastSpokenText)) {
+                this.lastSpeechAt = now
+                this.lastSpokenText = speakText
+                this.safeSpeak(speakText)
+              }
+            }
+          } else if (status === 'cancelled') {
+            const finalBubble = '⏹ 实时操作已停止：' + clipInline(summary, 120) + '（目标：' + goalLabel + '）'
+            this.updateOrCreateAssistantBlock(this.ensureProgressKey(), finalBubble)
+            const resultLine = ('实时操作「' + goalLabel + '」已停止：' + summary + '（共执行 ' + steps + ' 步）').slice(0, MAX_RESULT_CHARS)
+            this.recordResult(resultLine)
+          } else {
+            const finalBubble = '⚠️ 实时操作没完成：' + clipInline(safeSummary, 200) + '（目标：' + goalLabel + '）'
+            this.updateOrCreateAssistantBlock(this.ensureProgressKey(), finalBubble)
+            console.error('[dsh-orb reflex] task_finished status=' + status + ' summary=' + safeSummary.slice(0, 200))
+            const resultLine = ('实时操作「' + goalLabel + '」未完成（' + status + '）：' + safeSummary.slice(0, 200)).slice(0, MAX_RESULT_CHARS)
+            this.recordResult(resultLine)
+            const now = this.now()
+            if (this.voiceEnabled() && now - this.lastErrorSpeakAt >= ERROR_TTS_COOLDOWN_MS) {
+              this.lastErrorSpeakAt = now
+              this.lastSpeechAt = now
+              const cnRun = summary.match(/[\u4e00-\u9fa5][\u4e00-\u9fa5\uff0c\u3001\u3002\uff1a\uff1b\d]{0,38}/)?.[0] ?? ''
+              const speakText = ('这次操作没完成，' + (cnRun || '具体原因显示在球上了')).slice(0, 60)
+              this.lastSpokenText = speakText
+              this.safeSpeak(speakText)
+            }
+          }
           this.activeTaskGoal = ''
           return
         }

@@ -810,3 +810,74 @@ describe('真实 reflex-router.ts + ReflexOrbBridge 默认动态路由集成', (
     }
   })
 })
+
+describe('task_finished 按 status 区分气泡、TTS 与 stderr 日志', () => {
+  it('Test D: completed 显示 ✅ 并短播报去重；cancelled 显示 ⏹ 不重复 TTS；error/timeout 显示 ⚠️ 无 ✅ 且记 stderr', () => {
+    let clock = 1_000_000
+    const origErr = console.error
+    const errLines: string[] = []
+    console.error = (...args: unknown[]) => { errLines.push(args.map((a) => String(a)).join(' ')) }
+    try {
+      const { bridge, hooks } = makeBridge({ now: () => clock })
+      hooks.ttsEnabled = true
+      bridge.activeTaskGoal = '打镜牢'
+      bridge.lastGoal = '打镜牢'
+
+      // 1) completed with TTS enabled: ✅ bubble, <=60 char TTS, dedupe against following identical speech
+      bridge.handleEngineEvent({ type: 'task_started' })
+      bridge.handleEngineEvent({ type: 'task_finished', status: 'completed', summary: '已帮你把镜牢日常清完了', actionsDone: 12 })
+      const b1 = [...hooks.blocks.values()][0] ?? ''
+      assert.ok(b1.startsWith('✅'), 'completed bubble starts with ✅: ' + b1)
+      assert.ok(!b1.includes('⚠️'))
+      assert.equal(hooks.spoken.length, 1, 'completed speaks once')
+      assert.ok(hooks.spoken[0]!.length <= 60)
+      bridge.handleEngineEvent({ type: 'speech', text: '已帮你把镜牢日常清完了' })
+      assert.equal(hooks.spoken.length, 1, 'identical speech right after completed is deduped')
+      assert.ok(bridge.peekRecentResults().some((r) => r.includes('已帮你把镜牢日常清完了')))
+
+      // 2) completed with TTS disabled: ✅ bubble, no TTS
+      clock += 60_000
+      hooks.ttsEnabled = false
+      bridge.activeTaskGoal = '关弹窗'
+      bridge.handleEngineEvent({ type: 'task_finished', status: 'completed', summary: '弹窗已关' })
+      assert.ok([...hooks.blocks.values()].some((b) => b.startsWith('✅') && b.includes('弹窗已关')))
+      assert.equal(hooks.spoken.length, 1, 'TTS disabled => no new speech on completed')
+
+      // 3) error: ⚠️ bubble with no ✅, one sanitized console.error line, short Chinese TTS, throttle on repeat
+      clock += 60_000
+      hooks.ttsEnabled = true
+      bridge.activeTaskGoal = '打镜牢'
+      bridge.handleEngineEvent({
+        type: 'task_finished',
+        status: 'error',
+        summary: 'Fast LLM stream error: Failed to load Kimi credentials: Mismatched native Koffi modules Bearer skSecretToken1234567890abcdef',
+      })
+      const errBubbles = [...hooks.blocks.values()].filter((b) => b.startsWith('⚠️ 实时操作没完成：'))
+      assert.equal(errBubbles.length, 1, 'error bubble written')
+      assert.ok(!errBubbles[0]!.includes('✅'), 'failure bubble must never contain ✅')
+      assert.equal(errLines.length, 1, 'console.error called once for error task_finished')
+      assert.ok(errLines[0]!.includes('status=error'))
+      assert.ok(!errLines[0]!.includes('skSecretToken1234567890abcdef'), 'stderr log is sanitized')
+      assert.equal(hooks.spoken.length, 2, 'error triggers short TTS')
+      assert.ok(hooks.spoken[1]!.length <= 60)
+      assert.ok(hooks.spoken[1]!.includes('没完成'))
+      assert.ok(!hooks.spoken[1]!.includes('Mismatched'), 'TTS does not read raw English technical stack')
+
+      // Immediate second failure within cooldown: still logs & updates bubble, but throttles TTS.
+      clock += 1_000
+      bridge.activeTaskGoal = '打镜牢'
+      bridge.handleEngineEvent({ type: 'task_finished', status: 'timeout', summary: '超时停止' })
+      assert.equal(errLines.length, 2)
+      assert.equal(hooks.spoken.length, 2, 'error TTS throttled inside cooldown')
+
+      // 4) cancelled: ⏹ bubble and no extra TTS
+      clock += 60_000
+      bridge.activeTaskGoal = '打镜牢'
+      bridge.handleEngineEvent({ type: 'task_finished', status: 'cancelled', summary: '已手动停止', actionsDone: 3 })
+      assert.ok([...hooks.blocks.values()].some((b) => b.startsWith('⏹ 实时操作已停止') && b.includes('已手动停止')))
+      assert.equal(hooks.spoken.length, 2, 'cancelled never repeats TTS')
+    } finally {
+      console.error = origErr
+    }
+  })
+})
